@@ -2,7 +2,14 @@
 
 面向高中教师个人使用的学情管理与分析应用。一个登录入口内提供 **班主任、教学两个工作台**，管理成绩、作业、学生名册、成长记录和 AI 辅助分析。应用可以在本机或 Docker 主机运行，也支持 Vercel 前端连接持久化后端。
 
-项目已投入日常使用。当前发行版本为 **v1.0.1**。本文介绍 GitHub `main` 已包含的功能和配置；历史规划文档中的阶段状态、旧测试数量不代表当前版本。首版面向教师本人，不提供学校多用户账号与角色管理。
+项目已投入日常使用。当前发行版本为 [**v1.0.20**](https://github.com/wangzuoyuan/grade_analysis/releases/tag/v1.0.20)。本文介绍 GitHub `main` 已包含的功能和配置；历史规划文档中的阶段状态、旧测试数量不代表当前版本。首版面向教师本人，不提供学校多用户账号与角色管理。
+
+## v1.0.20 升级提示
+
+新版数据 MCP 已完全替换原版 MCP，目前提供 9 个数据查询工具和 3 个资源。旧工具名已停用。应用内 AI 助手的调用方式保持不变。
+
+- **已有 MCP 用户**请在升级前核对客户端的访问范围。升级后重新连接客户端，刷新工具列表，并更新引用旧工具名的提示词和脚本。
+- **首次查询**可先调用 `get_data_catalog` 确认可见数据，再用 `describe_schema` 查看字段，或用 `get_scores_dataset` 导出成绩。详见 [MCP 接入与查询指南](docs/contracts/mcp-data-server.md)。
 
 ## 功能一览
 
@@ -21,7 +28,7 @@
 | 作业跟踪 | 智能例外录入、请假/缺交/忘带和评价，按日汇总、全科透视与连续异常预警；支持人工解除、后续跟进 |
 | 学生管理 | 行政班/教学班名册、学号自然排序、学号与别名演进、有效期、离班、历史成员和换届承接及撤销 |
 | 成长档案 | 谈话、观察、家访、家长沟通、奖惩及后续跟进；提供学生报告与打印 |
-| AI 与 MCP | 可选 Anthropic 或 OpenAI 兼容接口支持应用内助手；另提供独立的全量数据只读 MCP（支持远程 Streamable HTTP 与本地 stdio），供外部智能体直接调用全部原始记录与只读 SQL 做自由多维分析 |
+| AI 与 MCP | 可选 Anthropic 或 OpenAI 兼容接口支持应用内助手；另提供独立的全量数据只读 MCP（支持远程 Streamable HTTP 与本地 stdio），供外部智能体直接查询授权范围内的原始记录与只读 SQL 做自由多维分析 |
 | 备份与发布 | SQLite 一致性备份、历史双库迁移工具、CI 验证、受控后端发布和回退流程 |
 
 ### 最近新增功能的使用方式
@@ -36,9 +43,10 @@
 
 ## 数据边界与统计口径
 
-- 两工作台默认隔离。只有明确配置行政班—教学班关联及学生配对，才共享交集学生在有效期内的任教学科成绩、作业和必要名册信息；班主任私密档案默认不共享。
+- 网页中的两个工作台默认隔离。只有明确配置行政班—教学班关联及学生配对，才共享交集学生在有效期内的任教学科成绩、作业和必要名册信息；班主任私密档案默认不共享。
 - 姓名、裸学号、年级或班号相同，不足以自动认定为同一人。换届与跨域关联必须保留身份和时间边界。
-- 班级、成员、学年、学科范围均由后端校验；空范围不会扩大为全年级。AI 与 MCP 也遵守相同边界。
+- 班级、成员、学年、学科范围均由后端校验；空范围不会扩大为全年级。应用内 AI 遵守这些范围限制。
+- **外部 MCP 独立授权**，默认可读取两个工作台的学生数据和成长档案，不继承网页当前选中的班级或学生范围。只读权限仍允许导出数据，请仅向可信客户端开放。
 - 原始缺考显示“—”，真实 0 分仍是 0 分。同分同名次；班内名次、来源学籍排名和全年级指标分别标注。
 - 作业采用例外登记：**在已知应交名单和有效批次内**，未登记缺交/请假等例外的人默认已交；没有批次、成员或可靠分母时，不凭“无记录”推断已交或计算提交率。
 - 诊断或分层所需数据不在当前工作台内时，显示不可计算及原因；教学独立来源不额外存储全科或总分来凑统计。
@@ -155,7 +163,14 @@ AI 工具只读，但发送给模型的提示和工具结果可能包含当前�
 
 ## 全量数据只读 MCP（供外部智能体独立多维分析）
 
-MCP 服务端独立于应用内自带的分析工具与 `/api/v1/chat`，面向外部智能体（Claude Desktop、Cursor、Codex、Antigravity、Hermes 或自定义分析 Agent）提供**9 个长期稳定的数据层原语工具 + 3 个动态资源**，支持动态 Schema 内省、全量原始数据集（学生、成绩、作业、成长档案与干预、官方基准）以及三层加固只读 SQLite 分析引擎（`SELECT`/`WITH`），零数据库写入，且后续数据库新增表/字段可实时自动发现，无需变更 MCP 工具目录。
+外部客户端可查询学生、成绩、作业、成长档案与干预记录、官方基准数据。双域模式还支持通过 `execute_readonly_sql` 执行只读 `SELECT` 或 `WITH` 查询。
+
+如只需教学工作台数据，可在启动 MCP 的进程环境中设置以下两项。这样会关闭自由 SQL，并屏蔽成长档案与干预记录。班主任工作台可将 `teaching` 改为 `homeroom`。
+
+```dotenv
+MCP_ALLOWED_DOMAINS=teaching
+MCP_EXCLUDE_NOTES=true
+```
 
 ### 方式一：本地 `stdio` 直连（推荐本机智能体，无需启动 Web 后端）
 
@@ -176,16 +191,16 @@ MCP 服务端独立于应用内自带的分析工具与 `/api/v1/chat`，面向�
 
 HTTP 挂载默认关闭，启用后挂载 `/mcp`，采用独立 Bearer Token，并校验 Host、Origin（与网页登录口令、内网免登密钥分别配置）。
 
-在 `deploy/backend.env` 中添加以下配置，替换占位符后重新创建后端容器：
+在 `deploy/backend.env` 中添加以下配置，填入令牌并替换示例域名后重新创建后端容器：
 
 ```dotenv
 MCP_ENABLED=true
-MCP_BEARER_TOKEN=replace-with-a-separate-random-token
+MCP_BEARER_TOKEN=
 MCP_ALLOWED_HOSTS=school.example.com,school.example.com:*
 MCP_ALLOWED_ORIGINS=https://school.example.com
 ```
 
-Token 用另一次 `openssl rand -hex 32` 生成；启用时空值、弱占位符或短于 32 字符会导致后端拒绝启动。客户端连接 `https://school.example.com/mcp`，请求携带 `Authorization: Bearer <token>`。部署代理需转发 `/mcp` 及其子路径，不能落到前端页面。当前默认 Caddyfile 只转发 `/api/*`；启用 MCP 时，需在要开放 MCP 的站点块中、前端兜底 `handle` 之前加入以下配置，并重新加载 Caddy：
+用 `openssl rand -hex 32` 单独生成令牌，填入上面的空值。启用时空值、弱占位符或短于 32 字符会导致后端拒绝启动。客户端连接 `https://school.example.com/mcp/`，请求携带 `Authorization: Bearer <token>`。部署代理需转发 `/mcp` 及其子路径，不能落到前端页面。当前默认 Caddyfile 只转发 `/api/*`；启用 MCP 时，需在要开放 MCP 的站点块中、前端兜底 `handle` 之前加入以下配置，并重新加载 Caddy：
 
 ```caddyfile
 @mcp path /mcp /mcp/*
@@ -202,6 +217,13 @@ handle @mcp {
 - `MCP_EXCLUDE_NOTES=true`：屏蔽学生成长档案与干预记录（结构化工具与 SQL 引擎同步阻断）。
 - `MCP_INCLUDE_LEGACY_TABLES=true`：额外只读开放冻结遗留表与迁移归档表。
 - `MCP_MAX_ROWS`（默认 500，上限 5000）与 `MCP_SQL_TIMEOUT_MS`（默认 5000，上限 30000）。
+- `MCP_MAX_CONCURRENCY` 控制数据库工作线程数，默认 4，允许 1 至 16。
+
+### 如何取全官方基准数据
+
+调用 `get_official_benchmarks_dataset` 查询班级均分时，先传入 `{"benchmark_type":"class_averages","limit":500}`。若共有 520 条，第一页会返回 `truncated=true` 和 `next_offset=500`。保持筛选条件不变，下一次传入 `{"benchmark_type":"class_averages","limit":500,"offset":500}`，即可取回余下 20 条。
+
+使用 `benchmark_type="all"` 时，各类数据独立分页。查看 `pagination` 中每一类的 `truncated`，只对尚未取完的类别按其 `next_offset` 继续查询。
 
 详见 [全量数据 MCP 契约与使用手册](docs/contracts/mcp-data-server.md) 与 [核心实现](backend/app/mcp/)。
 
@@ -274,7 +296,7 @@ docs/       功能契约、架构、规划和验收文档
 
 - [教学平台导入与官方对比](docs/contracts/teaching-platform.md)
 - [逐人作业与成绩分析](docs/contracts/student-homework-analysis.md)
-- [AI / MCP 契约](docs/contracts/p6-ai-mcp.md)
+- [当前数据 MCP 契约](docs/contracts/mcp-data-server.md)
 - [总体规划（含历史阶段状态）](docs/planning/01-master-plan.md)
 - [功能取舍](docs/planning/02-feature-decisions.md) · [架构](docs/planning/03-architecture.md)
 - [验收标准](docs/planning/05-acceptance.md)
