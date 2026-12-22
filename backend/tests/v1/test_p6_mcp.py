@@ -1,71 +1,26 @@
-"""P6/P0-A2 MCP ws 工具测试（契约 docs/contracts/p6-ai-mcp.md §4/§0.1；A01）。
+"""全量数据 MCP 端到端多维分析集成测试（基于 v1_seed 双工作台完整夹具）。
 
-- mode 缺省 / 非法 → 错误结果（422 invalid_scope_param 语义，模型可读）
-- 带 mode 调用 → 服务端重新解析 scope，走 chat_tools 同一注册表：
-  与 /api/v1 端点同数值；会话落 ChatSession(type='mcp')
-- 同源性（A01/P0-A2）：同一 scope 下 MCP 调用结果 == 应用内
-  execute_session_tool 结果（teaching/homeroom 两域代表工具 + 域投影）
-- P0-A2：tools/list = chat_tools 注册表全量工具（mode 必填注入；P1-B4 起含
-  第 25 个 get_diagnosis_summary，2026-10-23 AI 覆盖补齐至 28 个）；
-  旧 20 工具退出主链（默认不可见不可调用，仅 MCP_LEGACY_TOOLS=1 显式
-  开启时以 deprecated 兼容入口出现）
+验证外部智能体可独立于应用内置分析能力，通过 MCP 完整调用：
+- 跨工作台学生主数据、学号别名、行政班/教学班在籍记录与显式跨域关联（get_students_dataset）
+- 扁平化原始成绩事实，精确保留缺考 NULL（is_absent=True）与真实 0 分（get_scores_dataset）
+- 作业批次、逐人例外明细、统计排除标记及隐式已交展开（get_homework_dataset）
+- 成长档案与多指标干预目标/基线（get_notes_and_interventions_dataset）
+- 官方全年级班级均分、名次段、教学质量分析表与阈值（get_official_benchmarks_dataset）
+- 自由只读多表 JOIN + 窗口函数 + JSON 展开分析（execute_readonly_sql）
+- 真正的物理只读：全部调用后 chat_session 零写入
 """
+
+from __future__ import annotations
 
 import json
 import os
 import sys
+from datetime import date
 
 import pytest
 
-STRONG_TOKEN = "e" * 48  # >= 32 且非占位符
+STRONG_TOKEN = "e" * 48
 EXAM_E1 = "2025期中"
-
-# P0-A2：MCP 默认目录 = chat_tools.TOOL_REGISTRY 全量工具（与应用内 AI
-# 同一注册表，顺序即注册顺序；tests/test_mcp.py 冻结同一清单；P1-B4 起
-# 含第 25 个 get_diagnosis_summary，2026-10-23 AI 覆盖补齐至 28 个）。
-EXPECTED_TOOL_ORDER = (
-    "search_students",
-    "get_student_profile",
-    "get_exam_list",
-    "get_exam_stats",
-    "get_scores_table",
-    "get_homework_summary",
-    "get_homework_student",
-    "get_homework_correlation",
-    "get_class_comparison",
-    "get_class_averages",
-    "get_weekly_focus",
-    "get_exam_focus",
-    "get_student_trends",
-    "get_rank_metrics",
-    "get_rank_frequency",
-    "get_rank_range",
-    "get_rank_distribution",
-    "get_score_bands",
-    "get_homework_warnings",
-    "get_homework_assignments",
-    "get_homework_assignment_detail",
-    "get_student_notes",
-    "get_academic_years",
-    "get_exam_students",
-    # P1-B4 诊断摘要（第 25 个工具，契约 docs/diagnosis-roadmap/p1-contracts.md §6.3）
-    "get_diagnosis_summary",
-    # 2026-10-23 AI 覆盖补齐（第 26-28 个工具）
-    "get_rank_bands",
-    "get_teaching_score_bands",
-    "get_homework_student_subjects",
-)
-
-# 旧 MCP 工具（chat/tools.py 旧注册表）：默认退出主链
-LEGACY_TOOL_ORDER = (
-    "list_exams", "student_lookup", "student_identity_lookup",
-    "student_exam_detail", "student_trend", "student_learning_profile",
-    "class_trend", "compare_classes", "focus_list", "subject_weakness",
-    "subject_progress_ranking", "multi_exam_progress_ranking", "band_trend",
-    "custom_rank_band_trend", "rank_range_filter", "rank_frequency_stat",
-    "student_homework_summary", "class_homework_ranking",
-    "homework_grade_correlation", "student_notes",
-)
 
 
 def _auth_headers():
@@ -77,288 +32,336 @@ def _auth_headers():
     }
 
 
-def _post(client, body):
-    return client.post("/mcp/", json=body, headers=_auth_headers())
-
-
-def _call(client, name, arguments) -> dict:
-    """tools/call 并返回 result 对象。"""
-    resp = _post(
-        client,
-        {
+def _call(client, name, arguments=None) -> dict:
+    resp = client.post(
+        "/mcp/",
+        json={
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
+            "params": {"name": name, "arguments": arguments or {}},
         },
+        headers=_auth_headers(),
     )
     assert resp.status_code == 200, resp.text
     return resp.json()["result"]
 
 
-def _payload(result) -> dict:
-    return json.loads(result["content"][0]["text"])
+def _payload(client, name, arguments=None) -> dict:
+    res = _call(client, name, arguments)
+    assert res.get("isError") is not True, res
+    return json.loads(res["content"][0]["text"])
 
 
-def _in_app_tool_result(name, tool_args, mode):
-    """应用内 AI 同一受控路径的结果（同一注册表 execute_session_tool）。"""
-    from app.api import current_teacher_id
-    from app.api.chat_tools import execute_session_tool, resolve_scope_snapshot
+@pytest.fixture(scope="module")
+def rich_mcp_client(v1_seed):
+    """在 v1_seed 基础上补齐作业、成长/干预档案、官方均分/名次段/教学质量表，供全维度验证。"""
+    from app.db import workspace_models as wm
     from app.db.models import SessionLocal
 
     db = SessionLocal()
     try:
-        teacher_id = current_teacher_id(db)
-        snapshot = resolve_scope_snapshot(db, teacher_id, mode)
-        return execute_session_tool(db, snapshot, name, dict(tool_args), teacher_id)
+        # 1. 作业批次（甲乙丙应交；乙缺交，丙请假，甲隐式已交；丙列入统计排除）
+        hw_assign = wm.HomeworkAssignment(
+            data_domain="homeroom",
+            class_ref_id=v1_seed.h6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="物理",
+            homework_type="每日练习",
+            assigned_date=date(2025, 11, 1),
+            due_date=date(2025, 11, 2),
+            batch_token="mcp-test-batch-1",
+            expected_members_json=json.dumps([v1_seed.jia_h_id, v1_seed.yi_h_id, v1_seed.bing_h_id]),
+            status="active",
+        )
+        db.add(hw_assign)
+        db.flush()
+        db.add_all([
+            wm.HomeworkSubmission(
+                assignment_id=hw_assign.id,
+                person_id=v1_seed.yi_h_id,
+                submission_status="missing",
+                evaluation="未交",
+            ),
+            wm.HomeworkSubmission(
+                assignment_id=hw_assign.id,
+                person_id=v1_seed.bing_h_id,
+                submission_status="excused",
+                evaluation="病假",
+            ),
+            wm.HomeworkStatsExclusion(
+                data_domain="homeroom",
+                class_ref_id=v1_seed.h6_id,
+                identity_id=v1_seed.bing_h_id,
+            ),
+        ])
+
+        # 2. 成长档案 + 结构化干预与多指标目标
+        note = wm.WsStudentNote(
+            data_domain="homeroom",
+            person_id=v1_seed.yi_h_id,
+            date=date(2025, 11, 10),
+            category="谈话",
+            content="期中后针对数学与物理错题整理进行面谈。",
+            follow_up="两周后抽查错题本",
+            follow_up_done=0,
+            problem="物理力学大题失分多",
+            subject_scope="物理",
+            measures="每周完成 2 道专题精练",
+            target_metric="subject:物理",
+            baseline_value={"value": 84.0, "exam_name": EXAM_E1},
+            start_date=date(2025, 11, 10),
+            review_date=date(2025, 11, 24),
+            status="open",
+        )
+        db.add(note)
+        db.flush()
+        db.add(
+            wm.WsInterventionTarget(
+                note_id=note.id,
+                metric="subject:物理",
+                baseline_value={"value": 84.0, "unit": "raw"},
+                status="open",
+            )
+        )
+
+        # 3. 官方全年级班级均分表 + 名次段表 + 教学质量表
+        db.add(
+            wm.WorkspaceClassAverage(
+                data_domain="homeroom",
+                academic_year_id=v1_seed.ay_id,
+                exam_name=EXAM_E1,
+                exam_date=date(2025, 11, 6),
+                grade=2,
+                class_type="平行",
+                class_num=6,
+                teacher_name="测试班主任",
+                subject_averages={"语文": 82.5, "物理": 80.7, "化学": 0},
+                total_averages={"主三门": 239.3},
+            )
+        )
+        db.add(
+            wm.WorkspaceRankBand(
+                data_domain="homeroom",
+                academic_year_id=v1_seed.ay_id,
+                exam_name=EXAM_E1,
+                exam_date=date(2025, 11, 6),
+                grade=2,
+                total_type="主三门",
+                class_num=6,
+                teacher_name="测试班主任",
+                bands=[{"label": "前50", "lo": 1, "hi": 50, "count": 4}],
+            )
+        )
+        t_exam = wm.TeachingExamScope(
+            academic_year_id=v1_seed.ay_id,
+            grade=2,
+            subject="物理",
+            exam_name=EXAM_E1,
+            exam_date=date(2025, 11, 6),
+            class_snapshot=[{"label": "T6"}],
+            aggregates=[{"scope": "grade", "avg": 81.2}],
+        )
+        db.add(t_exam)
+        db.flush()
+        db.add(
+            wm.TeachingClassQuality(
+                exam_id=t_exam.id,
+                class_kind="teaching",
+                class_label="T6",
+                metrics={"avg": 88.0, "pass_rate": 1.0},
+                source={"file": "synthetic.xlsx"},
+            )
+        )
+        db.commit()
     finally:
         db.close()
 
-
-@pytest.fixture(scope="module")
-def mcp_client(v1_seed):
-    """启用 MCP 的 fresh app（模块级：env 手工设置并在退出时恢复）。"""
     keys = ("MCP_ENABLED", "MCP_BEARER_TOKEN", "MCP_ALLOWED_HOSTS", "MCP_ALLOWED_ORIGINS")
-    original = {key: os.environ.get(key) for key in keys}
+    original = {k: os.environ.get(k) for k in keys}
     os.environ["MCP_ENABLED"] = "true"
     os.environ["MCP_BEARER_TOKEN"] = STRONG_TOKEN
     os.environ.pop("MCP_ALLOWED_HOSTS", None)
     os.environ.pop("MCP_ALLOWED_ORIGINS", None)
     for mod in list(sys.modules):
-        if mod == "app.main" or mod.startswith("app.mcp_server"):
+        if mod == "app.main" or mod == "app.mcp_server" or mod.startswith("app.mcp."):
             del sys.modules[mod]
+
     try:
         import app.main  # noqa: F401
-
         from fastapi.testclient import TestClient
 
         with TestClient(app.main.app, base_url="http://localhost:8000") as client:
             yield client
     finally:
-        for key, value in original.items():
-            if value is None:
-                os.environ.pop(key, None)
+        for k, v in original.items():
+            if v is None:
+                os.environ.pop(k, None)
             else:
-                os.environ[key] = value
+                os.environ[k] = v
         for mod in list(sys.modules):
-            if mod == "app.main" or mod.startswith("app.mcp_server"):
+            if mod == "app.main" or mod == "app.mcp_server" or mod.startswith("app.mcp."):
                 del sys.modules[mod]
 
 
-# ────────────────────── mode 必传（缺省 422 语义） ──────────────────────
+def test_catalog_and_students_cross_domain_visibility(rich_mcp_client, v1_seed):
+    catalog = _payload(rich_mcp_client, "get_data_catalog")
+    assert catalog["dimensions"]["academic_years"]
+    assert len(catalog["dimensions"]["homeroom_teaching_links"]) == 1
+    assert "物理" in catalog["dimensions"]["subjects"]
+    assert "主三门" in catalog["dimensions"]["total_types"]
+
+    # 默认同时返回 homeroom 与 teaching 全部学生，且附带显式跨域关联而不错误合并同名戊
+    students_res = _payload(rich_mcp_client, "get_students_dataset")
+    by_id = {s["person_id"]: s for s in students_res["students"]}
+    assert {v1_seed.jia_h_id, v1_seed.jia_t_id, v1_seed.wu_t_id}.issubset(by_id.keys())
+    # 甲的 homeroom 身份显式关联到 teaching 身份，且别名完整保留
+    jia_h = by_id[v1_seed.jia_h_id]
+    assert any(lk["counterpart_person_id"] == v1_seed.jia_t_id for lk in jia_h["cross_domain_links"])
+    assert any(a["alias_value"] == "2025H6-01" for a in jia_h["aliases"])
+    # 同名「秦甲」的戊（teaching）无任何跨域关联
+    assert by_id[v1_seed.wu_t_id]["cross_domain_links"] == []
 
 
-def test_ws_tool_without_mode_rejected_422(mcp_client):
-    result = _call(mcp_client, "get_exam_stats", {"exam_name": EXAM_E1})
-    assert result["isError"] is True
-    payload = _payload(result)
-    assert payload["error"] == "invalid_scope_param"
-    assert payload["status"] == 422
-    assert "mode" in payload["detail"]
+def test_scores_dataset_preserves_absent_null_and_both_domains(rich_mcp_client, v1_seed):
+    # 全量拉取（跨两域 + 含缺考）
+    all_scores = _payload(rich_mcp_client, "get_scores_dataset", {"exam_names": [EXAM_E1]})
+    domains_seen = {r["data_domain"] for r in all_scores["rows"]}
+    assert domains_seen == {"homeroom", "teaching"}
+
+    # 丁在 teaching 域物理缺考：score=None 且 is_absent=True
+    ding_rows = [r for r in all_scores["rows"] if r["person_id"] == v1_seed.ding_t_id]
+    assert len(ding_rows) == 1
+    assert ding_rows[0]["score"] is None
+    assert ding_rows[0]["is_absent"] is True
+
+    # include_absent=False 时自动排除缺考行
+    present_only = _payload(
+        rich_mcp_client,
+        "get_scores_dataset",
+        {"data_domain": "teaching", "subjects": ["物理"], "include_absent": False},
+    )
+    assert all(r["score"] is not None and r["is_absent"] is False for r in present_only["rows"])
+    assert v1_seed.ding_t_id not in {r["person_id"] for r in present_only["rows"]}
 
 
-def test_ws_tool_with_invalid_mode_rejected_422(mcp_client):
-    result = _call(mcp_client, "search_students", {"mode": "admin", "q": "秦"})
-    assert result["isError"] is True
-    payload = _payload(result)
-    assert payload["error"] == "invalid_scope_param"
-    assert payload["status"] == 422
+def test_homework_dataset_explicit_and_expanded_implicit_submitted(rich_mcp_client, v1_seed):
+    compact = _payload(rich_mcp_client, "get_homework_dataset", {"subjects": ["物理"]})
+    assert compact["assignment_count"] == 1
+    assert compact["assignments"][0]["expected_count"] == 3
+    # 紧凑模式下只返回 2 条显式例外（乙缺交、丙请假）
+    assert compact["submission_count"] == 2
+
+    expanded = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {"subjects": ["物理"], "expand_implicit_submitted": True},
+    )
+    assert expanded["submission_count"] == 3
+    by_pid = {s["person_id"]: s for s in expanded["submissions"]}
+    assert by_pid[v1_seed.jia_h_id]["submission_status"] == "submitted"
+    assert by_pid[v1_seed.jia_h_id]["is_implicit"] is True
+    assert by_pid[v1_seed.yi_h_id]["submission_status"] == "missing"
+    assert by_pid[v1_seed.yi_h_id]["is_implicit"] is False
+    assert by_pid[v1_seed.bing_h_id]["submission_status"] == "excused"
+    assert by_pid[v1_seed.bing_h_id]["is_stats_excluded"] is True
 
 
-# ────────────────────── 带 mode：与端点同源同果 + 会话落库 ──────────────────────
+def test_notes_interventions_and_official_benchmarks_datasets(rich_mcp_client, v1_seed):
+    notes_res = _payload(
+        rich_mcp_client,
+        "get_notes_and_interventions_dataset",
+        {"only_interventions": True, "status": "open"},
+    )
+    assert notes_res["total_count"] == 1
+    note = notes_res["notes"][0]
+    assert note["person_id"] == v1_seed.yi_h_id
+    assert note["is_intervention"] is True
+    assert note["baseline_value"]["value"] == 84.0
+    assert len(note["targets"]) == 1
+    assert note["targets"][0]["metric"] == "subject:物理"
+
+    bench = _payload(rich_mcp_client, "get_official_benchmarks_dataset", {"exam_name": EXAM_E1})
+    assert len(bench["class_averages"]) == 1
+    assert bench["class_averages"][0]["subject_averages"]["化学"] == 0
+    assert len(bench["rank_bands"]) == 1
+    assert bench["rank_bands"][0]["bands"][0]["count"] == 4
+    assert len(bench["teaching_quality"]) == 1
+    assert bench["teaching_quality"][0]["class_qualities"][0]["metrics"]["avg"] == 88.0
 
 
-def test_ws_exam_stats_homeroom_matches_api_and_lands_session(mcp_client):
-    result = _call(mcp_client, "get_exam_stats", {"mode": "homeroom", "exam_name": EXAM_E1})
-    assert result.get("isError") is not True
-    payload = _payload(result)
-    api = mcp_client.get(f"/api/v1/homeroom/analysis/exams/{EXAM_E1}/stats").json()
-    assert payload["subjects"] == api["subjects"]
-    assert payload["totals"] == api["totals"]
-    assert payload["cohort_size"] == api["cohort_size"]
-
-    # 契约 §4：MCP 会话同样存 chat_session（type='mcp'），结果体本身与应用
-    # 内工具结果同构（无 MCP 侧注入键）；会话行按最新一条核对。
+def test_multidimensional_analytical_sql_and_zero_db_writes(rich_mcp_client, v1_seed):
+    """验证外部智能体可自由组合跨工作台成绩 + 作业 JSON 展开 + 干预记录做独立多维 SQL 分析，且零落库写入。"""
     from app.db.models import SessionLocal
     from app.db.workspace_models import ChatSession
 
     db = SessionLocal()
     try:
-        row = (
-            db.query(ChatSession)
-            .filter(ChatSession.type == "mcp")
-            .order_by(ChatSession.id.desc())
-            .first()
-        )
-        assert row is not None
-        assert row.status == "open"
-        scope = json.loads(row.scope_json)
-        assert scope["mode"] == "homeroom"
-        assert scope["cohort_size"] == 3
+        before_sessions = db.query(ChatSession).count()
     finally:
         db.close()
 
-
-def test_ws_exam_stats_teaching_matches_api(mcp_client):
-    result = _call(mcp_client, "get_exam_stats", {"mode": "teaching", "exam_name": EXAM_E1})
-    payload = _payload(result)
-    api = mcp_client.get(f"/api/v1/teaching/analysis/exams/{EXAM_E1}/stats").json()
-    assert payload["subject"] == api["subject"] == "物理"
-    assert payload["avg"] == api["avg"]
-    assert payload["valid_count"] == api["valid_count"]
-
-
-def test_ws_scores_table_matches_api(mcp_client):
-    result = _call(mcp_client, "get_scores_table", {"mode": "homeroom", "exam_name": EXAM_E1})
-    payload = _payload(result)
-    api = mcp_client.get(
-        "/api/v1/scores", params={"mode": "homeroom", "exam_name": EXAM_E1}
-    ).json()
-    assert payload["rows"] == api["rows"]
-
-
-def test_ws_search_students_domain_semantics(mcp_client, v1_seed):
-    result = _call(mcp_client, "search_students", {"mode": "homeroom", "q": "秦甲"})
-    payload = _payload(result)
-    # teaching 域同名「秦甲」（戊）不可见于 homeroom 会话
-    assert [item["name"] for item in payload["students"]] == ["秦甲"]
-    assert payload["cohort_size"] == 3
-
-
-# ────────────────────── 同源性（A01）：MCP == 应用内工具结果 ──────────────────────
-
-
-def test_mcp_equals_in_app_result_both_modes(mcp_client, v1_seed):
-    """P0-A2 核心同源性：同一 scope 下 MCP 调用结果 == 应用内
-    execute_session_tool 结果（homeroom/teaching 两域代表工具，含成员守卫
-    正向路径与 homeroom subject 过滤参数透传）。"""
-    cases = (
-        ("homeroom", "search_students", {"q": "秦甲"}),
-        ("homeroom", "search_students", {}),
-        ("homeroom", "get_exam_list", {}),
-        ("homeroom", "get_exam_stats", {"exam_name": EXAM_E1}),
-        ("homeroom", "get_scores_table", {"exam_name": EXAM_E1}),
-        ("homeroom", "get_scores_table", {"exam_name": EXAM_E1, "subject": "语文"}),
-        ("homeroom", "get_exam_students", {"exam_name": EXAM_E1}),
-        ("homeroom", "get_class_averages", {"exam_name": EXAM_E1}),
-        ("homeroom", "get_student_profile", {"person_id": v1_seed.jia_h_id}),
-        ("teaching", "search_students", {}),
-        ("teaching", "get_exam_stats", {"exam_name": EXAM_E1}),
-        ("teaching", "get_scores_table", {"exam_name": EXAM_E1}),
-        ("teaching", "get_student_profile", {"person_id": v1_seed.jia_t_id}),
+    sql = """
+    WITH hw AS (
+        SELECT
+            CAST(je.value AS INTEGER) AS person_id,
+            COUNT(*) AS expected_hw,
+            SUM(CASE WHEN hs.submission_status = 'missing' THEN 1 ELSE 0 END) AS missing_hw
+        FROM homework_assignment ha
+        JOIN json_each(ha.expected_members_json) je
+        LEFT JOIN homework_submission hs
+            ON hs.assignment_id = ha.id AND hs.person_id = CAST(je.value AS INTEGER)
+        WHERE ha.status = 'active'
+        GROUP BY CAST(je.value AS INTEGER)
     )
-    for req_id, (mode, name, tool_args) in enumerate(cases, start=50):
-        result = _call(mcp_client, name, {"mode": mode, **tool_args})
-        assert result.get("isError") is not True, (mode, name, tool_args, result)
-        assert _payload(result) == _in_app_tool_result(name, tool_args, mode), (
-            mode, name, tool_args, "MCP 与应用内结果不一致"
-        )
-
-
-def test_class_comparison_domain_projection_matches_in_app(mcp_client, v1_seed):
-    """域投影同源（Q01/P0-A2）：get_class_comparison 为 teaching 专属——
-    teaching 会话可调且与应用内同果；homeroom 会话拒绝且错误文本与
-    应用内逐字一致。"""
-    ok = _call(mcp_client, "get_class_comparison", {"mode": "teaching", "exam_name": EXAM_E1})
-    assert ok.get("isError") is not True
-    assert _payload(ok) == _in_app_tool_result(
-        "get_class_comparison", {"exam_name": EXAM_E1}, "teaching"
+    SELECT
+        ls.homeroom_identity_id,
+        sh.display_name AS student_name,
+        sf_total.score AS main3_total,
+        sf_t.score AS teaching_physics,
+        COALESCE(hw.expected_hw, 0) AS expected_hw,
+        COALESCE(hw.missing_hw, 0) AS missing_hw,
+        (SELECT COUNT(*) FROM ws_student_note n WHERE n.person_id = ls.homeroom_identity_id AND n.status = 'open') AS open_interventions,
+        RANK() OVER (ORDER BY sf_total.score DESC) AS linked_rank
+    FROM linked_student ls
+    JOIN homeroom_teaching_link htl ON htl.id = ls.link_id AND htl.status = 'active'
+    JOIN ws_student_identity sh ON sh.id = ls.homeroom_identity_id
+    LEFT JOIN score_fact sf_total
+        ON sf_total.identity_id = ls.homeroom_identity_id
+       AND sf_total.data_domain = 'homeroom'
+       AND sf_total.total_type = '主三门'
+       AND sf_total.exam_name = :exam_name
+    LEFT JOIN score_fact sf_t
+        ON sf_t.identity_id = ls.teaching_identity_id
+       AND sf_t.data_domain = 'teaching'
+       AND sf_t.subject = htl.subject
+       AND sf_t.exam_name = :exam_name
+    LEFT JOIN hw ON hw.person_id = ls.homeroom_identity_id
+    ORDER BY linked_rank, ls.homeroom_identity_id
+    """
+    res = _payload(
+        rich_mcp_client,
+        "execute_readonly_sql",
+        {"sql": sql, "params": {"exam_name": EXAM_E1}},
     )
+    assert res["row_count"] == 2
+    assert res["rows"][0]["homeroom_identity_id"] == v1_seed.jia_h_id
+    assert res["rows"][0]["main3_total"] == 275.0
+    assert res["rows"][0]["teaching_physics"] == 91.0
+    assert res["rows"][0]["missing_hw"] == 0
+    assert res["rows"][0]["open_interventions"] == 0
+    assert res["rows"][0]["linked_rank"] == 1
 
-    denied = _call(mcp_client, "get_class_comparison", {"mode": "homeroom", "exam_name": EXAM_E1})
-    assert denied["isError"] is True
-    assert _payload(denied) == _in_app_tool_result(
-        "get_class_comparison", {"exam_name": EXAM_E1}, "homeroom"
-    )
-    assert "tool_not_in_scope" == _payload(denied)["error"]
+    assert res["rows"][1]["homeroom_identity_id"] == v1_seed.yi_h_id
+    assert res["rows"][1]["teaching_physics"] == 85.0
+    assert res["rows"][1]["missing_hw"] == 1
+    assert res["rows"][1]["open_interventions"] == 1
+    assert res["rows"][1]["linked_rank"] == 2
 
-
-def test_ws_out_of_scope_person_rejected_text(mcp_client, v1_seed):
-    result = _call(
-        mcp_client, "get_student_profile", {"mode": "homeroom", "person_id": v1_seed.wu_t_id}
-    )
-    assert result["isError"] is True
-    payload = _payload(result)
-    assert "该学生不在当前会话范围" in payload["detail"]
-
-
-# ────────────────────── Q09/P0-A2：tools/list 发布全量注册表 ──────────────────────
-
-
-def _list_tools(client) -> list:
-    resp = _post(client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert resp.status_code == 200
-    return resp.json()["result"]["tools"]
-
-
-def test_catalog_is_full_registry_without_legacy(mcp_client):
-    """P0-A2：目录 = chat_tools 注册表全量工具（与应用内 AI 同一注册表，
-    顺序即注册顺序），旧 20 工具默认不出现；每个条目 mode 必填注入。"""
-    tools = _list_tools(mcp_client)
-    names = [t["name"] for t in tools]
-    assert names == list(EXPECTED_TOOL_ORDER)
-    assert not (set(names) & set(LEGACY_TOOL_ORDER))
-    by_name = {t["name"]: t for t in tools}
-    for name in EXPECTED_TOOL_ORDER:
-        schema = by_name[name]["inputSchema"]
-        assert "mode" in schema["required"]
-        assert schema["properties"]["mode"]["enum"] == ["homeroom", "teaching"]
-        assert "必填" in schema["properties"]["mode"]["description"]
-        assert "mode" in by_name[name]["description"]
-        ann = by_name[name]["annotations"]
-        assert ann["readOnlyHint"] is True and ann["destructiveHint"] is False
-
-
-def test_ws_discovery_then_call_flow_matches_api(mcp_client):
-    """Q09 发现→调用全流程：list 找到 get_exam_stats → 带 mode 调用 →
-    结果与 /api/v1 端点一致；缺 mode → isError（正常客户端路径）。"""
-    tools = _list_tools(mcp_client)
-    spec = next(t for t in tools if t["name"] == "get_exam_stats")
-    assert "mode" in spec["inputSchema"]["required"]
-
-    result = _call(mcp_client, spec["name"], {"mode": "homeroom", "exam_name": EXAM_E1})
-    assert result.get("isError") is not True
-    payload = _payload(result)
-    api = mcp_client.get(f"/api/v1/homeroom/analysis/exams/{EXAM_E1}/stats").json()
-    assert payload["subjects"] == api["subjects"]
-    assert payload["totals"] == api["totals"]
-    assert payload["cohort_size"] == api["cohort_size"]
-
-
-# ────────────────────── P0-A2：旧工具退出主链 ──────────────────────
-
-
-def test_legacy_tool_not_callable_by_default(mcp_client):
-    """旧只读工具退出主链：默认（未设 MCP_LEGACY_TOOLS）不可见也不可调用。"""
-    result = _call(mcp_client, "list_exams", {"grade": 2})
-    assert result["isError"] is True
-    assert "未知或不可经 MCP 调用的工具" in _payload(result)["error"]
-
-
-def test_legacy_compat_opt_in_deprecated_and_callable(mcp_client, monkeypatch):
-    """显式开启 MCP_LEGACY_TOOLS=1：旧 20 工具以 deprecated 兼容入口追加在
-    全部新工具之后（description 前缀 + _meta.deprecated），调用走旧
-    execute_tool 独立路径、参数原样透传、无需 mode。"""
-    import app.chat.tools as legacy_chat_tools
-
-    monkeypatch.setenv("MCP_LEGACY_TOOLS", "true")
-    tools = _list_tools(mcp_client)
-    names = [t["name"] for t in tools]
-    assert names[: len(EXPECTED_TOOL_ORDER)] == list(EXPECTED_TOOL_ORDER)
-    assert names[len(EXPECTED_TOOL_ORDER):] == list(LEGACY_TOOL_ORDER)
-    by_name = {t["name"]: t for t in tools}
-    for name in LEGACY_TOOL_ORDER:
-        assert by_name[name]["description"].startswith("[deprecated] "), name
-        assert by_name[name]["_meta"]["deprecated"] is True, name
-
-    captured = {}
-
-    def fake_execute_tool(name, args):
-        captured["name"] = name
-        captured["args"] = args
-        return {"echo": True}
-
-    monkeypatch.setattr(legacy_chat_tools, "execute_tool", fake_execute_tool)
-    result = _call(mcp_client, "list_exams", {"grade": 2, "extra": "keep-me"})
-    assert result.get("isError") is not True
-    assert captured == {"name": "list_exams", "args": {"grade": 2, "extra": "keep-me"}}
+    # 真正的 100% 物理只读：chat_session 零新增
+    db = SessionLocal()
+    try:
+        after_sessions = db.query(ChatSession).count()
+    finally:
+        db.close()
+    assert after_sessions == before_sessions

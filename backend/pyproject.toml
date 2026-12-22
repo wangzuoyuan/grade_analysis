@@ -18,6 +18,9 @@ dependencies = [
     "pypinyin>=0.53.0",
 ]
 
+[project.scripts]
+grade-analysis-mcp = "app.mcp.cli:main"
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
