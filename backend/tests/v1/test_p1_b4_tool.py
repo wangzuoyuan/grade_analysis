@@ -81,36 +81,6 @@ def test_domain_projection_includes_diagnosis_summary():
     assert TOOL_NAME in teaching
 
 
-# ────────────────────── MCP 目录：注册表机制自动含第 25 个 ──────────────────────
-
-
-def test_mcp_catalog_contains_25th_tool_same_source():
-    """契约 §6.3：新工具自动进入 MCP 目录（P0-A2 注册表机制）——
-    目录中的 get_diagnosis_summary 条目与应用内注册表同名同源
-    （description/schema 同一来源）。"""
-    from app.api.chat_tools import TOOL_NAMES, TOOL_REGISTRY
-    from app.mcp_server import validate_required_tools, ws_tool_catalog
-
-    catalog = ws_tool_catalog()
-    assert [t["name"] for t in catalog] == list(TOOL_NAMES)
-    # 2026-10-23 AI 覆盖补齐后目录共 28 个；本工具仍在第 25 位
-    assert len(catalog) == 28
-    assert catalog[24]["name"] == TOOL_NAME
-    spec = next(s for s in TOOL_REGISTRY if s.name == TOOL_NAME)
-    entry = catalog[24]
-    # 同名同源：description = 注册表原文 + MCP 调用说明；schema = 注册表
-    # schema 注入必填 mode，person_id/academic_year_id 原样保留
-    assert entry["description"].startswith(spec.description)
-    assert "mode" in entry["description"]
-    schema = entry["inputSchema"]
-    assert schema["required"][0] == "mode"
-    for key in ("person_id", "academic_year_id"):
-        assert schema["properties"][key] == spec.input_schema["properties"][key]
-    assert entry["annotations"].read_only_hint is True
-    # 目录一致性门（fail closed）：目录与注册表逐项相等才放行
-    validate_required_tools()
-
-
 # ────────────────────── not_available 引导（B1/B2 未部署） ──────────────────────
 
 

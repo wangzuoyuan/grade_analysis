@@ -1,147 +1,131 @@
-"""只读 MCP 服务端测试（P0-A2：MCP 全面接入新版工具体系）。
+"""全量只读数据 MCP 服务端测试（grade-analysis-data-mcp v2）。
 
 覆盖：
-- 未启用时现有应用行为不变（无挂载、无 mcp SDK 导入、/api 正常、/mcp 404）
-- 启用但 token 缺失/空白/弱占位符/过短 → fail closed（mount_mcp 抛错）
-- 缺 token / 错误 token / 畸形 Authorization → 401 + WWW-Authenticate: Bearer，不回显 token
-- 正确 token → initialize / tools/list / tools/call 全走通
-- tools/list = chat_tools 注册表全量工具（P0-A2 单一注册源，顺序=注册
-  顺序，mode 必填注入 schema，annotations 全只读）；旧 20 工具默认不出现
-- 同源性（A01）：同一 scope 下 MCP 调用结果 == 应用内 execute_session_tool
-  结果——代表工具全等断言 + 其余工具抽查 + 域投影/越界/时间语义错误路径
-  全等断言
-- 执行分发证明：monkeypatch execute_session_tool 捕获（参数原样透传，
-  mode/scope 参数由服务端消费）
-- 旧工具退出主链（P0-A2）：默认目录无旧工具、旧名称不可调用；仅
-  MCP_LEGACY_TOOLS=1 显式开启时以 deprecated 兼容入口出现（description
-  前缀 + _meta.deprecated），调用走旧 execute_tool 独立路径；旧注册表
-  新增条目不进入默认目录（read_only 条目也只在 legacy 开启时出现）
-- 新注册表扩展性：chat_tools TOOL_REGISTRY 新增 WsToolSpec 自动进入
-  MCP 目录并可调用（以注册表实际内容为准）
-- 非法 Host / Origin 被 SDK 防护拒绝（421 / 403）；无 Origin 放行；allowed hosts 可配置
-- /mcp/ 在 follow_redirects=False 下正确 token 直接 200、缺 token 直接 401；/mcp 是 307
-- 现有 chat TOOLS 恰为 TOOL_REGISTRY 的三键投影：20 个名称/顺序固定、注册表全只读
-- 现有 /api/chat 行为不变
-
-不依赖真实 NAS、真实 token、真实 LLM、git 仓库状态；全部使用合成数据。
+- 未启用时完全不影响现有应用（无挂载、不导入 mcp SDK、/api 正常、/mcp 404）
+- 启用但配置非法（token 缺失/空白/弱占位符/过短、非法策略 env）→ fail closed
+- 认证防护：缺 token / 错 token / 畸形 Authorization → 401 + WWW-Authenticate，不泄露 token
+- 协议握手与稳定面：initialize / tools/list（9 个稳定只读工具）/ resources/list（3 个动态资源）/ resources/read
+- 动态 Schema 自发现：运行时向 SQLite 新增自定义表，不改 MCP 代码即刻在 get_data_catalog /
+  describe_schema / query_table / execute_readonly_sql 中自动发现并可查
+- 三层只读 SQL 攻防：拦截 INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/PRAGMA/ATTACH/多语句注入/内部黑名单表
+- 资源护栏：递归 CTE 超时中断（query_timeout）与行数上限截断（truncated=True）
+- 可选策略裁剪：MCP_EXCLUDE_NOTES / MCP_INCLUDE_LEGACY_TABLES / MCP_ALLOWED_DOMAINS
+- 传输安全：非法 Host 421 / 非法 Origin 403 / 无 Origin 放行 / 认证早于 Host 校验 / /mcp/ vs /mcp 307
+- 本地 stdio 入口：无 MCP_BEARER_TOKEN 也可解析 --db-path 并构建 Server
+- 保留既有的独立防回归守卫：旧聊天 HTTP 端点 404 + 旧 chat.tools 三键投影不变
 """
 
+from __future__ import annotations
+
 import json
+import sqlite3
 import sys
 from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
 
-# 注册 ws 新表进共享 MetaData（与 tests/v1/conftest.py 同理；tests/conftest.py
-# 已先于本模块设置好隔离数据目录，collection 期导入是安全的）：保证
-# isolated_module_schema 的 create_all 一开始就建齐全量表——否则库内只有旧
-# 表时，应用启动的 ensure_app_schema 会把该状态判为"演进状态不明"拒绝启动。
 from app.db import workspace_models  # noqa: F401
 
-STRONG_TOKEN = "f" * 48  # 满足 >=32 且非占位符
+STRONG_TOKEN = "f" * 48  # >= 32 且非占位符
 
-# P0-A2：MCP 默认目录 = chat_tools.TOOL_REGISTRY 全量工具（与应用内 AI
-# 同一注册表），顺序即注册顺序。此处冻结全部名称与顺序（目录意外回退/漂移
-# 即失败）；注册表有意变更时需连同本清单一起更新。P1-B4 追加第 25 个
-# get_diagnosis_summary。
 EXPECTED_TOOL_ORDER = (
-    "search_students",
-    "get_student_profile",
-    "get_exam_list",
-    "get_exam_stats",
-    "get_scores_table",
-    "get_homework_summary",
-    "get_homework_student",
-    "get_homework_correlation",
-    "get_class_comparison",
-    "get_class_averages",
-    "get_weekly_focus",
-    "get_exam_focus",
-    "get_student_trends",
-    "get_rank_metrics",
-    "get_rank_frequency",
-    "get_rank_range",
-    "get_rank_distribution",
-    "get_score_bands",
-    "get_homework_warnings",
-    "get_homework_assignments",
-    "get_homework_assignment_detail",
-    "get_student_notes",
-    "get_academic_years",
-    "get_exam_students",
-    # P1-B4 诊断摘要（第 25 个工具，契约 docs/diagnosis-roadmap/p1-contracts.md §6.3）
-    "get_diagnosis_summary",
-    # 2026-10-23 AI 覆盖补齐（第 26-28 个工具）：名次段表 / 教学分数段 / 作业全科卡
-    "get_rank_bands",
-    "get_teaching_score_bands",
-    "get_homework_student_subjects",
+    "get_data_catalog",
+    "describe_schema",
+    "query_table",
+    "execute_readonly_sql",
+    "get_students_dataset",
+    "get_scores_dataset",
+    "get_homework_dataset",
+    "get_notes_and_interventions_dataset",
+    "get_official_benchmarks_dataset",
 )
 EXPECTED_TOOLS = set(EXPECTED_TOOL_ORDER)
 
-# 旧 MCP 工具（app/chat/tools.py 旧注册表）：P0-A2 起退出主链——默认目录
-# 不含、不可调用；仅 MCP_LEGACY_TOOLS=1 时以 deprecated 兼容入口追加。
+EXPECTED_RESOURCE_URIS = (
+    "grade://catalog",
+    "grade://semantics",
+    "grade://sql-recipes",
+)
+
 LEGACY_TOOL_ORDER = (
-    "list_exams", "student_lookup", "student_identity_lookup",
-    "student_exam_detail", "student_trend", "student_learning_profile",
-    "class_trend", "compare_classes", "focus_list", "subject_weakness",
-    "subject_progress_ranking", "multi_exam_progress_ranking", "band_trend",
-    "custom_rank_band_trend", "rank_range_filter", "rank_frequency_stat",
-    "student_homework_summary", "class_homework_ranking",
-    "homework_grade_correlation", "student_notes",
+    "list_exams",
+    "student_lookup",
+    "student_identity_lookup",
+    "student_exam_detail",
+    "student_trend",
+    "student_learning_profile",
+    "class_trend",
+    "compare_classes",
+    "focus_list",
+    "subject_weakness",
+    "subject_progress_ranking",
+    "multi_exam_progress_ranking",
+    "band_trend",
+    "custom_rank_band_trend",
+    "rank_range_filter",
+    "rank_frequency_stat",
+    "student_homework_summary",
+    "class_homework_ranking",
+    "homework_grade_correlation",
+    "student_notes",
 )
 LEGACY_TOOLS = set(LEGACY_TOOL_ORDER)
 
-_MCP_DESC_SUFFIX_END = "subject 同时作为工具层学科过滤参数）"
 
-
-def _set_mcp_env(monkeypatch, enabled="true", token=STRONG_TOKEN,
-                 hosts=None, origins=None, legacy=None):
+def _set_mcp_env(
+    monkeypatch,
+    enabled="true",
+    token=STRONG_TOKEN,
+    hosts=None,
+    origins=None,
+    allowed_domains=None,
+    include_legacy=None,
+    exclude_notes=None,
+    max_rows=None,
+    sql_timeout_ms=None,
+):
     monkeypatch.setenv("MCP_ENABLED", enabled)
-    if token is None:
-        monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
-    else:
-        monkeypatch.setenv("MCP_BEARER_TOKEN", token)
-    if hosts is not None:
-        monkeypatch.setenv("MCP_ALLOWED_HOSTS", hosts)
-    else:
-        monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
-    if origins is not None:
-        monkeypatch.setenv("MCP_ALLOWED_ORIGINS", origins)
-    else:
-        monkeypatch.delenv("MCP_ALLOWED_ORIGINS", raising=False)
-    if legacy is None:
-        monkeypatch.delenv("MCP_LEGACY_TOOLS", raising=False)
-    else:
-        monkeypatch.setenv("MCP_LEGACY_TOOLS", legacy)
+    for key, val in (
+        ("MCP_BEARER_TOKEN", token),
+        ("MCP_ALLOWED_HOSTS", hosts),
+        ("MCP_ALLOWED_ORIGINS", origins),
+        ("MCP_ALLOWED_DOMAINS", allowed_domains),
+        ("MCP_INCLUDE_LEGACY_TABLES", include_legacy),
+        ("MCP_EXCLUDE_NOTES", exclude_notes),
+        ("MCP_MAX_ROWS", max_rows),
+        ("MCP_SQL_TIMEOUT_MS", sql_timeout_ms),
+    ):
+        if val is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, str(val))
 
 
 def _import_fresh_main():
-    """重新 import app.main，让 MCP_ENABLED 在导入期生效。"""
     for mod in list(sys.modules):
-        if mod == "app.main" or mod.startswith("app.mcp_server"):
+        if mod in ("app.main", "app.mcp_server", "app.mcp") or mod.startswith("app.mcp."):
             del sys.modules[mod]
     import app.main  # noqa: F401
+
     return sys.modules["app.main"]
 
 
-_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-                   "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+_PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
 
 
 def _clear_proxy_env(monkeypatch):
-    """本机若设了 SOCKS/HTTP 代理，httpx 会对非 localhost 主机走代理并剥离
-    凭据，干扰 Host 校验测试；统一清掉。"""
     for var in _PROXY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
-
-
-def _no_host_auth_headers():
-    """非 localhost base_url 的客户端：不显式传 Host（显式 Host 与 URL host
-    不一致时 httpx 会剥离 Authorization），由 httpx 生成正确 Host。"""
-    h = _auth_headers()
-    h.pop("Host", None)
-    return h
 
 
 def _auth_headers(extra=None):
@@ -156,9 +140,13 @@ def _auth_headers(extra=None):
     return h
 
 
+def _no_host_auth_headers():
+    h = _auth_headers()
+    h.pop("Host", None)
+    return h
+
+
 def _post(client, body, headers):
-    # 规范 URL 用 /mcp/（带尾斜杠）：/mcp 会被 FastAPI mount 307 重定向，
-    # TestClient 默认跟随会掩盖真实响应，因此测试一律直接打 /mcp/。
     return client.post("/mcp/", json=body, headers=headers)
 
 
@@ -167,68 +155,32 @@ def _ok(resp):
     return resp.json()
 
 
-# ─────────────────────── 未启用：完全不影响现有应用 ───────────────────────
-
-def test_disabled_no_mount_and_apis_healthy(monkeypatch):
-    _set_mcp_env(monkeypatch, enabled="")
-    for m in [k for k in sys.modules if k == "mcp" or k.startswith("mcp.")]:
-        del sys.modules[m]
-    main = _import_fresh_main()
-    from starlette.routing import Mount
-    assert not any(isinstance(r, Mount) and r.path == "/mcp" for r in main.app.routes)
-    assert not any(k == "mcp" or k.startswith("mcp.") for k in sys.modules)
-    with TestClient(main.app) as c:
-        assert c.get("/api/health").json()["ok"] is True
-        r = c.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        assert r.status_code == 404
-        r2 = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                    follow_redirects=False)
-        assert r2.status_code == 404
-
-
-# ─────────────────────── 启用但配置非法：fail closed ───────────────────────
-
-def test_enabled_missing_token_fails_closed(monkeypatch):
-    _set_mcp_env(monkeypatch, token=None)
-    from app import mcp_server
-    with pytest.raises(mcp_server.MCPConfigError):
-        mcp_server.mount_mcp()
-
-
-def test_enabled_blank_or_weak_token_fails_closed(monkeypatch):
-    from app import mcp_server
-    for bad in ["   ", "changeme", "your_token_here", "secret", "12345678",
-                "short-token-1234", "fffffffffffffffffffffffffffffff"]:
-        _set_mcp_env(monkeypatch, token=bad)
-        with pytest.raises(mcp_server.MCPConfigError):
-            mcp_server.mount_mcp()
-
-
-def test_main_import_fails_closed_when_enabled_without_token(monkeypatch):
-    """端到端 fail closed：MCP_ENABLED 开着但 token 缺失时，app.main 在
-    导入（= uvicorn 启动）阶段就抛 MCPConfigError，而不是带病服务。"""
-    import pytest as _pytest
-
-    _set_mcp_env(monkeypatch, token=None)
-    with _pytest.raises(Exception) as excinfo:
-        _import_fresh_main()
-    assert "MCP_BEARER_TOKEN" in str(excinfo.value)
-
-
-def test_validate_fails_closed_when_catalog_drifts_from_registry(monkeypatch):
-    """目录一致性校验：ws_tool_catalog 与注册表名称序列不一致 → 启动失败
-    （防止目录生成被意外过滤/回退，P0-A2 单一注册源 fail closed）。"""
-    _set_mcp_env(monkeypatch)
-    import app.api.chat_tools as chat_tools_mod
-    from app import mcp_server
-
-    original = mcp_server.ws_tool_catalog
-    monkeypatch.setattr(
-        mcp_server, "ws_tool_catalog",
-        lambda: original()[:-1],  # 模拟目录生成意外丢一个工具
+def _mcp_call(client, name, arguments=None, req_id=1):
+    r = _ok(
+        _post(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments or {}},
+            },
+            _auth_headers(),
+        )
     )
-    with pytest.raises(mcp_server.MCPConfigError):
-        mcp_server.validate_required_tools()
+    return r["result"]
+
+
+def _mcp_payload(client, name, arguments=None, req_id=1):
+    result = _mcp_call(client, name, arguments, req_id)
+    assert result.get("isError") is not True, result
+    return json.loads(result["content"][0]["text"])
+
+
+def _mcp_error(client, name, arguments=None, req_id=1):
+    result = _mcp_call(client, name, arguments, req_id)
+    assert result.get("isError") is True, result
+    return json.loads(result["content"][0]["text"])
 
 
 @pytest.fixture()
@@ -243,17 +195,12 @@ def client(mcp_app):
         yield c
 
 
-_WS_EXAM = "2099期中"
-
-
 @pytest.fixture(scope="module")
-def ws_seed():
-    """最小合成样本（同源性/发现→调用全流程用）：教师绑定高二6班 + 2 名
-    学生 + 一场考试的语文/主三门总分。在班有效期取 2025-09-01（早于 as_of
-    =当天，快照成员可解析）；学年/考试日期用 2099 合成值。ws 表已随本模块
-    顶层导入注册，isolated_module_schema 建齐。"""
+def sample_seed():
+    """最小合成样本：包含学年、行政班、2 名学生、1 场考试（含缺考与真实 0 分）及 1 条成长记录。"""
     from app.db import workspace_models as wm
-    from app.db.models import HomeworkSetting, SessionLocal, Teacher
+    from app.db.models import Exam, HomeworkSetting, SessionLocal, Teacher
+
     db = SessionLocal()
     db.merge(Teacher(id=1, name="测试班主任", target_class_high2=6))
     db.merge(HomeworkSetting(key="active_grade", value="2"))
@@ -269,606 +216,785 @@ def ws_seed():
     )
     db.add(h6)
     db.flush()
-    idents = []
-    for display_name in ("测试甲", "测试乙"):
-        ident = wm.WsStudentIdentity(data_domain="homeroom", display_name=display_name)
-        db.add(ident)
-        idents.append(ident)
+
+    s1 = wm.WsStudentIdentity(data_domain="homeroom", display_name="测试甲", xueji=1)
+    s2 = wm.WsStudentIdentity(data_domain="homeroom", display_name="测试乙", xueji=3)
+    db.add_all([s1, s2])
     db.flush()
-    for ident, seat in zip(idents, (1, 2)):
-        db.add(
-            wm.Enrollment(
-                admin_class_id=h6.id,
-                identity_id=ident.id,
-                status="active",
-                valid_from=date(2025, 9, 1),
-                seat_no=seat,
-            )
-        )
-    for ident, chinese, total in ((idents[0], 88.0, 275.0), (idents[1], 76.0, 236.0)):
-        db.add(
-            wm.ScoreFact(
-                data_domain="homeroom",
-                academic_year_id=ay.id,
-                exam_name=_WS_EXAM,
-                exam_date=date(2099, 11, 6),
-                class_ref_id=h6.id,
-                identity_id=ident.id,
-                subject="语文",
-                score=chinese,
-                source="synthetic-test",
-            )
-        )
-        db.add(
-            wm.ScoreFact(
-                data_domain="homeroom",
-                academic_year_id=ay.id,
-                exam_name=_WS_EXAM,
-                exam_date=date(2099, 11, 6),
-                class_ref_id=h6.id,
-                identity_id=ident.id,
-                total_type="主三门",
-                score=total,
-                source="synthetic-test",
-            )
-        )
+
+    db.add_all([
+        wm.Enrollment(admin_class_id=h6.id, identity_id=s1.id, status="active", valid_from=date(2099, 9, 1), seat_no=1),
+        wm.Enrollment(admin_class_id=h6.id, identity_id=s2.id, status="active", valid_from=date(2099, 9, 1), seat_no=2),
+        wm.ScoreFact(
+            data_domain="homeroom",
+            academic_year_id=ay.id,
+            exam_name="2099期中",
+            exam_date=date(2099, 11, 6),
+            class_ref_id=h6.id,
+            identity_id=s1.id,
+            subject="语文",
+            score=88.0,
+            grade_percentile=0.15,
+            source="synthetic-test",
+        ),
+        wm.ScoreFact(
+            data_domain="homeroom",
+            academic_year_id=ay.id,
+            exam_name="2099期中",
+            exam_date=date(2099, 11, 6),
+            class_ref_id=h6.id,
+            identity_id=s2.id,
+            subject="语文",
+            score=None,  # 缺考
+            source="synthetic-test",
+        ),
+        wm.ScoreFact(
+            data_domain="homeroom",
+            academic_year_id=ay.id,
+            exam_name="2099期中",
+            exam_date=date(2099, 11, 6),
+            class_ref_id=h6.id,
+            identity_id=s2.id,
+            subject="数学",
+            score=0.0,  # 真实 0 分
+            source="synthetic-test",
+        ),
+        wm.WsStudentNote(
+            data_domain="homeroom",
+            person_id=s1.id,
+            date=date(2099, 11, 8),
+            category="谈话",
+            content="考后复盘谈话，状态积极。",
+            status="open",
+            problem="英语阅读速度慢",
+            measures="每日限时 2 篇",
+        ),
+        # 往冻结旧表写 1 行，供 MCP_INCLUDE_LEGACY_TABLES 测试
+        Exam(name="legacy_exam", grade=2, semester="上", exam_type="月考"),
+    ])
     db.commit()
-    yield {"exam_name": _WS_EXAM, "jia_id": idents[0].id, "yi_id": idents[1].id}
+    yield {"ay_id": ay.id, "h6_id": h6.id, "s1_id": s1.id, "s2_id": s2.id}
     db.close()
 
 
-# ─────────────────────── 认证：401 / 放行 ───────────────────────
-
-def test_missing_token_401_with_challenge(client):
-    r = _post(client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-              {"Content-Type": "application/json",
-               "Accept": "application/json, text/event-stream",
-               "Host": "localhost:8000"})
-    assert r.status_code == 401
-    assert r.headers["www-authenticate"].startswith("Bearer")
-    assert STRONG_TOKEN not in r.text
+# ─────────────────────── 未启用：完全不影响现有应用 ───────────────────────
 
 
-def test_wrong_token_401_with_challenge(client):
-    r = _post(client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-              _auth_headers({"Authorization": "Bearer totally-wrong-token-aaaa"}))
-    assert r.status_code == 401
-    assert r.headers["www-authenticate"].startswith("Bearer")
-    assert STRONG_TOKEN not in r.text
+def test_disabled_no_mount_and_apis_healthy(monkeypatch):
+    _set_mcp_env(monkeypatch, enabled="")
+    for m in [k for k in sys.modules if k == "mcp" or k.startswith("mcp.")]:
+        del sys.modules[m]
+    main = _import_fresh_main()
+    from starlette.routing import Mount
+
+    assert not any(isinstance(r, Mount) and r.path == "/mcp" for r in main.app.routes)
+    assert not any(k == "mcp" or k.startswith("mcp.") for k in sys.modules)
+    with TestClient(main.app) as c:
+        assert c.get("/api/health").json()["ok"] is True
+        assert c.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 404
+        assert (
+            c.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                follow_redirects=False,
+            ).status_code
+            == 404
+        )
 
 
-def test_malformed_authorization_header_401(client):
-    for bad in ["Basic abc", "Bearer", "bearer ", STRONG_TOKEN]:
-        r = _post(client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                  _auth_headers({"Authorization": bad}))
+# ─────────────────────── 启用但配置非法：fail closed ───────────────────────
+
+
+def test_enabled_missing_or_weak_token_fails_closed(monkeypatch):
+    from app import mcp_server
+
+    _set_mcp_env(monkeypatch, token=None)
+    with pytest.raises(mcp_server.MCPConfigError):
+        mcp_server.mount_mcp()
+
+    for bad in [
+        "   ",
+        "changeme",
+        "your_token_here",
+        "secret",
+        "12345678",
+        "short-token-1234",
+        "f" * 31,
+    ]:
+        _set_mcp_env(monkeypatch, token=bad)
+        with pytest.raises(mcp_server.MCPConfigError):
+            mcp_server.mount_mcp()
+
+
+def test_invalid_policy_env_fails_closed(monkeypatch):
+    from app import mcp_server
+
+    _set_mcp_env(monkeypatch, allowed_domains="homeroom,admin")
+    with pytest.raises(mcp_server.MCPConfigError):
+        mcp_server.mount_mcp()
+
+    _set_mcp_env(monkeypatch, max_rows="999999")
+    with pytest.raises(mcp_server.MCPConfigError):
+        mcp_server.mount_mcp()
+
+
+def test_main_import_fails_closed_when_enabled_without_token(monkeypatch):
+    _set_mcp_env(monkeypatch, token=None)
+    with pytest.raises(Exception) as excinfo:
+        _import_fresh_main()
+    assert "MCP_BEARER_TOKEN" in str(excinfo.value)
+
+
+# ─────────────────────── 认证与传输防护 ───────────────────────
+
+
+def test_auth_401_without_leaking_token(client):
+    r_missing = _post(
+        client,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Host": "localhost:8000",
+        },
+    )
+    assert r_missing.status_code == 401
+    assert r_missing.headers["www-authenticate"].startswith("Bearer")
+    assert STRONG_TOKEN not in r_missing.text
+
+    for bad in ["Basic abc", "Bearer", "bearer ", "Bearer wrong-token", STRONG_TOKEN]:
+        r = _post(
+            client,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            _auth_headers({"Authorization": bad}),
+        )
         assert r.status_code == 401, bad
+        assert STRONG_TOKEN not in r.text
 
 
-# ─────────────────────── 协议：initialize / list / call ───────────────────────
+def test_invalid_host_421_and_auth_before_host(mcp_app, monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    with TestClient(mcp_app, base_url="http://evil.example.com:8000") as c:
+        assert (
+            _post(c, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, _no_host_auth_headers()).status_code
+            == 421
+        )
+        # 认证早于 Host 校验
+        assert (
+            c.post(
+                "/mcp/",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                headers={**_no_host_auth_headers(), "Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 401
+        )
 
-def test_initialize_ok(client):
-    r = _ok(_post(client, {
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                   "clientInfo": {"name": "t", "version": "0"}},
-    }, _auth_headers()))
-    assert r["result"]["serverInfo"]["name"] == "exam-performance-analysis-mcp"
-    assert r["result"]["protocolVersion"]
+
+def test_invalid_origin_and_canonical_redirect(client):
+    # 非法 Origin → 403
+    assert (
+        _post(
+            client,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            _auth_headers({"Origin": "https://evil.example"}),
+        ).status_code
+        == 403
+    )
+    # /mcp/ 规范 URL 直达 200，不被重定向掩盖
+    r_ok = client.post(
+        "/mcp/",
+        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+        headers=_auth_headers(),
+        follow_redirects=False,
+    )
+    assert r_ok.status_code == 200
+    # /mcp 无尾斜杠 → 307 /mcp/
+    r_redir = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+        headers=_auth_headers(),
+        follow_redirects=False,
+    )
+    assert r_redir.status_code == 307
+    assert r_redir.headers["location"].endswith("/mcp/")
 
 
-def test_tools_list_equals_registry_exactly(client):
-    """P0-A2 单一注册源：目录 = chat_tools 注册表全量工具，名称与顺序
-    逐项一致；旧工具一个都不出现；每个工具 mode 必填注入 schema、
-    annotations 全只读、description = 注册表原文 + MCP 调用说明。"""
-    from app.api.chat_tools import TOOL_REGISTRY
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, _auth_headers()))
-    tools = r["result"]["tools"]
-    names = [t["name"] for t in tools]
-    assert names == list(EXPECTED_TOOL_ORDER)
-    assert [spec.name for spec in TOOL_REGISTRY] == names  # 与注册表实况一致
-    assert not (set(names) & LEGACY_TOOLS), "旧工具不得出现在默认目录"
-    by_name = {t["name"]: t for t in tools}
-    for spec in TOOL_REGISTRY:
-        t = by_name[spec.name]
+def test_allowed_hosts_configurable(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    _set_mcp_env(monkeypatch, hosts="grade.example.com,grade.example.com:*,localhost:8000")
+    main = _import_fresh_main()
+    with TestClient(main.app, base_url="https://grade.example.com") as c:
+        r = c.post(
+            "/mcp/",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers=_no_host_auth_headers(),
+        )
+        assert r.status_code == 200
+
+
+# ─────────────────────── 协议握手、9 工具稳定面与 3 资源 ───────────────────────
+
+
+def test_initialize_tools_and_resources_catalog(client, sample_seed):
+    init = _ok(
+        _post(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-agent", "version": "1.0"},
+                },
+            },
+            _auth_headers(),
+        )
+    )
+    assert init["result"]["serverInfo"]["name"] == "grade-analysis-data-mcp"
+    assert init["result"]["instructions"]
+
+    tools_resp = _ok(_post(client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, _auth_headers()))
+    tools = tools_resp["result"]["tools"]
+    assert [t["name"] for t in tools] == list(EXPECTED_TOOL_ORDER)
+    for t in tools:
         ann = t["annotations"]
         assert ann["readOnlyHint"] is True
         assert ann["destructiveHint"] is False
         assert ann["idempotentHint"] is True
         assert ann["openWorldHint"] is False
-        schema = t["inputSchema"]
-        assert schema["required"][0] == "mode"
-        assert schema["properties"]["mode"]["enum"] == ["homeroom", "teaching"]
-        assert "必填" in schema["properties"]["mode"]["description"]
-        assert t["description"] == spec.description + t["description"][
-            len(spec.description):]
-        assert t["description"].startswith(spec.description)
-        assert t["description"].endswith(_MCP_DESC_SUFFIX_END)
-        assert "mode" in t["description"]
+
+    # 旧应用内分析工具已彻底解耦，不再出现在 MCP 目录且不可调用
+    unknown = _mcp_error(client, "get_exam_stats", {"mode": "homeroom"}, req_id=3)
+    assert unknown["error"] == "unknown_tool"
+
+    res_list = _ok(_post(client, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"}, _auth_headers()))
+    uris = [r["uri"] for r in res_list["result"]["resources"]]
+    assert uris == list(EXPECTED_RESOURCE_URIS)
+
+    for idx, uri in enumerate(EXPECTED_RESOURCE_URIS, start=10):
+        res_read = _ok(
+            _post(
+                client,
+                {"jsonrpc": "2.0", "id": idx, "method": "resources/read", "params": {"uri": uri}},
+                _auth_headers(),
+            )
+        )
+        contents = res_read["result"]["contents"]
+        assert len(contents) == 1
+        assert contents[0]["uri"] == uri
+        assert contents[0]["text"]
 
 
-def test_tools_list_schema_injected_mode_only(client):
-    """schema 注入仅限必填 mode：其余 properties/required 与注册表条目逐项
-    一致（应用内 AI 的 schema 不被 MCP 改写，注册表原样沿用）。"""
-    from app.api.chat_tools import TOOL_REGISTRY
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, _auth_headers()))
-    by_name = {t["name"]: t for t in r["result"]["tools"]}
-    for spec in TOOL_REGISTRY:
-        schema = by_name[spec.name]["inputSchema"]
-        registry = spec.input_schema
-        expected_required = ["mode", *list(registry.get("required") or [])]
-        assert schema["required"] == expected_required
-        rest = {k: v for k, v in schema["properties"].items() if k != "mode"}
-        assert rest == (registry.get("properties") or {})
-        assert schema["type"] == registry.get("type", "object")
+# ─────────────────────── 动态 Schema 自发现（未来新表实时可见） ───────────────────────
 
 
-def _mcp_call(client, name, arguments, req_id):
-    r = _ok(_post(client, {
-        "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    }, _auth_headers()))
-    return r["result"]
+def test_dynamic_schema_discovery_for_future_tables(client, sample_seed):
+    """不改任何 MCP 代码，运行时在 SQLite 建新表后，四个自发现/通用工具立即感知并可查。"""
+    from app.mcp.config import resolve_db_path
+
+    db_path = resolve_db_path()
+    rw = sqlite3.connect(db_path)
+    try:
+        rw.execute(
+            "CREATE TABLE IF NOT EXISTS future_custom_metric ("
+            "id INTEGER PRIMARY KEY, student_name TEXT NOT NULL, score_index REAL)"
+        )
+        rw.execute("DELETE FROM future_custom_metric")
+        rw.execute(
+            "INSERT INTO future_custom_metric (student_name, score_index) VALUES ('测试甲', 98.5)"
+        )
+        rw.commit()
+    finally:
+        rw.close()
+
+    try:
+        catalog = _mcp_payload(client, "get_data_catalog", {}, req_id=20)
+        table_map = {t["name"]: t for t in catalog["tables"]}
+        assert "future_custom_metric" in table_map
+        assert table_map["future_custom_metric"]["category"] == "custom_or_new"
+        assert table_map["future_custom_metric"]["row_count"] == 1
+
+        schema = _mcp_payload(
+            client,
+            "describe_schema",
+            {"tables": ["future_custom_metric"], "include_samples": True},
+            req_id=21,
+        )
+        tbl = schema["tables"][0]
+        assert [c["name"] for c in tbl["columns"]] == ["id", "student_name", "score_index"]
+        assert tbl["sample_rows"][0]["student_name"] == "测试甲"
+
+        qres = _mcp_payload(
+            client,
+            "query_table",
+            {
+                "table": "future_custom_metric",
+                "filters": [{"column": "score_index", "op": "gte", "value": 90}],
+            },
+            req_id=22,
+        )
+        assert qres["total_count"] == 1
+        assert qres["rows"][0]["score_index"] == 98.5
+
+        sql_res = _mcp_payload(
+            client,
+            "execute_readonly_sql",
+            {"sql": "SELECT student_name, score_index FROM future_custom_metric"},
+            req_id=23,
+        )
+        assert sql_res["rows"] == [{"student_name": "测试甲", "score_index": 98.5}]
+    finally:
+        rw = sqlite3.connect(db_path)
+        try:
+            rw.execute("DROP TABLE IF EXISTS future_custom_metric")
+            rw.commit()
+        finally:
+            rw.close()
 
 
-def _mcp_payload(client, name, arguments, req_id):
-    result = _mcp_call(client, name, arguments, req_id)
-    assert result.get("isError") is not True, result
-    return json.loads(result["content"][0]["text"])
+# ─────────────────────── 三层只读 SQL 攻防 + 超时与截断 ───────────────────────
 
 
-def _mcp_payload_any(client, name, arguments, req_id):
-    """tools/call 结果体（不预设成功/失败），供错误路径同源断言。"""
-    result = _mcp_call(client, name, arguments, req_id)
-    return json.loads(result["content"][0]["text"]), result.get("isError") is True
+def test_readonly_sql_blocks_mutations_ddl_pragma_and_hidden_tables(client, sample_seed):
+    bad_statements = [
+        "INSERT INTO academic_year (name, start_date, end_date) VALUES ('x', '2099-01-01', '2099-12-31')",
+        "UPDATE ws_student_identity SET display_name = 'hacked'",
+        "DELETE FROM score_fact",
+        "DROP TABLE score_fact",
+        "CREATE TABLE evil (id INT)",
+        "ALTER TABLE score_fact ADD COLUMN evil INT",
+        "PRAGMA table_info(score_fact)",
+        "ATTACH DATABASE ':memory:' AS mem",
+        "SELECT 1; DELETE FROM score_fact",
+        "SELECT * FROM chat_session",
+        "SELECT * FROM alembic_version",
+        "SELECT * FROM exam",  # 默认隐藏遗留表
+    ]
+    for idx, sql in enumerate(bad_statements, start=40):
+        err = _mcp_error(client, "execute_readonly_sql", {"sql": sql}, req_id=idx)
+        assert err["error"] in ("invalid_sql", "readonly_violation"), (sql, err)
+
+    # 数据完好无损
+    check = _mcp_payload(
+        client,
+        "execute_readonly_sql",
+        {"sql": "SELECT COUNT(*) AS c FROM ws_student_identity"},
+        req_id=60,
+    )
+    assert check["rows"][0]["c"] == 2
 
 
-def _in_app_tool_result(name, tool_args, mode="homeroom"):
-    """应用内 AI 同一受控路径的结果（同一注册表 execute_session_tool）：
-    服务端解析快照（同 MCP 的 scope 语义）后执行同一工具。"""
-    from app.api import current_teacher_id
-    from app.api.chat_tools import execute_session_tool, resolve_scope_snapshot
+def test_readonly_sql_truncation_and_timeout(client, sample_seed, monkeypatch):
+    # 行数上限截断
+    res = _mcp_payload(
+        client,
+        "execute_readonly_sql",
+        {
+            "sql": (
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 20) "
+                "SELECT x FROM cnt"
+            ),
+            "limit": 5,
+        },
+        req_id=70,
+    )
+    assert res["row_count"] == 5
+    assert res["truncated"] is True
+    assert "hint" in res
+
+    # 超时中止
+    monkeypatch.setenv("MCP_SQL_TIMEOUT_MS", "100")
+    timeout_err = _mcp_error(
+        client,
+        "execute_readonly_sql",
+        {
+            "sql": (
+                "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM spin WHERE x < 50000000) "
+                "SELECT SUM(x) FROM spin"
+            )
+        },
+        req_id=71,
+    )
+    assert timeout_err["error"] == "query_timeout"
+
+
+def test_readonly_sql_disambiguates_duplicate_column_names(client, sample_seed):
+    """P2 回归：重名输出列不得静默覆盖，须生成唯一列名并同步更新 columns 与 renamed_columns。"""
+    res = _mcp_payload(
+        client,
+        "execute_readonly_sql",
+        {"sql": "SELECT 1 AS id, 2 AS id"},
+        req_id=72,
+    )
+    assert res["columns"] == ["id", "id__2"]
+    assert res["rows"] == [{"id": 1, "id__2": 2}]
+    assert res["renamed_columns"] == {"id__2": "id"}
+
+    # 即使查询结果里本身已含 id__2，消歧也不会与其碰撞
+    res_coll = _mcp_payload(
+        client,
+        "execute_readonly_sql",
+        {"sql": "SELECT 1 AS id, 2 AS id, 3 AS id__2"},
+        req_id=73,
+    )
+    assert res_coll["columns"] == ["id", "id__3", "id__2"]
+    assert res_coll["rows"] == [{"id": 1, "id__3": 2, "id__2": 3}]
+    assert res_coll["renamed_columns"] == {"id__3": "id"}
+
+
+def test_metadata_and_expensive_view_counts_respect_sql_timeout(client, sample_seed, monkeypatch):
+    """P2 回归：元数据目录与 describe_schema 对昂贵视图的计数同样受 MCP_SQL_TIMEOUT_MS 中止保护。"""
+    from app.mcp.config import resolve_db_path
+
+    db_path = resolve_db_path()
+    rw = sqlite3.connect(db_path)
+    try:
+        rw.execute("DROP VIEW IF EXISTS v_expensive_recursive_test")
+        rw.execute(
+            "CREATE VIEW v_expensive_recursive_test AS "
+            "WITH RECURSIVE spin(x) AS ("
+            "  SELECT 1 UNION ALL SELECT x + 1 FROM spin WHERE x < 50000000"
+            ") SELECT x FROM spin"
+        )
+        rw.commit()
+    finally:
+        rw.close()
+
+    monkeypatch.setenv("MCP_SQL_TIMEOUT_MS", "100")
+    try:
+        err_desc = _mcp_error(
+            client,
+            "describe_schema",
+            {"tables": ["v_expensive_recursive_test"]},
+            req_id=74,
+        )
+        assert err_desc["error"] == "query_timeout"
+
+        err_cat = _mcp_error(client, "get_data_catalog", {}, req_id=75)
+        assert err_cat["error"] == "query_timeout"
+    finally:
+        rw = sqlite3.connect(db_path)
+        try:
+            rw.execute("DROP VIEW IF EXISTS v_expensive_recursive_test")
+            rw.commit()
+        finally:
+            rw.close()
+
+
+def test_scores_dataset_month_only_date_to_includes_whole_month(client, sample_seed):
+    """P2 回归：get_scores_dataset 传 date_to='YYYY-MM' 时必须包含当月全部按日与按月记录。"""
+    from app.db import workspace_models as wm
     from app.db.models import SessionLocal
 
     db = SessionLocal()
     try:
-        teacher_id = current_teacher_id(db)
-        snapshot = resolve_scope_snapshot(db, teacher_id, mode)
-        return execute_session_tool(db, snapshot, name, dict(tool_args), teacher_id)
+        db.add_all([
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=sample_seed["ay_id"],
+                exam_name="2099年11月月考",
+                exam_date=None,
+                source_exam_date="2099-11",
+                exam_date_precision="month",
+                class_ref_id=sample_seed["h6_id"],
+                identity_id=sample_seed["s1_id"],
+                subject="英语",
+                score=91.0,
+                source="synthetic-test",
+            ),
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=sample_seed["ay_id"],
+                exam_name="2099年12月月考",
+                exam_date=date(2099, 12, 1),
+                class_ref_id=sample_seed["h6_id"],
+                identity_id=sample_seed["s1_id"],
+                subject="英语",
+                score=93.0,
+                source="synthetic-test",
+            ),
+        ])
+        db.commit()
     finally:
         db.close()
 
+    # 同月起止 YYYY-MM：应包含 2099-11-06（按日）和 2099-11（按月），排除 2099-12-01
+    nov = _mcp_payload(
+        client,
+        "get_scores_dataset",
+        {"date_from": "2099-11", "date_to": "2099-11"},
+        req_id=76,
+    )
+    exam_names = {r["exam_name"] for r in nov["rows"]}
+    assert "2099期中" in exam_names
+    assert "2099年11月月考" in exam_names
+    assert "2099年12月月考" not in exam_names
 
-# 同源性代表工具（A01：同 scope 下 MCP 调用结果 == 应用内工具结果）
-_REPRESENTATIVE_TOOLS = (
-    ("search_students", {"q": "测试"}),
-    ("get_exam_list", {}),
-    ("get_exam_stats", {"exam_name": _WS_EXAM}),
-    ("get_scores_table", {"exam_name": _WS_EXAM}),
-    ("get_academic_years", {}),
-)
-# 其余工具抽查（同样的全等断言，覆盖不同 handler 家族）
-_SPOT_CHECK_TOOLS = (
-    ("get_weekly_focus", {}),
-    ("get_rank_metrics", {}),
-    ("get_homework_summary", {}),
-    ("get_homework_warnings", {}),
-    ("get_homework_assignments", {}),
-    ("get_homework_correlation", {"exam_name": _WS_EXAM, "subject": "语文"}),
-    ("get_class_averages", {"exam_name": _WS_EXAM}),
-    ("get_exam_students", {"exam_name": _WS_EXAM}),
-    ("get_exam_focus", {"exam_name": _WS_EXAM}),
-)
-# 错误路径同源（域投影/越界/时间语义：MCP 与应用内同样逐字全等）
-_ERROR_PATH_TOOLS = (
-    ("get_class_comparison", {"exam_name": _WS_EXAM}),  # teaching 专属，homeroom 域投影拒绝
-    ("get_student_profile", {"person_id": 999999}),     # 成员越界
-    ("get_scores_table", {"exam_name": _WS_EXAM, "year_offset": -1}),  # 学年偏移越界
-    ("get_scores_table", {"exam_name": "2099摸底考"}),  # 考试不在范围
-)
+    # 非法月份返回明确参数错误
+    bad = _mcp_error(
+        client,
+        "get_scores_dataset",
+        {"date_to": "2099-13"},
+        req_id=77,
+    )
+    assert bad["error"] == "invalid_param"
 
 
-def test_mcp_call_equals_in_app_tool_result(client, ws_seed):
-    """核心同源性（A01）：同一 scope（同 mode、同服务端解析快照）下，
-    MCP tools/call 的结果体与应用内 execute_session_tool 结果逐字全等。
-    代表工具全等 + 其余工具抽查 + 错误路径（域投影/越界/时间语义）全等。"""
-    for req_id, (name, tool_args) in enumerate(
-        _REPRESENTATIVE_TOOLS + _SPOT_CHECK_TOOLS, start=100
-    ):
-        payload = _mcp_payload(client, name, {"mode": "homeroom", **tool_args}, req_id)
-        expected = _in_app_tool_result(name, tool_args)
-        assert payload == expected, f"{name} {tool_args} MCP 与应用内结果不一致"
+def test_slow_mcp_query_does_not_block_event_loop(mcp_app, sample_seed, monkeypatch):
+    """P2 回归：MCP 同步数据库调用在独立有界线程池执行，慢查询期间普通 FastAPI 接口仍可及时响应。"""
+    import asyncio
+    import threading
+    import time
 
-    for req_id, (name, tool_args) in enumerate(_ERROR_PATH_TOOLS, start=150):
-        payload, is_error = _mcp_payload_any(
-            client, name, {"mode": "homeroom", **tool_args}, req_id
-        )
-        expected = _in_app_tool_result(name, tool_args)
-        assert payload == expected, f"{name} {tool_args} MCP 与应用内错误结果不一致"
-        assert is_error and "error" in expected, f"{name} 应为错误路径"
+    import httpx
 
+    import app.mcp.server as mcp_server_mod
 
-def test_mcp_member_scoped_tools_match_in_app(client, ws_seed):
-    """成员守卫类工具同源：在册成员（快照 member_person_ids 内）正向可查、
-    越界成员拒绝，两路径结果全等。"""
-    for req_id, (name, tool_args) in enumerate(
-        (
-            ("search_students", {"q": "测试甲"}),
-            ("get_student_profile", {"person_id": ws_seed["jia_id"]}),
-            ("get_homework_student", {"person_id": ws_seed["jia_id"]}),
-            ("get_student_notes", {"person_id": ws_seed["jia_id"]}),
-            ("get_student_trends", {"person_id": ws_seed["jia_id"]}),
-        ),
-        start=200,
-    ):
-        payload = _mcp_payload(client, name, {"mode": "homeroom", **tool_args}, req_id)
-        expected = _in_app_tool_result(name, tool_args)
-        assert payload == expected, f"{name} {tool_args} MCP 与应用内结果不一致"
-        assert "error" not in payload, f"{name} 应为正向数据路径"
+    started_evt = threading.Event()
+    worker_threads: list[str] = []
 
+    def slow_catalog(policy, args):
+        worker_threads.append(threading.current_thread().name)
+        started_evt.set()
+        time.sleep(0.35)
+        return mcp_server_mod.build_data_catalog(policy)
 
-def test_ws_discovery_then_call_flow_matches_api(client, ws_seed):
-    """发现→调用全流程（正常客户端路径）：tools/list 找到
-    get_exam_stats → 缺 mode 调用 isError → 带 mode 调用与 /api/v1
-    端点同数值（同一 service 层，A01）。"""
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 30, "method": "tools/list"}, _auth_headers()))
-    spec = next(t for t in r["result"]["tools"] if t["name"] == "get_exam_stats")
-    assert "mode" in spec["inputSchema"]["required"]
+    orig_spec = mcp_server_mod.TOOL_BY_NAME["get_data_catalog"]
+    slow_spec = mcp_server_mod.DataToolSpec(
+        name=orig_spec.name,
+        description=orig_spec.description,
+        input_schema=orig_spec.input_schema,
+        handler=slow_catalog,
+    )
+    monkeypatch.setitem(mcp_server_mod.TOOL_BY_NAME, "get_data_catalog", slow_spec)
 
-    missing = _ok(_post(client, {
-        "jsonrpc": "2.0", "id": 31, "method": "tools/call",
-        "params": {"name": "get_exam_stats",
-                   "arguments": {"exam_name": ws_seed["exam_name"]}},
-    }, _auth_headers()))
-    assert missing["result"]["isError"] is True
-    payload = json.loads(missing["result"]["content"][0]["text"])
-    assert payload["error"] == "invalid_scope_param"
-    assert payload["status"] == 422
+    async def _run_concurrent():
+        async with mcp_app.router.lifespan_context(mcp_app):
+            transport = httpx.ASGITransport(app=mcp_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as ac:
+                mcp_task = asyncio.create_task(
+                    ac.post(
+                        "/mcp/",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 90,
+                            "method": "tools/call",
+                            "params": {"name": "get_data_catalog", "arguments": {}},
+                        },
+                        headers=_auth_headers(),
+                    )
+                )
+                # 等待慢查询进入工作线程
+                for _ in range(50):
+                    if started_evt.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert started_evt.is_set(), "MCP 慢查询未启动"
 
-    ok = _ok(_post(client, {
-        "jsonrpc": "2.0", "id": 32, "method": "tools/call",
-        "params": {"name": "get_exam_stats",
-                   "arguments": {"mode": "homeroom", "exam_name": ws_seed["exam_name"]}},
-    }, _auth_headers()))
-    assert ok["result"].get("isError") is not True
-    body = json.loads(ok["result"]["content"][0]["text"])
-    api = client.get(f"/api/v1/homeroom/analysis/exams/{ws_seed['exam_name']}/stats").json()
-    assert body["subjects"] == api["subjects"]
-    assert body["totals"] == api["totals"]
-    assert body["cohort_size"] == api["cohort_size"] == 2
+                t0 = time.monotonic()
+                health_resp = await ac.get("/api/health")
+                health_elapsed = time.monotonic() - t0
+
+                mcp_resp = await mcp_task
+                return health_resp, health_elapsed, mcp_resp
+
+    health_resp, health_elapsed, mcp_resp = asyncio.run(_run_concurrent())
+    assert health_resp.status_code == 200
+    assert health_resp.json()["ok"] is True
+    assert mcp_resp.status_code == 200
+    assert not mcp_resp.json()["result"].get("isError")
+    # 慢查询耗时 0.35s，/api/health 应在事件循环未被阻塞的情况下迅速返回
+    assert health_elapsed < 0.2, f"/api/health 被 MCP 慢查询阻塞了 {health_elapsed:.3f}s"
+    assert worker_threads and worker_threads[0].startswith("mcp-db")
 
 
-def test_call_dispatches_through_execute_session_tool_untouched(client, ws_seed, monkeypatch):
-    """分发证明：MCP 调用走与应用内 AI 同一 execute_session_tool；工具参数
-    原样透传（mode/scope 类参数由服务端消费，不进入工具参数）。"""
-    import app.api.chat_tools as chat_tools_mod
-    captured = {}
-
-    def fake(db, snapshot, name, args, teacher_id=None):
-        captured["name"] = name
-        captured["args"] = args
-        captured["domain"] = snapshot["data_domain"]
-        return {"echo": True, "got": args}
-
-    monkeypatch.setattr(chat_tools_mod, "execute_session_tool", fake)
-    result = _mcp_call(client, "search_students",
-                       {"mode": "homeroom", "q": "关键字", "extra": "keep-me"}, 4)
-    assert captured["name"] == "search_students"
-    assert captured["args"] == {"q": "关键字", "extra": "keep-me"}
-    assert captured["domain"] == "homeroom"
-    assert json.loads(result["content"][0]["text"]) == {
-        "echo": True, "got": {"q": "关键字", "extra": "keep-me"}
-    }
-    assert result.get("isError") is not True
-
-
-def test_mcp_call_lands_chat_session_of_type_mcp(client, ws_seed):
-    """契约 §4：MCP 调用同样落 ChatSession(type='mcp')（快照入库可审计）。"""
+def test_official_benchmarks_pagination_520_rows_and_all_mode_meta(client, sample_seed):
+    """第二轮 P2 回归：520 条（26 场 × 20 班）官方班级均分可通过两页 500 + 20 完整无重复取回，
+    且单类模式与 all 模式均准确汇报 total_count / truncated / next_offset / pagination。"""
+    from app.db import workspace_models as wm
     from app.db.models import SessionLocal
-    from app.db.workspace_models import ChatSession
 
-    _mcp_payload(client, "get_exam_list", {"mode": "homeroom"}, 41)
+    inserted_ids: list[int] = []
     db = SessionLocal()
     try:
-        row = (
-            db.query(ChatSession)
-            .filter(ChatSession.type == "mcp")
-            .order_by(ChatSession.id.desc())
-            .first()
-        )
-        assert row is not None
-        assert row.status == "open"
-        scope = json.loads(row.scope_json)
-        assert scope["mode"] == "homeroom"
-        assert scope["cohort_size"] == 2
+        objs = []
+        for exam_idx in range(1, 27):
+            month = 1 + (exam_idx - 1) // 3
+            day = 1 + ((exam_idx - 1) % 3) * 8
+            for class_num in range(1, 21):
+                objs.append(
+                    wm.WorkspaceClassAverage(
+                        data_domain="homeroom",
+                        academic_year_id=sample_seed["ay_id"],
+                        exam_name=f"2099模拟考{exam_idx:02d}",
+                        exam_date=date(2099, month, day),
+                        grade=2,
+                        class_type="平行",
+                        class_num=class_num,
+                        subject_averages={"语文": 80.0 + class_num * 0.1},
+                        total_averages={"主三门": 240.0 + class_num},
+                        source="synthetic-pagination",
+                    )
+                )
+        db.add_all(objs)
+        db.commit()
+        inserted_ids = [o.id for o in objs]
     finally:
         db.close()
 
+    try:
+        page1 = _mcp_payload(
+            client,
+            "get_official_benchmarks_dataset",
+            {"benchmark_type": "class_averages"},
+            req_id=91,
+        )
+        assert page1["total_count"] == 520
+        assert page1["row_count"] == 500
+        assert page1["limit"] == 500
+        assert page1["offset"] == 0
+        assert page1["truncated"] is True
+        assert page1["next_offset"] == 500
+        assert page1["pagination"]["class_averages"]["total_count"] == 520
+        assert page1["pagination"]["class_averages"]["truncated"] is True
 
-def test_non_registry_tools_not_callable(client):
-    """非注册表名称一律不可调用（P0-A2 默认含旧工具）：旧只读工具、写工具、
-    不存在名称都返回 isError。"""
-    targets = ("list_exams", "student_lookup", "render_chart", "no_such_tool_xyz")
-    for name in targets:
-        result = _mcp_call(client, name, {"mode": "homeroom"}, 5)
-        assert result["isError"] is True, name
-        payload = json.loads(result["content"][0]["text"])
-        assert "未知或不可经 MCP 调用的工具" in payload["error"], name
+        page2 = _mcp_payload(
+            client,
+            "get_official_benchmarks_dataset",
+            {"benchmark_type": "class_averages", "offset": page1["next_offset"]},
+            req_id=92,
+        )
+        assert page2["total_count"] == 520
+        assert page2["row_count"] == 20
+        assert page2["offset"] == 500
+        assert page2["truncated"] is False
+        assert page2["next_offset"] is None
 
+        ids1 = [r["id"] for r in page1["class_averages"]]
+        ids2 = [r["id"] for r in page2["class_averages"]]
+        assert len(ids1) == 500 and len(ids2) == 20
+        assert len(set(ids1) & set(ids2)) == 0
+        assert set(ids1) | set(ids2) == set(inserted_ids)
 
-# ─────────────────────── 旧工具退出主链（P0-A2） ───────────────────────
-
-def test_legacy_tools_absent_from_default_catalog(client):
-    """旧 20 工具退出主链：默认目录不含任何旧工具名称（tools/list 与
-    非注册表拒绝双保险）。"""
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 6, "method": "tools/list"}, _auth_headers()))
-    names = {t["name"] for t in r["result"]["tools"]}
-    assert names == EXPECTED_TOOLS
-    assert not (names & LEGACY_TOOLS)
-
-
-def test_legacy_tool_call_rejected_by_default(client):
-    """默认（无 MCP_LEGACY_TOOLS）：旧名称调用一律拒绝（旧工具退出主链）。"""
-    result = _mcp_call(client, "list_exams", {"grade": 2}, 7)
-    assert result["isError"] is True
-    payload = json.loads(result["content"][0]["text"])
-    assert "未知或不可经 MCP 调用的工具" in payload["error"]
-
-
-def test_legacy_compat_opt_in_explicitly_deprecated(client, monkeypatch):
-    """兼容入口显式开启（MCP_LEGACY_TOOLS=1）：旧 20 工具追加在全部新工具
-    之后，条目显式标注 deprecated（description 前缀 + _meta.deprecated），
-    调用走旧 execute_tool 独立路径、参数原样透传、无需 mode。"""
-    import app.chat.tools as legacy_chat_tools
-
-    monkeypatch.setenv("MCP_LEGACY_TOOLS", "true")
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 8, "method": "tools/list"}, _auth_headers()))
-    tools = r["result"]["tools"]
-    names = [t["name"] for t in tools]
-    assert names[: len(EXPECTED_TOOL_ORDER)] == list(EXPECTED_TOOL_ORDER)
-    assert names[len(EXPECTED_TOOL_ORDER):] == list(LEGACY_TOOL_ORDER)
-    by_name = {t["name"]: t for t in tools}
-    for name in LEGACY_TOOL_ORDER:
-        t = by_name[name]
-        assert t["description"].startswith("[deprecated] "), name
-        assert t["_meta"]["deprecated"] is True, name
-        assert t["annotations"]["readOnlyHint"] is True, name
-        assert "mode" not in (t["inputSchema"].get("properties") or {}), name
-
-    captured = {}
-
-    def fake_execute_tool(name, args):
-        captured["name"] = name
-        captured["args"] = args
-        return {"echo": True, "got": args}
-
-    monkeypatch.setattr(legacy_chat_tools, "execute_tool", fake_execute_tool)
-    result = _mcp_call(client, "list_exams", {"grade": 2, "extra": "keep-me"}, 9)
-    assert result.get("isError") is not True
-    assert captured == {"name": "list_exams", "args": {"grade": 2, "extra": "keep-me"}}
-    assert json.loads(result["content"][0]["text"]) == {
-        "echo": True, "got": {"grade": 2, "extra": "keep-me"}
-    }
+        # all 模式下同样汇报各分区的分页截断状态与说明
+        all_res = _mcp_payload(
+            client,
+            "get_official_benchmarks_dataset",
+            {"benchmark_type": "all"},
+            req_id=93,
+        )
+        assert all_res["truncated"] is True
+        assert all_res["pagination"]["class_averages"] == {
+            "total_count": 520,
+            "row_count": 500,
+            "limit": 500,
+            "offset": 0,
+            "truncated": True,
+            "next_offset": 500,
+        }
+        assert "pagination_note" in all_res
+    finally:
+        db = SessionLocal()
+        try:
+            db.query(wm.WorkspaceClassAverage).filter(
+                wm.WorkspaceClassAverage.source == "synthetic-pagination"
+            ).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
 
 
-def test_legacy_opt_out_value_keeps_default_rejection(client, monkeypatch):
-    """MCP_LEGACY_TOOLS 显式置 false 与缺省同语义：旧工具不可见也不可调用。"""
-    monkeypatch.setenv("MCP_LEGACY_TOOLS", "false")
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 10, "method": "tools/list"}, _auth_headers()))
-    names = {t["name"] for t in r["result"]["tools"]}
-    assert not (names & LEGACY_TOOLS)
-    result = _mcp_call(client, "list_exams", {}, 11)
-    assert result["isError"] is True
+def test_describe_schema_samples_respect_global_max_rows(client, sample_seed, monkeypatch):
+    """第二轮 P3 回归：MCP_MAX_ROWS=1 时，describe_schema(include_samples=True) 无论默认还是
+    显式传入更大 sample_limit，样本行数均不超过 MCP_MAX_ROWS。"""
+    monkeypatch.setenv("MCP_MAX_ROWS", "1")
 
-
-def test_old_registry_new_entry_never_enters_default_catalog(client, monkeypatch):
-    """旧注册表新增条目（即使 read_only）也不进默认目录；仅 legacy 开启时
-    以 deprecated 形态出现；写入条目（read_only=False）连 legacy 开启也不
-    出现——旧体系绝不经由 MCP 回到主链。"""
-    import app.chat.tools as legacy_chat_tools
-
-    ro_probe = {
-        "name": "_tmp_legacy_ro_probe",
-        "read_only": True,
-        "description": "旧注册表只读探针",
-        "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}},
-    }
-    write_probe = {
-        "name": "_tmp_legacy_write_probe",
-        "read_only": False,
-        "description": "旧注册表写探针",
-        "input_schema": {"type": "object", "properties": {}},
-    }
-    monkeypatch.setattr(
-        legacy_chat_tools, "TOOL_REGISTRY",
-        [*legacy_chat_tools.TOOL_REGISTRY, ro_probe, write_probe],
+    default_res = _mcp_payload(
+        client,
+        "describe_schema",
+        {"tables": ["ws_student_identity"], "include_samples": True},
+        req_id=94,
     )
-    monkeypatch.setattr(
-        legacy_chat_tools, "TOOL_FUNCTIONS",
-        {**legacy_chat_tools.TOOL_FUNCTIONS,
-         ro_probe["name"]: (lambda **kw: {"ok": kw}),
-         write_probe["name"]: (lambda **kw: {"wrote": True})},
+    tbl_default = default_res["tables"][0]
+    assert tbl_default["row_count"] == 2
+    assert len(tbl_default["sample_rows"]) == 1
+
+    explicit_res = _mcp_payload(
+        client,
+        "describe_schema",
+        {"tables": ["ws_student_identity"], "include_samples": True, "sample_limit": 5},
+        req_id=95,
     )
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 12, "method": "tools/list"}, _auth_headers()))
-    names = {t["name"] for t in r["result"]["tools"]}
-    assert names == EXPECTED_TOOLS  # 默认目录零变化
+    tbl_explicit = explicit_res["tables"][0]
+    assert tbl_explicit["row_count"] == 2
+    assert len(tbl_explicit["sample_rows"]) == 1
 
-    monkeypatch.setenv("MCP_LEGACY_TOOLS", "true")
-    r2 = _ok(_post(client, {"jsonrpc": "2.0", "id": 13, "method": "tools/list"}, _auth_headers()))
-    names2 = {t["name"] for t in r2["result"]["tools"]}
-    assert ro_probe["name"] in names2
-    deprecated_entry = next(
-        t for t in r2["result"]["tools"] if t["name"] == ro_probe["name"]
+
+# ─────────────────────── 可选数据策略裁剪 ───────────────────────
+
+
+def test_policy_exclude_notes_legacy_and_single_domain(client, sample_seed, monkeypatch):
+    # 1. MCP_EXCLUDE_NOTES=true：笔记数据集 + SQL 同时拦截
+    monkeypatch.setenv("MCP_EXCLUDE_NOTES", "true")
+    assert _mcp_error(client, "get_notes_and_interventions_dataset", {}, req_id=80)["error"] == "notes_excluded_by_policy"
+    assert (
+        _mcp_error(client, "execute_readonly_sql", {"sql": "SELECT * FROM ws_student_note"}, req_id=81)["error"]
+        == "readonly_violation"
     )
-    assert deprecated_entry["description"].startswith("[deprecated] ")
-    assert deprecated_entry["_meta"]["deprecated"] is True
-    assert write_probe["name"] not in names2
+    monkeypatch.delenv("MCP_EXCLUDE_NOTES", raising=False)
 
-    result = _mcp_call(client, write_probe["name"], {}, 14)
-    assert result["isError"] is True
+    # 2. 默认隐藏 legacy 表，但目录提示有数据的遗留表；开启后可见可查
+    cat_default = _mcp_payload(client, "get_data_catalog", {}, req_id=82)
+    assert any(t["name"] == "exam" for t in cat_default["hidden_legacy_tables_with_data"])
+    monkeypatch.setenv("MCP_INCLUDE_LEGACY_TABLES", "true")
+    legacy_q = _mcp_payload(client, "query_table", {"table": "exam"}, req_id=83)
+    assert legacy_q["total_count"] == 1
+    monkeypatch.delenv("MCP_INCLUDE_LEGACY_TABLES", raising=False)
 
-
-# ─────────────────────── 新注册表扩展性（以注册表实况为准） ───────────────────────
-
-def test_ws_registry_new_entry_auto_appears_and_callable(client, ws_seed, monkeypatch):
-    """chat_tools 注册表新增 WsToolSpec 即自动进入 MCP 目录（mode 注入）
-    并可经同一受控路径调用——目录以注册表实际内容为准，不是凑数。"""
-    import app.api.chat_tools as chat_tools_mod
-    from app.api.chat_tools import WsToolSpec
-
-    probe = WsToolSpec(
-        name="_tmp_ws_probe",
-        description="新注册表临时探针",
-        input_schema={
-            "type": "object",
-            "properties": {"q": {"type": "string"}},
-        },
-        domains=("homeroom", "teaching"),
-        handler=lambda db, snapshot, args: {
-            "ok": True,
-            "q": args.get("q"),
-            "domain": snapshot["data_domain"],
-        },
+    # 3. MCP_ALLOWED_DOMAINS=teaching：收窄单域时拒绝 homeroom 请求且关闭自由 SQL
+    monkeypatch.setenv("MCP_ALLOWED_DOMAINS", "teaching")
+    assert (
+        _mcp_error(client, "get_scores_dataset", {"data_domain": "homeroom"}, req_id=84)["error"]
+        == "domain_not_allowed"
     )
-    monkeypatch.setattr(
-        chat_tools_mod, "TOOL_REGISTRY", [*chat_tools_mod.TOOL_REGISTRY, probe]
+    assert (
+        _mcp_error(client, "execute_readonly_sql", {"sql": "SELECT 1"}, req_id=85)["error"]
+        == "sql_disabled_in_restricted_domain"
     )
-    monkeypatch.setattr(
-        chat_tools_mod, "_REGISTRY_BY_NAME",
-        {**chat_tools_mod._REGISTRY_BY_NAME, probe.name: probe},
-    )
-
-    r = _ok(_post(client, {"jsonrpc": "2.0", "id": 15, "method": "tools/list"}, _auth_headers()))
-    names = [t["name"] for t in r["result"]["tools"]]
-    assert names == [*list(EXPECTED_TOOL_ORDER), "_tmp_ws_probe"]
-    probe_entry = r["result"]["tools"][-1]
-    assert "mode" in probe_entry["inputSchema"]["required"]
-
-    payload = _mcp_payload(client, "_tmp_ws_probe", {"mode": "homeroom", "q": "x"}, 16)
-    assert payload == {"ok": True, "q": "x", "domain": "homeroom"}
+    monkeypatch.delenv("MCP_ALLOWED_DOMAINS", raising=False)
 
 
-# ─────────────────────── SDK Host / Origin 防护 ───────────────────────
-
-def test_invalid_host_421(mcp_app, monkeypatch):
-    """非法 Host（经 base_url 控制）→ 421。清代理 env 防本机代理干扰。"""
-    _clear_proxy_env(monkeypatch)
-    with TestClient(mcp_app, base_url="http://evil.example.com:8000") as c:
-        r = _post(c, {"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
-                  _no_host_auth_headers())
-        assert r.status_code == 421
+# ─────────────────────── 本地 stdio 入口（无需 Bearer Token） ───────────────────────
 
 
-def test_invalid_origin_403(client):
-    r = _post(client, {"jsonrpc": "2.0", "id": 12, "method": "tools/list"},
-              _auth_headers({"Origin": "https://evil.example"}))
-    assert r.status_code == 403
+def test_stdio_cli_works_without_bearer_token(monkeypatch, sample_seed):
+    from app.mcp.cli import parse_args
+    from app.mcp.config import resolve_db_path
+    from app.mcp.server import build_mcp_server
+
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("MCP_ENABLED", raising=False)
+    db_path = resolve_db_path()
+    ns = parse_args(["--db-path", db_path])
+    assert ns.db_path == db_path
+
+    server = build_mcp_server(explicit_db_path=ns.db_path)
+    assert server.name == "grade-analysis-data-mcp"
 
 
-def test_no_origin_browserless_client_ok(client):
-    """Hermes 等非浏览器客户端不带 Origin：正常放行。"""
-    r = _post(client, {"jsonrpc": "2.0", "id": 13, "method": "tools/list"}, _auth_headers())
-    assert r.status_code == 200
+# ─────────────── 保留既有非 MCP 防回归守卫 ───────────────
 
-
-def test_allowed_hosts_configurable(monkeypatch):
-    """MCP_ALLOWED_HOSTS 配置公网域名后：该域名放行。"""
-    _clear_proxy_env(monkeypatch)
-    _set_mcp_env(monkeypatch,
-                 hosts="grade.zuoyuan.wang,grade.zuoyuan.wang:*,localhost:8000")
-    main = _import_fresh_main()
-    with TestClient(main.app, base_url="https://grade.zuoyuan.wang") as c:
-        r = c.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                   headers=_no_host_auth_headers())
-        assert r.status_code == 200
-
-
-def test_unlisted_host_rejected_when_configured(monkeypatch):
-    """同一配置下，未列入白名单的域名仍 421（独立 fresh import：session
-    manager 每 app 实例只能 run 一次）。"""
-    _clear_proxy_env(monkeypatch)
-    _set_mcp_env(monkeypatch,
-                 hosts="grade.zuoyuan.wang,grade.zuoyuan.wang:*,localhost:8000")
-    main = _import_fresh_main()
-    with TestClient(main.app, base_url="http://other.example.com:8080") as c:
-        r = c.post("/mcp/", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-                   headers=_no_host_auth_headers())
-        assert r.status_code == 421
-
-
-def test_bad_token_rejected_before_host_check(monkeypatch):
-    """认证在最外层：错误 token + 非法 Host 也是 401（不泄露 Host 校验细节）。"""
-    _clear_proxy_env(monkeypatch)
-    _set_mcp_env(monkeypatch)
-    main = _import_fresh_main()
-    with TestClient(main.app, base_url="http://evil.example.com:8000") as c:
-        r = c.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                   headers={**_no_host_auth_headers(),
-                            "Authorization": "Bearer wrong-token-zzz"})
-        assert r.status_code == 401
-
-
-# ─────────────────────── 规范 URL / 重定向 ───────────────────────
-
-def test_canonical_url_no_redirect_masking(client):
-    """/mcp/ 是规范 URL：两个分支都关闭重定向跟随，直接拿到最终响应 ——
-    正确 token 直接 200（真实 tools 结果）、缺 token 直接 401，而非 307。"""
-    r = client.post(
-        "/mcp/",
-        json={"jsonrpc": "2.0", "id": 21, "method": "tools/list"},
-        headers=_auth_headers(),
-        follow_redirects=False,
-    )
-    assert r.status_code == 200
-    result = r.json()["result"]
-    assert result["tools"]
-    assert {t["name"] for t in result["tools"]} == EXPECTED_TOOLS
-
-    r2 = client.post(
-        "/mcp/",
-        json={"jsonrpc": "2.0", "id": 22, "method": "tools/list"},
-        headers={"Content-Type": "application/json",
-                 "Accept": "application/json, text/event-stream",
-                 "Host": "localhost:8000"},
-        follow_redirects=False,
-    )
-    assert r2.status_code == 401
-    assert r2.headers["www-authenticate"].startswith("Bearer")
-
-
-def test_bare_mcp_path_redirects_to_canonical(client):
-    """/mcp（无尾斜杠）是 307 → /mcp/；面向用户的兼容入口，Hermes/curl -L 会跟随。"""
-    r = client.post(
-        "/mcp",
-        json={"jsonrpc": "2.0", "id": 23, "method": "tools/list"},
-        headers=_auth_headers(),
-        follow_redirects=False,
-    )
-    assert r.status_code == 307
-    assert r.headers["location"].endswith("/mcp/")
-
-
-# ─────────────── 旧版聊天 HTTP 端点已下线（防复活守卫） ───────────────
 
 def test_legacy_chat_endpoints_offline(mcp_app, monkeypatch):
-    """旧版 POST /api/chat 与 GET /api/chat/config 已于 2026-10-23 随
-    app/chat/session.py 一并下线（读已冻结 legacy 旧库、口径过时），两个
-    端点均须 404；新版唯一入口 /api/v1/chat 与 MCP 改造互不影响。
-    （旧 session.build_tools_list 的三键投影契约由下方
-    test_public_tools_exactly_registry_projection 以 tools.TOOLS 继续覆盖。）"""
     _clear_proxy_env(monkeypatch)
     with TestClient(mcp_app) as c:
-        r = c.get("/api/chat/config")
-        assert r.status_code == 404
-        r2 = c.post("/api/chat", json={"messages": [], "context": {}})
-        assert r2.status_code == 404
+        assert c.get("/api/chat/config").status_code == 404
+        assert c.post("/api/chat", json={"messages": [], "context": {}}).status_code == 404
 
-
-# ───────────────── TOOLS 恰为 TOOL_REGISTRY 三键投影 ─────────────────
 
 def test_public_tools_exactly_registry_projection():
-    """公开 TOOLS（旧 /api/chat 会话协议输入）恰为旧 TOOL_REGISTRY 的三键
-    投影：结构（name/description/input_schema）、顺序、内容逐项一致；注册表
-    20 项全只读、名称与顺序固定。旧聊天助手与 MCP 改造互不影响。"""
     from app.chat.tools import TOOLS, TOOL_REGISTRY
 
     assert len(TOOL_REGISTRY) == 20
@@ -882,10 +1008,6 @@ def test_public_tools_exactly_registry_projection():
         for e in TOOL_REGISTRY
     ]
     assert TOOLS == expected
-    for t in TOOLS:
-        assert list(t.keys()) == ["name", "description", "input_schema"]
     assert [t["name"] for t in TOOLS] == list(LEGACY_TOOL_ORDER)
-    assert [e["name"] for e in TOOL_REGISTRY] == list(LEGACY_TOOL_ORDER)
-    assert set(LEGACY_TOOL_ORDER) == LEGACY_TOOLS
     for entry in TOOL_REGISTRY:
         assert entry["read_only"] is True

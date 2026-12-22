@@ -21,7 +21,7 @@
 | 作业跟踪 | 智能例外录入、请假/缺交/忘带和评价，按日汇总、全科透视与连续异常预警；支持人工解除、后续跟进 |
 | 学生管理 | 行政班/教学班名册、学号自然排序、学号与别名演进、有效期、离班、历史成员和换届承接及撤销 |
 | 成长档案 | 谈话、观察、家访、家长沟通、奖惩及后续跟进；提供学生报告与打印 |
-| AI 与 MCP | 可选 Anthropic 或 OpenAI 兼容接口；应用内助手与只读 MCP 使用同源查询工具，后端校验工作台、学年、班级和学科范围 |
+| AI 与 MCP | 可选 Anthropic 或 OpenAI 兼容接口支持应用内助手；另提供独立的全量数据只读 MCP（支持远程 Streamable HTTP 与本地 stdio），供外部智能体直接调用全部原始记录与只读 SQL 做自由多维分析 |
 | 备份与发布 | SQLite 一致性备份、历史双库迁移工具、CI 验证、受控后端发布和回退流程 |
 
 ### 最近新增功能的使用方式
@@ -153,9 +153,28 @@ curl --fail http://127.0.0.1:8081/api/health
 
 AI 工具只读，但发送给模型的提示和工具结果可能包含当前范围内的教学信息；启用前应确认所选服务的数据处理方式。
 
-## 可选只读 MCP
+## 全量数据只读 MCP（供外部智能体独立多维分析）
 
-MCP 默认关闭，启用后挂载 `/mcp`，采用独立 Bearer Token，并校验 Host、Origin。它与网页登录口令、内网免登密钥分别配置。
+MCP 服务端独立于应用内自带的分析工具与 `/api/v1/chat`，面向外部智能体（Claude Desktop、Cursor、Codex、Antigravity、Hermes 或自定义分析 Agent）提供**9 个长期稳定的数据层原语工具 + 3 个动态资源**，支持动态 Schema 内省、全量原始数据集（学生、成绩、作业、成长档案与干预、官方基准）以及三层加固只读 SQLite 分析引擎（`SELECT`/`WITH`），零数据库写入，且后续数据库新增表/字段可实时自动发现，无需变更 MCP 工具目录。
+
+### 方式一：本地 `stdio` 直连（推荐本机智能体，无需启动 Web 后端）
+
+在客户端 MCP 配置中直接拉起子进程（通过 `EXAM_TRACKER_DIR` 或 `--db-path` 指向数据库）：
+
+```json
+{
+  "mcpServers": {
+    "grade-analysis-data": {
+      "command": "/绝对路径/到仓库/.venv/bin/python",
+      "args": ["-m", "app.mcp", "--db-path", "/绝对路径/到数据目录/db.sqlite"]
+    }
+  }
+}
+```
+
+### 方式二：远程 Streamable HTTP（挂载 `/mcp`）
+
+HTTP 挂载默认关闭，启用后挂载 `/mcp`，采用独立 Bearer Token，并校验 Host、Origin（与网页登录口令、内网免登密钥分别配置）。
 
 在 `deploy/backend.env` 中添加以下配置，替换占位符后重新创建后端容器：
 
@@ -175,11 +194,16 @@ handle @mcp {
 }
 ```
 
-如需两个入口都提供 MCP，分别在两个站点块中添加；只需要公网 MCP 时仅添加到 `:8080` 站点块。
+如需两个入口都提供 MCP，分别在两个站点块中添加；只需要公网 MCP 时仅添加到 `:8080` 站点块。非浏览器客户端不带 Origin 时不受 Origin 列表限制，仍须通过 Token 和 Host 校验。
 
-发布维护时，内外两个 API 入口都进入维护状态，验证完成后再恢复访问。
+### 可选数据策略环境变量（HTTP 与 stdio 通用）
 
-每次工具调用需明确 `mode`（`homeroom` 或 `teaching`）及相应范围，服务端重新校验。非浏览器客户端不带 Origin 时不受 Origin 列表限制，仍须通过 Token 和 Host 校验。`MCP_LEGACY_TOOLS` 默认关闭，旧客户端确需兼容时才临时启用。详见 [AI / MCP 契约](docs/contracts/p6-ai-mcp.md) 与 [服务端实现说明](backend/app/mcp_server.py)。
+- `MCP_ALLOWED_DOMAINS`：默认 `homeroom,teaching`（跨双工作台只读打通）；收窄为单域时自动关闭自由 SQL 并强制行级域过滤。
+- `MCP_EXCLUDE_NOTES=true`：屏蔽学生成长档案与干预记录（结构化工具与 SQL 引擎同步阻断）。
+- `MCP_INCLUDE_LEGACY_TABLES=true`：额外只读开放冻结遗留表与迁移归档表。
+- `MCP_MAX_ROWS`（默认 500，上限 5000）与 `MCP_SQL_TIMEOUT_MS`（默认 5000，上限 30000）。
+
+详见 [全量数据 MCP 契约与使用手册](docs/contracts/mcp-data-server.md) 与 [核心实现](backend/app/mcp/)。
 
 ## Vercel 前端与持久化后端
 
