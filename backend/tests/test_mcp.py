@@ -104,7 +104,7 @@ def _set_mcp_env(
 
 def _import_fresh_main():
     for mod in list(sys.modules):
-        if mod == "app.main" or mod == "app.mcp_server" or mod.startswith("app.mcp."):
+        if mod in ("app.main", "app.mcp_server", "app.mcp") or mod.startswith("app.mcp."):
             del sys.modules[mod]
     import app.main  # noqa: F401
 
@@ -618,6 +618,196 @@ def test_readonly_sql_truncation_and_timeout(client, sample_seed, monkeypatch):
         req_id=71,
     )
     assert timeout_err["error"] == "query_timeout"
+
+
+def test_readonly_sql_disambiguates_duplicate_column_names(client, sample_seed):
+    """P2 回归：重名输出列不得静默覆盖，须生成唯一列名并同步更新 columns 与 renamed_columns。"""
+    res = _mcp_payload(
+        client,
+        "execute_readonly_sql",
+        {"sql": "SELECT 1 AS id, 2 AS id"},
+        req_id=72,
+    )
+    assert res["columns"] == ["id", "id__2"]
+    assert res["rows"] == [{"id": 1, "id__2": 2}]
+    assert res["renamed_columns"] == {"id__2": "id"}
+
+    # 即使查询结果里本身已含 id__2，消歧也不会与其碰撞
+    res_coll = _mcp_payload(
+        client,
+        "execute_readonly_sql",
+        {"sql": "SELECT 1 AS id, 2 AS id, 3 AS id__2"},
+        req_id=73,
+    )
+    assert res_coll["columns"] == ["id", "id__3", "id__2"]
+    assert res_coll["rows"] == [{"id": 1, "id__3": 2, "id__2": 3}]
+    assert res_coll["renamed_columns"] == {"id__3": "id"}
+
+
+def test_metadata_and_expensive_view_counts_respect_sql_timeout(client, sample_seed, monkeypatch):
+    """P2 回归：元数据目录与 describe_schema 对昂贵视图的计数同样受 MCP_SQL_TIMEOUT_MS 中止保护。"""
+    from app.mcp.config import resolve_db_path
+
+    db_path = resolve_db_path()
+    rw = sqlite3.connect(db_path)
+    try:
+        rw.execute("DROP VIEW IF EXISTS v_expensive_recursive_test")
+        rw.execute(
+            "CREATE VIEW v_expensive_recursive_test AS "
+            "WITH RECURSIVE spin(x) AS ("
+            "  SELECT 1 UNION ALL SELECT x + 1 FROM spin WHERE x < 50000000"
+            ") SELECT x FROM spin"
+        )
+        rw.commit()
+    finally:
+        rw.close()
+
+    monkeypatch.setenv("MCP_SQL_TIMEOUT_MS", "100")
+    try:
+        err_desc = _mcp_error(
+            client,
+            "describe_schema",
+            {"tables": ["v_expensive_recursive_test"]},
+            req_id=74,
+        )
+        assert err_desc["error"] == "query_timeout"
+
+        err_cat = _mcp_error(client, "get_data_catalog", {}, req_id=75)
+        assert err_cat["error"] == "query_timeout"
+    finally:
+        rw = sqlite3.connect(db_path)
+        try:
+            rw.execute("DROP VIEW IF EXISTS v_expensive_recursive_test")
+            rw.commit()
+        finally:
+            rw.close()
+
+
+def test_scores_dataset_month_only_date_to_includes_whole_month(client, sample_seed):
+    """P2 回归：get_scores_dataset 传 date_to='YYYY-MM' 时必须包含当月全部按日与按月记录。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    try:
+        db.add_all([
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=sample_seed["ay_id"],
+                exam_name="2099年11月月考",
+                exam_date=None,
+                source_exam_date="2099-11",
+                exam_date_precision="month",
+                class_ref_id=sample_seed["h6_id"],
+                identity_id=sample_seed["s1_id"],
+                subject="英语",
+                score=91.0,
+                source="synthetic-test",
+            ),
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=sample_seed["ay_id"],
+                exam_name="2099年12月月考",
+                exam_date=date(2099, 12, 1),
+                class_ref_id=sample_seed["h6_id"],
+                identity_id=sample_seed["s1_id"],
+                subject="英语",
+                score=93.0,
+                source="synthetic-test",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    # 同月起止 YYYY-MM：应包含 2099-11-06（按日）和 2099-11（按月），排除 2099-12-01
+    nov = _mcp_payload(
+        client,
+        "get_scores_dataset",
+        {"date_from": "2099-11", "date_to": "2099-11"},
+        req_id=76,
+    )
+    exam_names = {r["exam_name"] for r in nov["rows"]}
+    assert "2099期中" in exam_names
+    assert "2099年11月月考" in exam_names
+    assert "2099年12月月考" not in exam_names
+
+    # 非法月份返回明确参数错误
+    bad = _mcp_error(
+        client,
+        "get_scores_dataset",
+        {"date_to": "2099-13"},
+        req_id=77,
+    )
+    assert bad["error"] == "invalid_param"
+
+
+def test_slow_mcp_query_does_not_block_event_loop(mcp_app, sample_seed, monkeypatch):
+    """P2 回归：MCP 同步数据库调用在独立有界线程池执行，慢查询期间普通 FastAPI 接口仍可及时响应。"""
+    import asyncio
+    import threading
+    import time
+
+    import httpx
+
+    import app.mcp.server as mcp_server_mod
+
+    started_evt = threading.Event()
+    worker_threads: list[str] = []
+
+    def slow_catalog(policy, args):
+        worker_threads.append(threading.current_thread().name)
+        started_evt.set()
+        time.sleep(0.35)
+        return mcp_server_mod.build_data_catalog(policy)
+
+    orig_spec = mcp_server_mod.TOOL_BY_NAME["get_data_catalog"]
+    slow_spec = mcp_server_mod.DataToolSpec(
+        name=orig_spec.name,
+        description=orig_spec.description,
+        input_schema=orig_spec.input_schema,
+        handler=slow_catalog,
+    )
+    monkeypatch.setitem(mcp_server_mod.TOOL_BY_NAME, "get_data_catalog", slow_spec)
+
+    async def _run_concurrent():
+        async with mcp_app.router.lifespan_context(mcp_app):
+            transport = httpx.ASGITransport(app=mcp_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as ac:
+                mcp_task = asyncio.create_task(
+                    ac.post(
+                        "/mcp/",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 90,
+                            "method": "tools/call",
+                            "params": {"name": "get_data_catalog", "arguments": {}},
+                        },
+                        headers=_auth_headers(),
+                    )
+                )
+                # 等待慢查询进入工作线程
+                for _ in range(50):
+                    if started_evt.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert started_evt.is_set(), "MCP 慢查询未启动"
+
+                t0 = time.monotonic()
+                health_resp = await ac.get("/api/health")
+                health_elapsed = time.monotonic() - t0
+
+                mcp_resp = await mcp_task
+                return health_resp, health_elapsed, mcp_resp
+
+    health_resp, health_elapsed, mcp_resp = asyncio.run(_run_concurrent())
+    assert health_resp.status_code == 200
+    assert health_resp.json()["ok"] is True
+    assert mcp_resp.status_code == 200
+    assert not mcp_resp.json()["result"].get("isError")
+    # 慢查询耗时 0.35s，/api/health 应在事件循环未被阻塞的情况下迅速返回
+    assert health_elapsed < 0.2, f"/api/health 被 MCP 慢查询阻塞了 {health_elapsed:.3f}s"
+    assert worker_threads and worker_threads[0].startswith("mcp-db")
 
 
 # ─────────────────────── 可选数据策略裁剪 ───────────────────────

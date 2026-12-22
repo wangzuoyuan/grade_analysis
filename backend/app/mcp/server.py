@@ -3,16 +3,24 @@
 与传输层解耦：同一 Server 实例同时服务于
 - 远程 Streamable HTTP（/mcp，带 Bearer Token + Host/Origin 校验）
 - 本地 stdio 子进程（python -m app.mcp，零 HTTP 配置直连 SQLite）
+
+并发隔离：所有同步 SQLite 查询与目录内省都在独立有界工作线程池（MCP_MAX_CONCURRENCY）中
+执行，且每个查询在同一工作线程内打开与关闭连接，避免在单进程 ASGI 部署下阻塞主事件循环
+或拖慢同进程的普通业务 API。
 """
 
 from __future__ import annotations
 
+import asyncio
+import atexit
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
-from app.mcp.config import DataAccessPolicy, load_data_policy
+from app.mcp.config import DataAccessPolicy, load_data_policy, load_max_concurrency
 from app.mcp.datasets import (
     get_homework_dataset,
     get_notes_and_interventions_dataset,
@@ -21,7 +29,7 @@ from app.mcp.datasets import (
     get_students_dataset,
     query_table,
 )
-from app.mcp.readonly_db import DatabaseUnavailableError
+from app.mcp.readonly_db import DatabaseUnavailableError, QueryTimeoutError
 from app.mcp.schema_catalog import (
     DOMAIN_SEMANTICS_MD,
     SQL_RECIPES_MD,
@@ -35,11 +43,56 @@ logger = logging.getLogger(__name__)
 SERVER_NAME = "grade-analysis-data-mcp"
 SERVER_VERSION = "2.0.0"
 
+_T = TypeVar("_T")
+_EXECUTOR_LOCK = threading.Lock()
+_DB_EXECUTOR: ThreadPoolExecutor | None = None
+_DB_EXECUTOR_WORKERS: int = 0
+
+
+def _get_db_executor(max_workers: int) -> ThreadPoolExecutor:
+    """获取按并发上限配置的有界 MCP 数据库工作线程池。"""
+    global _DB_EXECUTOR, _DB_EXECUTOR_WORKERS
+    with _EXECUTOR_LOCK:
+        if _DB_EXECUTOR is None or _DB_EXECUTOR_WORKERS != max_workers:
+            old = _DB_EXECUTOR
+            _DB_EXECUTOR = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="mcp-db",
+            )
+            _DB_EXECUTOR_WORKERS = max_workers
+            if old is not None:
+                old.shutdown(wait=False)
+        return _DB_EXECUTOR
+
+
+def _shutdown_db_executor() -> None:
+    global _DB_EXECUTOR, _DB_EXECUTOR_WORKERS
+    with _EXECUTOR_LOCK:
+        if _DB_EXECUTOR is not None:
+            _DB_EXECUTOR.shutdown(wait=False)
+            _DB_EXECUTOR = None
+            _DB_EXECUTOR_WORKERS = 0
+
+
+atexit.register(_shutdown_db_executor)
+
+
+async def _run_in_db_pool(
+    max_workers: int,
+    func: Callable[..., _T],
+    *args: Any,
+) -> _T:
+    """将同步数据库调用卸载至独立有界工作线程池，避免阻塞主 ASGI 事件循环。"""
+    loop = asyncio.get_running_loop()
+    executor = _get_db_executor(max_workers)
+    return await loop.run_in_executor(executor, func, *args)
+
+
 SERVER_INSTRUCTIONS = (
     "这是面向学情追踪数据库的全量只读原始数据 MCP 服务，独立于应用自带的固定分析功能。"
     "推荐分析流程：\n"
     "1. 先调用 get_data_catalog（或读取 grade://catalog、grade://semantics 资源）了解当前库内所有表、"
-    "学年、学期、班级、考试、学科与关键数据口径（特别是缺考 NULL != 0、作业例外登记制、百分位越小越靠前）。\n"
+    "学年、学期、班级、考试、学科与关键数据口径（特别是缺考 NULL != 0、作业例外登记制与迁移批次还原、百分位越小越靠前）。\n"
     "2. 需要探索最新表结构或未来新增表/列时调用 describe_schema。\n"
     "3. 拉取常见多维原始数据时可直接用 get_students_dataset / get_scores_dataset / "
     "get_homework_dataset / get_notes_and_interventions_dataset / get_official_benchmarks_dataset 或 query_table。\n"
@@ -282,7 +335,8 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
         name="execute_readonly_sql",
         description=(
             "三层加固只读 SQLite 分析引擎（仅允许单条 SELECT 或 WITH CTE 查询）：支持任意多表 JOIN、"
-            "窗口函数（LAG/RANK/OVER）、分组聚合与 json_each/json_extract，供外部智能体完全独立于应用内置逻辑做多维分析。"
+            "窗口函数（LAG/RANK/OVER）、分组聚合与 json_each/json_extract；重名输出列自动消歧不覆盖，"
+            "供外部智能体完全独立于应用内置逻辑做多维分析。"
         ),
         input_schema={
             "type": "object",
@@ -345,7 +399,7 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
                 "record_kind": {"type": "string", "enum": ["all", "subject", "total"], "default": "all", "description": "all=单科+总分，subject=仅单科，total=仅总分。"},
                 "person_ids": {"type": "array", "items": {"type": "integer"}},
                 "date_from": {"type": "string", "description": "起始考试日期（YYYY-MM-DD 或 YYYY-MM）。"},
-                "date_to": {"type": "string", "description": "截止考试日期（YYYY-MM-DD 或 YYYY-MM）。"},
+                "date_to": {"type": "string", "description": "截止考试日期（YYYY-MM-DD 或 YYYY-MM；YYYY-MM 自动包含整月）。"},
                 "include_absent": {"type": "boolean", "default": True, "description": "是否包含缺考行（默认 true）。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -357,8 +411,8 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
     DataToolSpec(
         name="get_homework_dataset",
         description=(
-            "导出作业布置批次与逐人提交/评价原始明细（附作业统计排除标记 is_stats_excluded）。"
-            "设 expand_implicit_submitted=true 可自动按 expected_members 展开例外登记制下的隐式已交记录。"
+            "导出作业布置批次与逐人提交/评价原始明细（附统计排除标记 is_stats_excluded；对 migration: 历史批次自动"
+            "按布置日班级有效名册还原应交名单）。设 expand_implicit_submitted=true 可自动展开隐式已交记录。"
         ),
         input_schema={
             "type": "object",
@@ -369,13 +423,13 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
                 "subjects": {"type": "array", "items": {"type": "string"}},
                 "homework_types": {"type": "array", "items": {"type": "string"}},
                 "person_ids": {"type": "array", "items": {"type": "integer"}},
-                "date_from": {"type": "string", "description": "布置日期起（YYYY-MM-DD）。"},
-                "date_to": {"type": "string", "description": "布置日期止（YYYY-MM-DD）。"},
+                "date_from": {"type": "string", "description": "布置日期起（YYYY-MM-DD 或 YYYY-MM）。"},
+                "date_to": {"type": "string", "description": "布置日期止（YYYY-MM-DD 或 YYYY-MM；YYYY-MM 自动包含整月）。"},
                 "include_revoked": {"type": "boolean", "default": False, "description": "是否包含已撤销批次（默认 false）。"},
                 "expand_implicit_submitted": {
                     "type": "boolean",
                     "default": False,
-                    "description": "是否展开 expected_members 中未登记例外的隐式已交行（默认 false）。",
+                    "description": "是否展开应交名单中未登记例外的隐式已交行（默认 false）。",
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "作业批次分页上限。"},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -398,8 +452,8 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
                 "categories": {"type": "array", "items": {"type": "string"}, "description": "如 谈话/观察/家访/家长沟通/奖惩/其他。"},
                 "only_interventions": {"type": "boolean", "default": False, "description": "true 时仅返回带干预状态的记录。"},
                 "status": {"type": "string", "enum": ["open", "done", "dismissed"], "description": "按干预状态过滤。"},
-                "date_from": {"type": "string", "description": "记录日期起（YYYY-MM-DD）。"},
-                "date_to": {"type": "string", "description": "记录日期止（YYYY-MM-DD）。"},
+                "date_from": {"type": "string", "description": "记录日期起（YYYY-MM-DD 或 YYYY-MM）。"},
+                "date_to": {"type": "string", "description": "记录日期止（YYYY-MM-DD 或 YYYY-MM；YYYY-MM 自动包含整月）。"},
                 "keyword": {"type": "string", "description": "按内容/跟进/问题/措施关键词模糊搜索。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -470,6 +524,7 @@ def build_mcp_server(*, explicit_db_path: str | None = None):
     from mcp.server import Server
     from mcp.shared.exceptions import MCPError
     from mcp.types import (
+        INTERNAL_ERROR,
         INVALID_PARAMS,
         CallToolRequestParams,
         CallToolResult,
@@ -491,6 +546,9 @@ def build_mcp_server(*, explicit_db_path: str | None = None):
         idempotent_hint=True,
         open_world_hint=False,
     )
+
+    # 预先按并发配置初始化工作线程池
+    _get_db_executor(load_max_concurrency())
 
     async def list_tools(ctx, params):
         tools = [
@@ -524,9 +582,11 @@ def build_mcp_server(*, explicit_db_path: str | None = None):
         args = dict(params.arguments or {})
         try:
             policy = load_data_policy(explicit_db_path=explicit_db_path)
-            payload = spec.handler(policy, args)
+            payload = await _run_in_db_pool(policy.max_concurrency, spec.handler, policy, args)
         except DatabaseUnavailableError as exc:
             payload = {"error": "database_unavailable", "detail": str(exc)}
+        except QueryTimeoutError as exc:
+            payload = {"error": "query_timeout", "detail": str(exc)}
         except Exception as exc:
             logger.exception("MCP tool %s execution failed", params.name)
             payload = {
@@ -554,8 +614,14 @@ def build_mcp_server(*, explicit_db_path: str | None = None):
     async def read_resource(ctx, params: ReadResourceRequestParams) -> ReadResourceResult:
         uri = str(params.uri)
         if uri == "grade://catalog":
-            policy = load_data_policy(explicit_db_path=explicit_db_path)
-            text = _json_text(build_data_catalog(policy))
+            try:
+                policy = load_data_policy(explicit_db_path=explicit_db_path)
+                catalog = await _run_in_db_pool(policy.max_concurrency, build_data_catalog, policy)
+            except (DatabaseUnavailableError, QueryTimeoutError) as exc:
+                raise MCPError(
+                    ErrorData(code=INTERNAL_ERROR, message=str(exc))
+                ) from exc
+            text = _json_text(catalog)
             mime = "application/json"
         elif uri == "grade://semantics":
             text = DOMAIN_SEMANTICS_MD

@@ -26,6 +26,8 @@ HARD_MAX_ROWS = 5000
 DEFAULT_SQL_TIMEOUT_MS = 5000
 MIN_SQL_TIMEOUT_MS = 100
 MAX_SQL_TIMEOUT_MS = 30000
+DEFAULT_MAX_CONCURRENCY = 4
+MAX_CONCURRENCY_LIMIT = 16
 
 # 启用 HTTP MCP 时拒绝明显占位符 token（防止误把示例配置带入生产）
 _WEAK_TOKEN_PLACEHOLDERS = frozenset({
@@ -176,6 +178,7 @@ class DataAccessPolicy:
     exclude_notes: bool = False
     max_rows: int = DEFAULT_MAX_ROWS
     sql_timeout_ms: int = DEFAULT_SQL_TIMEOUT_MS
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY
 
     @property
     def all_domains_allowed(self) -> bool:
@@ -200,7 +203,18 @@ class DataAccessPolicy:
             "sql_enabled": self.sql_enabled,
             "max_rows": self.max_rows,
             "sql_timeout_ms": self.sql_timeout_ms,
+            "max_concurrency": self.max_concurrency,
         }
+
+
+def load_max_concurrency() -> int:
+    """读取 MCP 数据库工作线程池并发上限（默认 4，范围 1..16）。"""
+    return _env_int(
+        "MCP_MAX_CONCURRENCY",
+        DEFAULT_MAX_CONCURRENCY,
+        minimum=1,
+        maximum=MAX_CONCURRENCY_LIMIT,
+    )
 
 
 def load_data_policy(explicit_db_path: str | None = None) -> DataAccessPolicy:
@@ -237,4 +251,5 @@ def load_data_policy(explicit_db_path: str | None = None) -> DataAccessPolicy:
             minimum=MIN_SQL_TIMEOUT_MS,
             maximum=MAX_SQL_TIMEOUT_MS,
         ),
+        max_concurrency=load_max_concurrency(),
     )

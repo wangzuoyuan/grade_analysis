@@ -69,5 +69,11 @@ MCP_ALLOWED_ORIGINS=https://school.example.com
 - **始终屏蔽内部运维表**：`alembic_version`、`sqlite_*`、`chat_session`、`chat_message`、`import_batch`、`migration_run`、`source_map`、`source_projection_map`。
 - **默认隐藏旧版遗留与归档表**：设 `MCP_INCLUDE_LEGACY_TABLES=true` 可按需只读开放（含 `imported_history`、`source_archive_record`、`pending_import_row` 等）。
 - **可选屏蔽成长/干预档案**：设 `MCP_EXCLUDE_NOTES=true` 后，`get_notes_and_interventions_dataset` 与 SQL 引擎均拒绝访问 `ws_student_note` / `ws_intervention_target` / `student_note`。
-- **可选限定数据域**：设 `MCP_ALLOWED_DOMAINS=homeroom` 或 `teaching` 时，所有结构化工具强制行级域过滤，并出于 fail-closed 原则关闭 `execute_readonly_sql`。
-- **资源护栏**：`MCP_MAX_ROWS`（默认 500，最大 5000）、`MCP_SQL_TIMEOUT_MS`（默认 5000，范围 100..30000）。
+- **可选限定数据域**：设 `MCP_ALLOWED_DOMAINS=homeroom` 或 `teaching` 时，所有结构化工具、目录计数与样本行共享统一的单域隔离规则：
+  - 含 `data_domain` 列的表按行过滤；
+  - 域专属表（如 `administrative_class`/`enrollment` 属 homeroom，`teaching_class*`/`teaching_exam_scope`/`teaching_comparison_roster` 属 teaching）仅向所属域开放；
+  - 关联子表（`homework_submission`、`ws_intervention_target`、`workspace_exam_event`）按父表/引用表所属域做行级过滤；
+  - 跨域关联表（`homeroom_teaching_link`、`linked_student`）及无法确认域归属的自定义/遗留表 fail-closed 隐藏；
+  - 明确共享的基础元数据/配置表（`academic_year`、`term`、`cohort`、`ws_homework_semester`、`teacher`、`analysis_config`、`diagnosis_threshold_config`）单独放行；
+  - 同时关闭 `execute_readonly_sql` 防止自由 SQL 绕过行级过滤。
+- **资源与并发护栏**：`MCP_MAX_ROWS`（默认 500，最大 5000）、`MCP_SQL_TIMEOUT_MS`（默认 5000，范围 100..30000，同时覆盖查询与元数据/视图计数）、`MCP_MAX_CONCURRENCY`（默认 4，范围 1..16；所有同步 SQLite 操作均在独立工作线程池执行，不阻塞主事件循环）。

@@ -5,7 +5,8 @@
 1. 词法级单语句校验 + 仅允许 SELECT / WITH 开头；
 2. SQLite URI `mode=ro` + `PRAGMA query_only=ON`；
 3. C 级 `set_authorizer` 强制拦截写操作、DDL、PRAGMA、ATTACH 与隐藏/受限表；
-4. `set_progress_handler` 超时中断 + 行数上限截断。
+4. `set_progress_handler` 超时中断 + 行数上限截断；
+5. 输出重名列自动消歧（同步更新 columns 与 renamed_columns），绝不静默覆盖数据。
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ import time
 from typing import Any
 
 from app.mcp.config import DataAccessPolicy
-from app.mcp.readonly_db import DatabaseUnavailableError, open_query_conn
+from app.mcp.readonly_db import (
+    DatabaseUnavailableError,
+    QueryTimeoutError,
+    open_query_conn,
+)
 
 
 def _strip_comments_and_check_single_statement(sql: str) -> tuple[str, str | None]:
@@ -122,6 +127,34 @@ def _strip_comments_and_check_single_statement(sql: str) -> tuple[str, str | Non
     return cleaned_for_exec, None
 
 
+def _disambiguate_columns(raw_columns: list[str]) -> tuple[list[str], dict[str, str]]:
+    """为 SQL 输出中的重名列生成无碰撞唯一键，避免字典序列化静默覆盖先出现的列值。"""
+    raw_set = set(raw_columns)
+    counts: dict[str, int] = {}
+    used: set[str] = set()
+    final_cols: list[str] = []
+    renamed: dict[str, str] = {}
+
+    for col in raw_columns:
+        base = col or "col"
+        if base not in used:
+            used.add(base)
+            counts[base] = 1
+            final_cols.append(base)
+        else:
+            n = counts.get(base, 1) + 1
+            candidate = f"{base}__{n}"
+            while candidate in used or candidate in raw_set:
+                n += 1
+                candidate = f"{base}__{n}"
+            counts[base] = n
+            used.add(candidate)
+            final_cols.append(candidate)
+            renamed[candidate] = col
+
+    return final_cols, renamed
+
+
 def _serialize_value(value: Any) -> Any:
     if isinstance(value, bytes):
         try:
@@ -165,10 +198,12 @@ def execute_readonly_sql(
     try:
         with open_query_conn(policy) as conn:
             cursor = conn.execute(cleaned_sql, params if params is not None else ())
-            columns = [desc[0] for desc in (cursor.description or ())]
+            raw_columns = [desc[0] for desc in (cursor.description or ())]
             fetched = cursor.fetchmany(effective_limit + 1)
     except DatabaseUnavailableError as exc:
         return {"error": "database_unavailable", "detail": str(exc)}
+    except QueryTimeoutError as exc:
+        return {"error": "query_timeout", "detail": str(exc)}
     except sqlite3.OperationalError as exc:
         msg = str(exc)
         low = msg.lower()
@@ -205,6 +240,7 @@ def execute_readonly_sql(
     if truncated:
         fetched = fetched[:effective_limit]
 
+    columns, renamed_columns = _disambiguate_columns(raw_columns)
     rows = [
         {col: _serialize_value(row[idx]) for idx, col in enumerate(columns)}
         for row in fetched
@@ -219,6 +255,8 @@ def execute_readonly_sql(
         "elapsed_ms": elapsed_ms,
         "rows": rows,
     }
+    if renamed_columns:
+        result["renamed_columns"] = renamed_columns
     if truncated:
         result["hint"] = (
             f"结果超过单次返回上限（{effective_limit} 行）已截断；"

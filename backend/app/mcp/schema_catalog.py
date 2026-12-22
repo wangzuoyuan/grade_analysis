@@ -13,12 +13,14 @@ from typing import Any
 
 from app.mcp.config import DataAccessPolicy
 from app.mcp.readonly_db import (
+    INTERNAL_HIDDEN_TABLES,
     LEGACY_TABLES,
     classify_table,
     is_table_allowed,
     open_metadata_conn,
     open_query_conn,
     quote_ident,
+    table_domain_filter_sql,
 )
 
 # 已知业务表的语义说明（作为增强注解；未列出的未来新表同样自动发现并返回完整结构）
@@ -42,7 +44,7 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "teaching_class_quality": "教学平台导入的官方教学班/行政班单科质量分析指标（metrics JSON）。",
     "workspace_class_average": "导入的官方全年级班级均分表（subject_averages / total_averages JSON；选科均分 0 表示无人选考）。",
     "workspace_rank_band": "导入的官方全年级名次段人数表（bands JSON 数组 [{label, lo, hi, count}]）。",
-    "homework_assignment": "作业布置批次表（subject 与 homework_type 分列；expected_members_json 为应交成员 ID 快照）。",
+    "homework_assignment": "作业布置批次表（subject 与 homework_type 分列；expected_members_json 为应交成员 ID 快照，migration: 历史批次需结合布置日班级名册还原）。",
     "homework_submission": "逐人作业例外/评价状态表（未登记缺交/请假且在应交名单内默认视为已交）。",
     "homework_stats_exclusion": "作业统计排除标记（仅影响看板聚合，原始提交记录仍完整保留）。",
     "ws_homework_semester": "作业与学情真实使用的学期配置表（含 is_current 与起止日期）。",
@@ -75,11 +77,11 @@ COLUMN_NOTES: dict[str, dict[str, str]] = {
     },
     "homework_assignment": {
         "class_ref_id": "多态外键：homeroom 指向 administrative_class.id，teaching 指向 teaching_class.id。",
-        "expected_members_json": "JSON 数组，记录本批次应交学生 identity_id 列表；提交率分母必须以此为准。",
+        "expected_members_json": "JSON 数组，记录本批次应交学生 identity_id 列表；注意 batch_token 以 migration: 开头且本列为 [] 的迁移批次需按布置当日班级名册还原。",
         "status": "'active' 有效批次 | 'revoked' 已撤销批次（统计时通常过滤 status='active'）。",
     },
     "homework_submission": {
-        "submission_status": "取值：submitted / missing / excused / unknown。未出现在本表但在 expected_members_json 中的学生默认视为已交。",
+        "submission_status": "取值：submitted / missing / excused / unknown。未出现在本表但在应交名单中的学生默认视为已交。",
         "evaluation": "作业质量评价文本，与是否缺交相互独立。",
     },
     "workspace_class_average": {
@@ -116,9 +118,10 @@ DOMAIN_SEMANTICS_MD = """# 学情追踪数据库领域语义与多维分析避�
 - **跨考试可比指标**：原始分受试卷难度波动影响大；纵向趋势分析建议结合 `grade_percentile`（高一全科 & 高二/三语数英）、`grade_score`（高二/三六选科等级分）以及全年级官方基准表 `workspace_class_average` / `workspace_rank_band` / `teaching_class_quality`。
 
 ## 3. 作业例外登记制（`homework_assignment` + `homework_submission`）
-- 本系统采用**例外登记制**：只有在 `homework_assignment.status = 'active'` 的有效批次内、且 `identity_id` 出现在 `expected_members_json`（JSON 数组）中的学生，才属于应交分母。
+- 本系统采用**例外登记制**：只有在 `homework_assignment.status = 'active'` 的有效批次内、且 `identity_id` 属于应交名单的学生，才属于应交分母。
+- 新批次的应交名单直接存在 `expected_members_json`；**历史迁移批次（`batch_token LIKE 'migration:%'` 且 `expected_members_json = '[]'`）** 的应交名单需按 `assigned_date` 从当时有效在籍名册（`enrollment` 或 `teaching_class_member`）还原。
 - `homework_submission` 通常只登记缺交（`missing`）、请假（`excused`）、带评价或特殊状态的记录；**在应交名单内但无例外记录的学生默认为已交**。
-- 调用 `get_homework_dataset(expand_implicit_submitted=true)` 可直接获得已展开隐式已交行的完整逐人明细。
+- 调用 `get_homework_dataset(expand_implicit_submitted=true)` 会自动处理迁移批次名册还原并展开隐式已交行。
 - `homework_stats_exclusion` 标记“被排除出常规缺交看板统计”的学生（例如休学/特殊情况），原始记录仍在，请按分析目的决定是否排除。
 
 ## 4. 官方基准表注意事项
@@ -272,21 +275,25 @@ def get_table_columns(conn: sqlite3.Connection, table_name: str) -> list[dict[st
 
 
 def get_visible_table_map(conn: sqlite3.Connection, policy: DataAccessPolicy) -> dict[str, dict[str, Any]]:
-    """返回当前策略下所有可见的表/视图元信息字典（按表名索引）。"""
+    """返回当前策略下所有可见的表/视图元信息字典（按表名索引，单域模式严格校验归属）。"""
     result: dict[str, dict[str, Any]] = {}
     for obj in _raw_db_objects(conn):
         name = obj["name"]
-        if not is_table_allowed(name, policy):
+        low = name.lower()
+        if low in INTERNAL_HIDDEN_TABLES or low.startswith("sqlite_"):
             continue
         columns = get_table_columns(conn, name)
         col_names = [c["name"] for c in columns]
+        has_data_domain = "data_domain" in col_names
+        if not is_table_allowed(name, policy, has_data_domain=has_data_domain):
+            continue
         result[name] = {
             "name": name,
             "object_type": obj["type"],
             "category": classify_table(name),
             "columns": columns,
             "column_names": col_names,
-            "has_data_domain": "data_domain" in col_names,
+            "has_data_domain": has_data_domain,
         }
     return result
 
@@ -298,14 +305,13 @@ def _safe_count(
     policy: DataAccessPolicy,
 ) -> int:
     qtable = quote_ident(table_name)
-    if has_data_domain and not policy.all_domains_allowed:
-        placeholders = ",".join("?" for _ in policy.allowed_domains)
-        row = conn.execute(
-            f"SELECT COUNT(*) AS c FROM {qtable} WHERE data_domain IN ({placeholders})",
-            policy.allowed_domains,
-        ).fetchone()
-    else:
-        row = conn.execute(f"SELECT COUNT(*) AS c FROM {qtable}").fetchone()
+    where_clause, params = table_domain_filter_sql(
+        table_name,
+        policy,
+        has_data_domain=has_data_domain,
+    )
+    where_sql = f" WHERE {where_clause}" if where_clause else ""
+    row = conn.execute(f"SELECT COUNT(*) AS c FROM {qtable}{where_sql}", params).fetchone()
     return int(row["c"]) if row else 0
 
 
@@ -323,11 +329,33 @@ def _query_if_exists(
 
 
 def build_data_catalog(policy: DataAccessPolicy) -> dict[str, Any]:
-    """实时构建全库数据目录与维度全景摘要。"""
-    with open_metadata_conn(policy) as conn:
-        all_objects = _raw_db_objects(conn)
-        visible = get_visible_table_map(conn, policy)
+    """实时构建全库数据目录与维度全景摘要（所有数据计数与维度查询均受 authorizer 与超时保护）。"""
+    with open_metadata_conn(policy) as meta_conn:
+        all_objects = _raw_db_objects(meta_conn)
+        visible = get_visible_table_map(meta_conn, policy)
 
+        hidden_legacy_populated: list[dict[str, Any]] = []
+        # 仅全双域模式下提示被默认隐藏的有数据遗留表，避免单域模式泄露另一域旧表行数
+        if policy.all_domains_allowed and not policy.include_legacy_tables:
+            for obj in all_objects:
+                low = obj["name"].lower()
+                if low in LEGACY_TABLES and obj["type"] == "table":
+                    if policy.exclude_notes and low == "student_note":
+                        continue
+                    cnt = int(
+                        meta_conn.execute(
+                            f"SELECT COUNT(*) AS c FROM {quote_ident(obj['name'])}"
+                        ).fetchone()["c"]
+                    )
+                    if cnt > 0:
+                        hidden_legacy_populated.append({"name": obj["name"], "row_count": cnt})
+
+    # 单域模式下允许自定义带 data_domain 的表通过 authorizer
+    extra_allowed = frozenset(
+        name for name, meta in visible.items() if meta["has_data_domain"]
+    )
+
+    with open_query_conn(policy, extra_allowed_tables=extra_allowed) as conn:
         tables_info: list[dict[str, Any]] = []
         for name, meta in visible.items():
             tables_info.append({
@@ -342,21 +370,6 @@ def build_data_catalog(policy: DataAccessPolicy) -> dict[str, Any]:
                     "动态发现的数据表（请调用 describe_schema 查看最新列定义与样本）。",
                 ),
             })
-
-        hidden_legacy_populated: list[dict[str, Any]] = []
-        if not policy.include_legacy_tables:
-            for obj in all_objects:
-                low = obj["name"].lower()
-                if low in LEGACY_TABLES:
-                    if policy.exclude_notes and low == "student_note":
-                        continue
-                    cnt = int(
-                        conn.execute(
-                            f"SELECT COUNT(*) AS c FROM {quote_ident(obj['name'])}"
-                        ).fetchone()["c"]
-                    )
-                    if cnt > 0:
-                        hidden_legacy_populated.append({"name": obj["name"], "row_count": cnt})
 
         domain_placeholders = ",".join("?" for _ in policy.allowed_domains)
         domain_params = tuple(policy.allowed_domains)
@@ -494,7 +507,7 @@ def build_data_catalog(policy: DataAccessPolicy) -> dict[str, Any]:
         },
         "semantics_highlights": [
             "score_fact.score 为 NULL 表示缺考，绝非 0 分；真实 0 分存 0.0。",
-            "homework_assignment 采用例外登记制：expected_members_json 是应交分母，无例外记录的应交学生默认已交。",
+            "homework_assignment 采用例外登记制：新批次看 expected_members_json，migration: 历史批次按布置日班级名册还原。",
             "score_fact.grade_percentile 为年级前百分之几（越小越靠前）；xueji_rank 与 grade_rank 分列。",
             "class_ref_id 为多态外键：homeroom 指向 administrative_class.id，teaching 指向 teaching_class.id。",
             "workspace_class_average.subject_averages 中选科值 0 表示该班无人选考，比较/均值时必须剔除。",
@@ -510,7 +523,7 @@ def describe_tables(
     include_samples: bool = False,
     sample_limit: int = 3,
 ) -> dict[str, Any]:
-    """动态内省指定表（或全部可见表）的列定义、外键、索引、行数及可选样本行。"""
+    """动态内省指定表（或全部可见表）的列定义、外键、索引、实时行数及可选样本行。"""
     sample_limit = max(1, min(int(sample_limit), 10))
     with open_metadata_conn(policy) as meta_conn:
         visible = get_visible_table_map(meta_conn, policy)
@@ -554,7 +567,7 @@ def describe_tables(
                     "columns": idx_cols,
                 })
 
-            entry: dict[str, Any] = {
+            described.append({
                 "name": name,
                 "object_type": meta["object_type"],
                 "category": meta["category"],
@@ -562,31 +575,34 @@ def describe_tables(
                     name.lower(),
                     "动态发现的数据表。",
                 ),
-                "row_count": _safe_count(meta_conn, name, meta["has_data_domain"], policy),
+                "row_count": 0,
                 "columns": meta["columns"],
                 "foreign_keys": fks,
                 "indexes": indexes,
-            }
-            described.append(entry)
+            })
 
-    if include_samples and described:
-        with open_query_conn(policy) as qconn:
+    extra_allowed = frozenset(
+        name for name, meta in visible.items() if meta["has_data_domain"]
+    )
+    if described:
+        with open_query_conn(policy, extra_allowed_tables=extra_allowed) as qconn:
             for entry in described:
                 name = entry["name"]
                 meta = visible[name]
-                qtable = quote_ident(name)
-                if meta["has_data_domain"] and not policy.all_domains_allowed:
-                    ph = ",".join("?" for _ in policy.allowed_domains)
+                entry["row_count"] = _safe_count(qconn, name, meta["has_data_domain"], policy)
+                if include_samples:
+                    qtable = quote_ident(name)
+                    where_clause, params = table_domain_filter_sql(
+                        name,
+                        policy,
+                        has_data_domain=meta["has_data_domain"],
+                    )
+                    where_sql = f" WHERE {where_clause}" if where_clause else ""
                     rows = qconn.execute(
-                        f"SELECT * FROM {qtable} WHERE data_domain IN ({ph}) LIMIT ?",
-                        (*policy.allowed_domains, sample_limit),
+                        f"SELECT * FROM {qtable}{where_sql} LIMIT ?",
+                        [*params, sample_limit],
                     ).fetchall()
-                else:
-                    rows = qconn.execute(
-                        f"SELECT * FROM {qtable} LIMIT ?",
-                        (sample_limit,),
-                    ).fetchall()
-                entry["sample_rows"] = [dict(r) for r in rows]
+                    entry["sample_rows"] = [dict(r) for r in rows]
 
     return {
         "table_count": len(described),

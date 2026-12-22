@@ -6,7 +6,10 @@ SQLite 连接输出完整、细粒度、带清晰语义的原始记录，便于�
 
 from __future__ import annotations
 
+import calendar
 import json
+import re
+import sqlite3
 from typing import Any
 
 from app.mcp.config import DataAccessPolicy, VALID_DOMAINS
@@ -15,8 +18,11 @@ from app.mcp.readonly_db import (
     open_metadata_conn,
     open_query_conn,
     quote_ident,
+    table_domain_filter_sql,
 )
 from app.mcp.schema_catalog import get_visible_table_map
+
+_YEAR_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
 def _parse_json_field(value: Any) -> Any:
@@ -31,6 +37,33 @@ def _parse_json_field(value: Any) -> Any:
         except json.JSONDecodeError:
             return value
     return value
+
+
+def _normalize_date_bound(
+    value: str | None,
+    *,
+    param_name: str,
+    is_upper: bool,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """规范化日期边界：支持 YYYY-MM-DD 或 YYYY-MM；当上界为 YYYY-MM 时扩展到该月最后一天。"""
+    if value is None:
+        return None, None
+    text = str(value).strip()
+    if not text:
+        return None, None
+    m = _YEAR_MONTH_RE.match(text)
+    if m:
+        year, month = int(m.group(1)), int(m.group(2))
+        if not (1 <= month <= 12):
+            return None, {
+                "error": "invalid_param",
+                "detail": f"{param_name}={text!r} 月份非法，必须在 01..12 之间",
+            }
+        if is_upper:
+            last_day = calendar.monthrange(year, month)[1]
+            return f"{year:04d}-{month:02d}-{last_day:02d}", None
+        return text, None
+    return text, None
 
 
 def _normalize_domains(
@@ -97,7 +130,7 @@ def query_table(
     limit: int | None = None,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """面向任意允许访问的数据表的通用结构化过滤、投影与分页查询（自动适配未来新表）。"""
+    """面向任意允许访问的数据表的通用结构化过滤、投影与分页查询（含统一单域父表隔离）。"""
     offset = max(0, int(offset or 0))
     effective_limit = policy.clamp_limit(limit)
 
@@ -132,9 +165,15 @@ def query_table(
     where_clauses: list[str] = []
     params: list[Any] = []
 
-    # 策略若收窄为单域且表含 data_domain 列，强制追加行级域过滤
-    if meta["has_data_domain"] and not policy.all_domains_allowed:
-        where_clauses.append(_in_clause(quote_ident("data_domain"), list(policy.allowed_domains), params))
+    # 统一单域隔离规则（涵盖直接 data_domain 列、父表归属子表及域专属表）
+    domain_where, domain_params = table_domain_filter_sql(
+        table,
+        policy,
+        has_data_domain=meta["has_data_domain"],
+    )
+    if domain_where:
+        where_clauses.append(domain_where)
+        params.extend(domain_params)
 
     for idx, flt in enumerate(filters or []):
         if not isinstance(flt, dict):
@@ -189,7 +228,9 @@ def query_table(
     where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
     order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
 
-    with open_query_conn(policy) as conn:
+    extra_allowed = frozenset({table}) if (not policy.all_domains_allowed and meta["has_data_domain"]) else None
+
+    with open_query_conn(policy, extra_allowed_tables=extra_allowed) as conn:
         total_count = int(
             conn.execute(f"SELECT COUNT(*) AS c FROM {qtable}{where_sql}", params).fetchone()["c"]
         )
@@ -247,7 +288,15 @@ def get_students_dataset(
 
     if pids is not None:
         if not pids:
-            return {"total_count": 0, "row_count": 0, "limit": effective_limit, "offset": offset, "truncated": False, "students": [], "cross_domain_links": []}
+            return {
+                "total_count": 0,
+                "row_count": 0,
+                "limit": effective_limit,
+                "offset": offset,
+                "truncated": False,
+                "students": [],
+                "cross_domain_links": [],
+            }
         where.append(_in_clause("si.id", pids, params))
 
     if name_query and name_query.strip():
@@ -258,7 +307,7 @@ def get_students_dataset(
         )
         params.extend([q, q])
 
-    # 按学年/年级/班级过滤学生集合（同时兼容行政班与教学班）
+    # 按学年/年级/班级过滤学生集合（同时兼容行政班与教学班，仅引用允许域对应的表）
     if academic_year_id is not None or grade is not None or class_id is not None:
         sub_clauses: list[str] = []
         if "homeroom" in domains:
@@ -480,6 +529,12 @@ def get_scores_dataset(
     pids, err = _as_int_list(person_ids, "person_ids")
     if err:
         return err
+    norm_from, err = _normalize_date_bound(date_from, param_name="date_from", is_upper=False)
+    if err:
+        return err
+    norm_to, err = _normalize_date_bound(date_to, param_name="date_to", is_upper=True)
+    if err:
+        return err
     if record_kind not in ("all", "subject", "total"):
         return {
             "error": "invalid_param",
@@ -489,6 +544,33 @@ def get_scores_dataset(
     offset = max(0, int(offset or 0))
     effective_limit = policy.clamp_limit(limit)
 
+    include_homeroom = "homeroom" in domains
+    include_teaching = "teaching" in domains
+
+    join_parts = [
+        "FROM score_fact sf",
+        "JOIN ws_student_identity si ON si.id = sf.identity_id",
+        "LEFT JOIN academic_year ay ON ay.id = sf.academic_year_id",
+        "LEFT JOIN workspace_exam_event ev ON ev.id = sf.exam_event_id",
+    ]
+    grade_exprs: list[str] = []
+    label_exprs: list[str] = []
+    admin_class_num_expr = "NULL"
+
+    if include_homeroom:
+        join_parts.append("LEFT JOIN administrative_class ac ON sf.data_domain = 'homeroom' AND ac.id = sf.class_ref_id")
+        grade_exprs.append("ac.grade")
+        label_exprs.append("ac.label")
+        admin_class_num_expr = "ac.class_num"
+    if include_teaching:
+        join_parts.append("LEFT JOIN teaching_class tc ON sf.data_domain = 'teaching' AND tc.id = sf.class_ref_id")
+        grade_exprs.append("tc.grade")
+        label_exprs.append("tc.label")
+
+    grade_exprs.append("ev.grade")
+    grade_sql = f"COALESCE({', '.join(grade_exprs)})" if len(grade_exprs) > 1 else grade_exprs[0]
+    class_label_sql = f"COALESCE({', '.join(label_exprs)})" if len(label_exprs) > 1 else (label_exprs[0] if label_exprs else "NULL")
+
     where: list[str] = []
     params: list[Any] = []
     where.append(_in_clause("sf.data_domain", domains, params))
@@ -497,7 +579,7 @@ def get_scores_dataset(
         where.append("sf.academic_year_id = ?")
         params.append(int(academic_year_id))
     if grade is not None:
-        where.append("COALESCE(ac.grade, tc.grade, ev.grade) = ?")
+        where.append(f"{grade_sql} = ?")
         params.append(int(grade))
     if class_id is not None:
         where.append("sf.class_ref_id = ?")
@@ -517,25 +599,25 @@ def get_scores_dataset(
         where.append(_in_clause("sf.total_type", [str(x) for x in total_types], params))
     if pids is not None:
         if not pids:
-            return {"total_count": 0, "row_count": 0, "limit": effective_limit, "offset": offset, "truncated": False, "rows": []}
+            return {
+                "total_count": 0,
+                "row_count": 0,
+                "limit": effective_limit,
+                "offset": offset,
+                "truncated": False,
+                "rows": [],
+            }
         where.append(_in_clause("sf.identity_id", pids, params))
-    if date_from:
+    if norm_from:
         where.append("COALESCE(sf.exam_date, sf.source_exam_date) >= ?")
-        params.append(str(date_from))
-    if date_to:
+        params.append(norm_from)
+    if norm_to:
         where.append("COALESCE(sf.exam_date, sf.source_exam_date) <= ?")
-        params.append(str(date_to))
+        params.append(norm_to)
     if not include_absent:
         where.append("sf.score IS NOT NULL")
 
-    joins = (
-        "FROM score_fact sf "
-        "JOIN ws_student_identity si ON si.id = sf.identity_id "
-        "LEFT JOIN academic_year ay ON ay.id = sf.academic_year_id "
-        "LEFT JOIN administrative_class ac ON sf.data_domain = 'homeroom' AND ac.id = sf.class_ref_id "
-        "LEFT JOIN teaching_class tc ON sf.data_domain = 'teaching' AND tc.id = sf.class_ref_id "
-        "LEFT JOIN workspace_exam_event ev ON ev.id = sf.exam_event_id "
-    )
+    joins = " ".join(join_parts) + " "
     where_sql = " WHERE " + " AND ".join(where)
 
     try:
@@ -549,9 +631,9 @@ def get_scores_dataset(
                 f"sf.exam_event_id, ev.merged_into_id AS exam_event_merged_into_id, "
                 f"sf.exam_name, sf.exam_date, sf.source_exam_date, sf.exam_date_precision, "
                 f"sf.class_ref_id, "
-                f"COALESCE(ac.grade, tc.grade, ev.grade) AS grade, "
-                f"ac.class_num AS admin_class_num, "
-                f"COALESCE(ac.label, tc.label) AS class_label, "
+                f"{grade_sql} AS grade, "
+                f"{admin_class_num_expr} AS admin_class_num, "
+                f"{class_label_sql} AS class_label, "
                 f"sf.identity_id AS person_id, si.display_name AS student_name, si.xueji, "
                 f"sf.subject, sf.total_type, "
                 f"sf.score, sf.grade_score, sf.grade_percentile, sf.xueji_rank, sf.grade_rank, "
@@ -589,6 +671,48 @@ def get_scores_dataset(
 # ─────────────────────── 4. 作业批次与逐人状态数据集 ───────────────────────
 
 
+def _resolve_migrated_expected_rosters(
+    conn: sqlite3.Connection,
+    migrated_batches: list[dict[str, Any]],
+) -> dict[int, list[int]]:
+    """批量恢复 migration: 历史作业批次的应交名单（与 app/api/homework.py::_legacy_expected_ids_batch 同口径）。"""
+    result: dict[int, list[int]] = {}
+    homeroom_batches = [b for b in migrated_batches if b["data_domain"] == "homeroom"]
+    teaching_batches = [b for b in migrated_batches if b["data_domain"] == "teaching"]
+
+    for batches, table_name, class_col in (
+        (homeroom_batches, "enrollment", "admin_class_id"),
+        (teaching_batches, "teaching_class_member", "teaching_class_id"),
+    ):
+        if not batches:
+            continue
+        class_ids = sorted({int(b["class_ref_id"]) for b in batches})
+        dates = [str(b["assigned_date"])[:10] for b in batches]
+        min_d, max_d = min(dates), max(dates)
+        ph = ",".join("?" for _ in class_ids)
+        rows = conn.execute(
+            f"SELECT identity_id, {class_col} AS cls_id, "
+            f"SUBSTR(valid_from, 1, 10) AS vf, "
+            f"CASE WHEN valid_to IS NULL THEN NULL ELSE SUBSTR(valid_to, 1, 10) END AS vt "
+            f"FROM {table_name} "
+            f"WHERE {class_col} IN ({ph}) "
+            f"AND SUBSTR(valid_from, 1, 10) <= ? "
+            f"AND (valid_to IS NULL OR SUBSTR(valid_to, 1, 10) >= ?)",
+            [*class_ids, max_d, min_d],
+        ).fetchall()
+        for b in batches:
+            ad = str(b["assigned_date"])[:10]
+            cid = int(b["class_ref_id"])
+            result[b["assignment_id"]] = sorted({
+                int(r["identity_id"])
+                for r in rows
+                if int(r["cls_id"]) == cid
+                and r["vf"] <= ad
+                and (r["vt"] is None or r["vt"] >= ad)
+            })
+    return result
+
+
 def get_homework_dataset(
     policy: DataAccessPolicy,
     *,
@@ -607,10 +731,11 @@ def get_homework_dataset(
 ) -> dict[str, Any]:
     """导出作业布置批次、逐人提交/评价状态及统计排除标记。
 
-    - expand_implicit_submitted=False（默认）：返回匹配的作业批次（附解码后的 expected_members）
-      以及 homework_submission 显式记录（紧凑高效）；
-    - expand_implicit_submitted=True：按每个批次的 expected_members_json 展开完整「批次 × 应交学生」
-      状态表，未登记例外记录的应交学生显式补齐 submission_status='submitted', is_implicit=True。
+    - 指定 person_ids 时，先在 SQL 层按「显式提交记录 / expected_members_json 快照 /
+      migration: 历史批次布置日名册」过滤后再计数与分页，保证 total_assignments、分页与结果完全一致；
+    - 对 migration: 开头且 expected_members_json 为空的历史迁移批次，自动按布置日班级有效成员
+      还原应交名单，并标注 expected_members_source；
+    - expand_implicit_submitted=True 时按还原后的完整应交名单展开隐式已交记录。
     """
     domains, err = _normalize_domains(data_domain, policy)
     if err:
@@ -618,10 +743,50 @@ def get_homework_dataset(
     pids, err = _as_int_list(person_ids, "person_ids")
     if err:
         return err
-    pid_set = set(pids) if pids is not None else None
+    norm_from, err = _normalize_date_bound(date_from, param_name="date_from", is_upper=False)
+    if err:
+        return err
+    norm_to, err = _normalize_date_bound(date_to, param_name="date_to", is_upper=True)
+    if err:
+        return err
 
+    pid_set = set(pids) if pids is not None else None
     offset = max(0, int(offset or 0))
     effective_limit = policy.clamp_limit(limit)
+
+    if pids is not None and not pids:
+        return {
+            "total_assignments": 0,
+            "assignment_count": 0,
+            "submission_count": 0,
+            "expand_implicit_submitted": expand_implicit_submitted,
+            "limit": effective_limit,
+            "offset": offset,
+            "truncated": False,
+            "assignments": [],
+            "submissions": [],
+        }
+
+    include_homeroom = "homeroom" in domains
+    include_teaching = "teaching" in domains
+
+    join_parts = [
+        "FROM homework_assignment ha",
+        "LEFT JOIN academic_year ay ON ay.id = ha.academic_year_id",
+    ]
+    label_exprs: list[str] = []
+    grade_exprs: list[str] = []
+    if include_homeroom:
+        join_parts.append("LEFT JOIN administrative_class ac ON ha.data_domain = 'homeroom' AND ac.id = ha.class_ref_id")
+        label_exprs.append("ac.label")
+        grade_exprs.append("ac.grade")
+    if include_teaching:
+        join_parts.append("LEFT JOIN teaching_class tc ON ha.data_domain = 'teaching' AND tc.id = ha.class_ref_id")
+        label_exprs.append("tc.label")
+        grade_exprs.append("tc.grade")
+
+    class_label_sql = f"COALESCE({', '.join(label_exprs)})" if len(label_exprs) > 1 else (label_exprs[0] if label_exprs else "NULL")
+    grade_sql = f"COALESCE({', '.join(grade_exprs)})" if len(grade_exprs) > 1 else (grade_exprs[0] if grade_exprs else "NULL")
 
     where: list[str] = []
     params: list[Any] = []
@@ -639,19 +804,63 @@ def get_homework_dataset(
         where.append(_in_clause("ha.subject", [str(x) for x in subjects], params))
     if homework_types:
         where.append(_in_clause("ha.homework_type", [str(x) for x in homework_types], params))
-    if date_from:
+    if norm_from:
         where.append("ha.assigned_date >= ?")
-        params.append(str(date_from))
-    if date_to:
+        params.append(norm_from)
+    if norm_to:
         where.append("ha.assigned_date <= ?")
-        params.append(str(date_to))
+        params.append(norm_to)
 
-    joins = (
-        "FROM homework_assignment ha "
-        "LEFT JOIN academic_year ay ON ay.id = ha.academic_year_id "
-        "LEFT JOIN administrative_class ac ON ha.data_domain = 'homeroom' AND ac.id = ha.class_ref_id "
-        "LEFT JOIN teaching_class tc ON ha.data_domain = 'teaching' AND tc.id = ha.class_ref_id "
-    )
+    # 分页前在 SQL 层直接按目标学生过滤批次（涵盖显式提交、快照名单与迁移历史批次布置日名册）
+    if pids is not None:
+        pid_ph = ",".join("?" for _ in pids)
+        person_branches: list[str] = []
+
+        # (a) 显式提交/例外记录
+        person_branches.append(
+            f"EXISTS (SELECT 1 FROM homework_submission hs_f "
+            f"WHERE hs_f.assignment_id = ha.id AND hs_f.person_id IN ({pid_ph}))"
+        )
+        params.extend(pids)
+
+        # (b) expected_members_json 应交快照
+        person_branches.append(
+            f"(json_valid(ha.expected_members_json) AND EXISTS ("
+            f"SELECT 1 FROM json_each(ha.expected_members_json) je_f "
+            f"WHERE CAST(je_f.value AS INTEGER) IN ({pid_ph})))"
+        )
+        params.extend(pids)
+
+        # (c) migration: 历史批次（快照为空数组）按布置当日有效在籍名册匹配
+        empty_migrated_sql = (
+            "(ha.batch_token LIKE 'migration:%' AND ("
+            "ha.expected_members_json IS NULL OR TRIM(ha.expected_members_json) = '' "
+            "OR (json_valid(ha.expected_members_json) AND json_array_length(ha.expected_members_json) = 0)))"
+        )
+        if include_homeroom:
+            person_branches.append(
+                f"(ha.data_domain = 'homeroom' AND {empty_migrated_sql} AND EXISTS ("
+                f"SELECT 1 FROM enrollment e_f "
+                f"WHERE e_f.admin_class_id = ha.class_ref_id "
+                f"AND e_f.identity_id IN ({pid_ph}) "
+                f"AND SUBSTR(e_f.valid_from, 1, 10) <= SUBSTR(ha.assigned_date, 1, 10) "
+                f"AND (e_f.valid_to IS NULL OR SUBSTR(e_f.valid_to, 1, 10) >= SUBSTR(ha.assigned_date, 1, 10))))"
+            )
+            params.extend(pids)
+        if include_teaching:
+            person_branches.append(
+                f"(ha.data_domain = 'teaching' AND {empty_migrated_sql} AND EXISTS ("
+                f"SELECT 1 FROM teaching_class_member tm_f "
+                f"WHERE tm_f.teaching_class_id = ha.class_ref_id "
+                f"AND tm_f.identity_id IN ({pid_ph}) "
+                f"AND SUBSTR(tm_f.valid_from, 1, 10) <= SUBSTR(ha.assigned_date, 1, 10) "
+                f"AND (tm_f.valid_to IS NULL OR SUBSTR(tm_f.valid_to, 1, 10) >= SUBSTR(ha.assigned_date, 1, 10))))"
+            )
+            params.extend(pids)
+
+        where.append("(" + " OR ".join(person_branches) + ")")
+
+    joins = " ".join(join_parts) + " "
     where_sql = " WHERE " + " AND ".join(where)
 
     try:
@@ -661,31 +870,45 @@ def get_homework_dataset(
             )
             assign_rows = conn.execute(
                 f"SELECT ha.id AS assignment_id, ha.data_domain, ha.class_ref_id, "
-                f"COALESCE(ac.label, tc.label) AS class_label, "
-                f"COALESCE(ac.grade, tc.grade) AS grade, "
+                f"{class_label_sql} AS class_label, "
+                f"{grade_sql} AS grade, "
                 f"ha.academic_year_id, ay.name AS academic_year_name, "
                 f"ha.subject, ha.homework_type, ha.assigned_date, ha.due_date, "
-                f"ha.expected_members_json, ha.status, ha.revision "
+                f"ha.batch_token, ha.expected_members_json, ha.status, ha.revision "
                 f"{joins}{where_sql} "
                 f"ORDER BY ha.assigned_date DESC, ha.id DESC LIMIT ? OFFSET ?",
                 [*params, effective_limit, offset],
             ).fetchall()
 
             assignments: list[dict[str, Any]] = []
-            assignment_ids: list[int] = []
-            all_member_ids: set[int] = set()
+            migrated_needing_roster: list[dict[str, Any]] = []
             for r in assign_rows:
                 d = dict(r)
                 raw_members = _parse_json_field(d.pop("expected_members_json"))
                 members = [int(m) for m in raw_members] if isinstance(raw_members, list) else []
-                if pid_set is not None and not (set(members) & pid_set):
-                    # 若指定了 person_ids，仍保留在 submission 中出现的批次；此处暂收齐再滤
-                    pass
+                batch_token = str(d.get("batch_token") or "")
                 d["expected_members"] = members
                 d["expected_count"] = len(members)
+                d["expected_members_source"] = "snapshot"
                 assignments.append(d)
-                assignment_ids.append(d["assignment_id"])
-                all_member_ids.update(members)
+                if not members and batch_token.startswith("migration:"):
+                    migrated_needing_roster.append(d)
+
+            # 批量恢复 migration: 历史批次的布置日班级有效名册
+            if migrated_needing_roster:
+                resolved_map = _resolve_migrated_expected_rosters(conn, migrated_needing_roster)
+                for a in migrated_needing_roster:
+                    restored = resolved_map.get(a["assignment_id"], [])
+                    a["expected_members"] = restored
+                    a["expected_count"] = len(restored)
+                    a["expected_members_source"] = (
+                        "event_date_roster" if restored else "event_date_roster_empty"
+                    )
+
+            assignment_ids = [a["assignment_id"] for a in assignments]
+            all_member_ids: set[int] = set()
+            for a in assignments:
+                all_member_ids.update(a["expected_members"])
 
             submissions: list[dict[str, Any]] = []
             exclusions: set[tuple[str, int, int]] = set()
@@ -696,10 +919,7 @@ def get_homework_dataset(
                 sub_where = [f"hs.assignment_id IN ({ph_a})"]
                 sub_params: list[Any] = list(assignment_ids)
                 if pids is not None:
-                    if not pids:
-                        sub_where.append("1 = 0")
-                    else:
-                        sub_where.append(_in_clause("hs.person_id", pids, sub_params))
+                    sub_where.append(_in_clause("hs.person_id", pids, sub_params))
 
                 sub_rows = conn.execute(
                     f"SELECT hs.id AS submission_id, hs.assignment_id, hs.person_id, "
@@ -712,11 +932,12 @@ def get_homework_dataset(
                     sub_params,
                 ).fetchall()
 
-                # 读取所有相关统计排除标记
+                excl_params: list[Any] = []
+                excl_where = _in_clause("data_domain", domains, excl_params)
                 excl_rows = conn.execute(
-                    f"SELECT data_domain, class_ref_id, identity_id FROM homework_stats_exclusion "
-                    f"WHERE {_in_clause('data_domain', domains, [])}",
-                    domains,
+                    f"SELECT data_domain, class_ref_id, identity_id "
+                    f"FROM homework_stats_exclusion WHERE {excl_where}",
+                    excl_params,
                 ).fetchall()
                 for er in excl_rows:
                     exclusions.add((er["data_domain"], int(er["class_ref_id"]), int(er["identity_id"])))
@@ -772,20 +993,12 @@ def get_homework_dataset(
                                         mid,
                                     ) in exclusions,
                                 })
-                        # 补充不在 expected_members 但有显式记录的极端情况
+                        # 补充不在 expected_members 但有显式记录的历史保留行
                         for (e_aid, e_pid), existing in explicit_by_pair.items():
                             if e_aid == aid and e_pid not in seen_in_batch:
                                 submissions.append(existing)
                 else:
                     submissions = list(explicit_by_pair.values())
-
-                if pid_set is not None:
-                    # 若指定了 person_ids，仅返回与这些学生相关的批次
-                    relevant_aids = {s["assignment_id"] for s in submissions}
-                    assignments = [
-                        a for a in assignments
-                        if a["assignment_id"] in relevant_aids or (set(a["expected_members"]) & pid_set)
-                    ]
     except DatabaseUnavailableError as exc:
         return {"error": "database_unavailable", "detail": str(exc)}
 
@@ -796,7 +1009,7 @@ def get_homework_dataset(
         "expand_implicit_submitted": expand_implicit_submitted,
         "limit": effective_limit,
         "offset": offset,
-        "truncated": (offset + len(assign_rows)) < total_assignments,
+        "truncated": (offset + len(assignments)) < total_assignments,
         "assignments": assignments,
         "submissions": submissions,
     }
@@ -832,6 +1045,12 @@ def get_notes_and_interventions_dataset(
     pids, err = _as_int_list(person_ids, "person_ids")
     if err:
         return err
+    norm_from, err = _normalize_date_bound(date_from, param_name="date_from", is_upper=False)
+    if err:
+        return err
+    norm_to, err = _normalize_date_bound(date_to, param_name="date_to", is_upper=True)
+    if err:
+        return err
 
     offset = max(0, int(offset or 0))
     effective_limit = policy.clamp_limit(limit)
@@ -839,7 +1058,14 @@ def get_notes_and_interventions_dataset(
     where: list[str] = [_in_clause("n.data_domain", domains, params := [])]
     if pids is not None:
         if not pids:
-            return {"total_count": 0, "row_count": 0, "limit": effective_limit, "offset": offset, "truncated": False, "notes": []}
+            return {
+                "total_count": 0,
+                "row_count": 0,
+                "limit": effective_limit,
+                "offset": offset,
+                "truncated": False,
+                "notes": [],
+            }
         where.append(_in_clause("n.person_id", pids, params))
     if categories:
         where.append(_in_clause("n.category", [str(c) for c in categories], params))
@@ -848,12 +1074,12 @@ def get_notes_and_interventions_dataset(
     if status:
         where.append("n.status = ?")
         params.append(str(status))
-    if date_from:
+    if norm_from:
         where.append("n.date >= ?")
-        params.append(str(date_from))
-    if date_to:
+        params.append(norm_from)
+    if norm_to:
         where.append("n.date <= ?")
-        params.append(str(date_to))
+        params.append(norm_to)
     if keyword and keyword.strip():
         kw = f"%{keyword.strip()}%"
         where.append("(n.content LIKE ? OR n.follow_up LIKE ? OR n.problem LIKE ? OR n.measures LIKE ?)")

@@ -184,7 +184,7 @@ def rich_mcp_client(v1_seed):
     os.environ.pop("MCP_ALLOWED_HOSTS", None)
     os.environ.pop("MCP_ALLOWED_ORIGINS", None)
     for mod in list(sys.modules):
-        if mod == "app.main" or mod == "app.mcp_server" or mod.startswith("app.mcp."):
+        if mod in ("app.main", "app.mcp_server", "app.mcp") or mod.startswith("app.mcp."):
             del sys.modules[mod]
 
     try:
@@ -365,3 +365,297 @@ def test_multidimensional_analytical_sql_and_zero_db_writes(rich_mcp_client, v1_
     finally:
         db.close()
     assert after_sessions == before_sessions
+
+
+def test_single_domain_isolation_both_directions_for_parent_and_exclusive_tables(
+    rich_mcp_client, v1_seed, monkeypatch
+):
+    """P1 回归：单域模式（homeroom / teaching 双向）必须通过父表归属过滤无 data_domain 列子表，
+    隐藏另一域专属表、跨域关联表及未归类表，且目录计数、样本行与 query_table 规则完全一致。"""
+    import sqlite3
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+    from app.mcp.config import resolve_db_path
+
+    db = SessionLocal()
+    try:
+        # 补齐 teaching 域作业与提交、teaching 域干预与目标、以及两域独立考试事件
+        t_hw = wm.HomeworkAssignment(
+            data_domain="teaching",
+            class_ref_id=v1_seed.t6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="物理",
+            homework_type="教学实验",
+            assigned_date=date(2025, 11, 3),
+            batch_token="mcp-teaching-isolation-batch",
+            expected_members_json=json.dumps([v1_seed.jia_t_id, v1_seed.yi_t_id]),
+            status="active",
+        )
+        db.add(t_hw)
+        db.flush()
+        db.add(
+            wm.HomeworkSubmission(
+                assignment_id=t_hw.id,
+                person_id=v1_seed.yi_t_id,
+                submission_status="missing",
+                evaluation="TEACHING_ONLY_EVAL",
+            )
+        )
+        t_note = wm.WsStudentNote(
+            data_domain="teaching",
+            person_id=v1_seed.yi_t_id,
+            date=date(2025, 11, 11),
+            category="观察",
+            content="TEACHING_ONLY_NOTE",
+            status="open",
+        )
+        db.add(t_note)
+        db.flush()
+        db.add(
+            wm.WsInterventionTarget(
+                note_id=t_note.id,
+                metric="subject:物理_teaching_only",
+                baseline_value={"value": 85.0},
+                status="open",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # 额外建一张无法确认域归属的自定义表，验证单域下 fail-closed 隐藏
+    db_path = resolve_db_path()
+    rw = sqlite3.connect(db_path)
+    try:
+        rw.execute("CREATE TABLE IF NOT EXISTS unscoped_custom_table (id INTEGER PRIMARY KEY, val TEXT)")
+        rw.execute("DELETE FROM unscoped_custom_table")
+        rw.execute("INSERT INTO unscoped_custom_table (val) VALUES ('secret')")
+        rw.commit()
+    finally:
+        rw.close()
+
+    try:
+        # ── 方向一：MCP_ALLOWED_DOMAINS=homeroom ──
+        monkeypatch.setenv("MCP_ALLOWED_DOMAINS", "homeroom")
+
+        cat_h = _payload(rich_mcp_client, "get_data_catalog")
+        h_tables = {t["name"]: t for t in cat_h["tables"]}
+        for forbidden in (
+            "teaching_class",
+            "teaching_class_member",
+            "teaching_exam_scope",
+            "teaching_class_quality",
+            "teaching_comparison_roster",
+            "homeroom_teaching_link",
+            "linked_student",
+            "unscoped_custom_table",
+        ):
+            assert forbidden not in h_tables, f"homeroom 单域不应暴露 {forbidden}"
+        # 明确共享表保留，班主任专属表保留
+        assert "academic_year" in h_tables and "enrollment" in h_tables
+
+        # homework_submission / ws_intervention_target：目录计数、样本行与 query_table 一致且零 teaching 泄露
+        q_sub_h = _payload(rich_mcp_client, "query_table", {"table": "homework_submission"})
+        assert q_sub_h["total_count"] == h_tables["homework_submission"]["row_count"]
+        assert all(r["evaluation"] != "TEACHING_ONLY_EVAL" for r in q_sub_h["rows"])
+
+        desc_h = _payload(
+            rich_mcp_client,
+            "describe_schema",
+            {"tables": ["homework_submission", "ws_intervention_target"], "include_samples": True, "sample_limit": 10},
+        )
+        desc_h_map = {t["name"]: t for t in desc_h["tables"]}
+        assert desc_h_map["homework_submission"]["row_count"] == q_sub_h["total_count"]
+        assert all(r["evaluation"] != "TEACHING_ONLY_EVAL" for r in desc_h_map["homework_submission"]["sample_rows"])
+        assert all(
+            r["metric"] != "subject:物理_teaching_only"
+            for r in desc_h_map["ws_intervention_target"]["sample_rows"]
+        )
+
+        # 直接查被隐藏表返回 table_not_accessible
+        for denied_tbl in ("teaching_class_member", "linked_student", "unscoped_custom_table"):
+            res_denied = _call(rich_mcp_client, "query_table", {"table": denied_tbl})
+            assert res_denied["isError"] is True
+            assert json.loads(res_denied["content"][0]["text"])["error"] == "table_not_accessible"
+
+        # homeroom 单域下结构化数据集工具照常工作（不触发 authorizer 拦截）
+        assert _payload(rich_mcp_client, "get_scores_dataset")["row_count"] > 0
+        assert _payload(rich_mcp_client, "get_homework_dataset")["assignment_count"] >= 1
+
+        # ── 方向二：MCP_ALLOWED_DOMAINS=teaching ──
+        monkeypatch.setenv("MCP_ALLOWED_DOMAINS", "teaching")
+
+        cat_t = _payload(rich_mcp_client, "get_data_catalog")
+        t_tables = {t["name"]: t for t in cat_t["tables"]}
+        for forbidden in (
+            "administrative_class",
+            "enrollment",
+            "homeroom_teaching_link",
+            "linked_student",
+            "unscoped_custom_table",
+        ):
+            assert forbidden not in t_tables, f"teaching 单域不应暴露 {forbidden}"
+        assert "academic_year" in t_tables and "teaching_class_member" in t_tables
+
+        q_sub_t = _payload(rich_mcp_client, "query_table", {"table": "homework_submission"})
+        assert q_sub_t["total_count"] == 1 == t_tables["homework_submission"]["row_count"]
+        assert q_sub_t["rows"][0]["evaluation"] == "TEACHING_ONLY_EVAL"
+
+        q_tgt_t = _payload(rich_mcp_client, "query_table", {"table": "ws_intervention_target"})
+        assert q_tgt_t["total_count"] == 1 == t_tables["ws_intervention_target"]["row_count"]
+        assert q_tgt_t["rows"][0]["metric"] == "subject:物理_teaching_only"
+
+        desc_t = _payload(
+            rich_mcp_client,
+            "describe_schema",
+            {"tables": ["homework_submission", "ws_intervention_target"], "include_samples": True, "sample_limit": 10},
+        )
+        desc_t_map = {t["name"]: t for t in desc_t["tables"]}
+        assert desc_t_map["homework_submission"]["row_count"] == 1
+        assert [r["evaluation"] for r in desc_t_map["homework_submission"]["sample_rows"]] == ["TEACHING_ONLY_EVAL"]
+        assert desc_t_map["ws_intervention_target"]["row_count"] == 1
+        assert [r["metric"] for r in desc_t_map["ws_intervention_target"]["sample_rows"]] == [
+            "subject:物理_teaching_only"
+        ]
+
+        res_enroll_denied = _call(rich_mcp_client, "query_table", {"table": "enrollment"})
+        assert res_enroll_denied["isError"] is True
+        assert json.loads(res_enroll_denied["content"][0]["text"])["error"] == "table_not_accessible"
+
+        assert _payload(rich_mcp_client, "get_scores_dataset")["row_count"] > 0
+        assert _payload(rich_mcp_client, "get_homework_dataset")["assignment_count"] >= 1
+    finally:
+        monkeypatch.delenv("MCP_ALLOWED_DOMAINS", raising=False)
+        rw = sqlite3.connect(db_path)
+        try:
+            rw.execute("DROP TABLE IF EXISTS unscoped_custom_table")
+            rw.commit()
+        finally:
+            rw.close()
+
+
+def test_homework_person_filter_before_pagination_and_migrated_roster(rich_mcp_client, v1_seed):
+    """P2 回归：
+    1) get_homework_dataset 传 person_ids 与 limit=1 时先筛选再计数/分页（含开关隐式展开两种模式）；
+    2) migration: 历史批次 expected_members_json='[]' 按布置日班级在籍成员自动还原应交名单并支持隐式展开。
+    """
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    try:
+        # 较早批次：仅包含丙（在快照中），且丙有显式缺交
+        older = wm.HomeworkAssignment(
+            data_domain="homeroom",
+            class_ref_id=v1_seed.h6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="英语",
+            homework_type="默写",
+            assigned_date=date(2025, 10, 1),
+            batch_token="mcp-pagination-older-bing",
+            expected_members_json=json.dumps([v1_seed.bing_h_id]),
+            status="active",
+        )
+        # 较新批次：仅包含甲（不含丙）
+        newer = wm.HomeworkAssignment(
+            data_domain="homeroom",
+            class_ref_id=v1_seed.h6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="英语",
+            homework_type="默写",
+            assigned_date=date(2025, 10, 20),
+            batch_token="mcp-pagination-newer-jia",
+            expected_members_json=json.dumps([v1_seed.jia_h_id]),
+            status="active",
+        )
+        # 历史迁移批次：expected_members_json 为 '[]'，须按 2025-10-10 当日 H6 有效名册（甲乙丙）还原
+        migrated = wm.HomeworkAssignment(
+            data_domain="homeroom",
+            class_ref_id=v1_seed.h6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="化学",
+            homework_type="历史收交",
+            assigned_date=date(2025, 10, 10),
+            batch_token="migration:h:collection:a:test-chem-1",
+            expected_members_json="[]",
+            status="active",
+        )
+        db.add_all([older, newer, migrated])
+        db.flush()
+        db.add_all([
+            wm.HomeworkSubmission(
+                assignment_id=older.id,
+                person_id=v1_seed.bing_h_id,
+                submission_status="missing",
+                evaluation="未交默写",
+            ),
+            wm.HomeworkSubmission(
+                assignment_id=migrated.id,
+                person_id=v1_seed.yi_h_id,
+                submission_status="missing",
+                evaluation="历史缺交",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    # 1. 分页前过滤验证（关闭与开启隐式展开两种情况）：仅查英语 + 丙 + limit=1
+    for expand in (False, True):
+        res = _payload(
+            rich_mcp_client,
+            "get_homework_dataset",
+            {
+                "subjects": ["英语"],
+                "person_ids": [v1_seed.bing_h_id],
+                "expand_implicit_submitted": expand,
+                "limit": 1,
+                "offset": 0,
+            },
+        )
+        assert res["total_assignments"] == 1
+        assert res["assignment_count"] == 1
+        assert res["truncated"] is False
+        assert res["assignments"][0]["batch_token"] == "mcp-pagination-older-bing"
+        assert res["submission_count"] == 1
+        assert res["submissions"][0]["person_id"] == v1_seed.bing_h_id
+
+    # 2. 迁移批次应交名册还原与隐式已交展开验证
+    mig_expanded = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {
+            "subjects": ["化学"],
+            "expand_implicit_submitted": True,
+        },
+    )
+    assert mig_expanded["assignment_count"] == 1
+    a = mig_expanded["assignments"][0]
+    assert a["expected_members_source"] == "event_date_roster"
+    assert a["expected_count"] == 3
+    assert set(a["expected_members"]) == {v1_seed.jia_h_id, v1_seed.yi_h_id, v1_seed.bing_h_id}
+
+    sub_by_pid = {s["person_id"]: s for s in mig_expanded["submissions"]}
+    assert sub_by_pid[v1_seed.jia_h_id]["submission_status"] == "submitted"
+    assert sub_by_pid[v1_seed.jia_h_id]["is_implicit"] is True
+    assert sub_by_pid[v1_seed.yi_h_id]["submission_status"] == "missing"
+    assert sub_by_pid[v1_seed.yi_h_id]["is_implicit"] is False
+    assert sub_by_pid[v1_seed.bing_h_id]["submission_status"] == "submitted"
+    assert sub_by_pid[v1_seed.bing_h_id]["is_implicit"] is True
+
+    # 按隐式已交学生（甲）过滤迁移批次同样在分页前命中
+    mig_for_jia = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {
+            "subjects": ["化学"],
+            "person_ids": [v1_seed.jia_h_id],
+            "expand_implicit_submitted": True,
+            "limit": 1,
+        },
+    )
+    assert mig_for_jia["total_assignments"] == 1
+    assert mig_for_jia["assignment_count"] == 1
+    assert mig_for_jia["submissions"][0]["person_id"] == v1_seed.jia_h_id
+    assert mig_for_jia["submissions"][0]["is_implicit"] is True
