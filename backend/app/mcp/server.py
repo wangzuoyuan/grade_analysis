@@ -116,11 +116,13 @@ def _h_describe_schema(policy: DataAccessPolicy, args: dict[str, Any]) -> dict[s
     tables = args.get("tables")
     if tables is not None and not isinstance(tables, list):
         return {"error": "invalid_param", "detail": "tables 必须是表名字符串数组"}
+    raw_sample_limit = args.get("sample_limit")
+    sample_limit = 3 if raw_sample_limit is None else int(raw_sample_limit)
     return describe_tables(
         policy,
         tables=[str(t) for t in tables] if tables else None,
         include_samples=bool(args.get("include_samples", False)),
-        sample_limit=int(args.get("sample_limit", 3)),
+        sample_limit=sample_limit,
     )
 
 
@@ -231,6 +233,7 @@ def _h_get_official_benchmarks(policy: DataAccessPolicy, args: dict[str, Any]) -
         exam_name=args.get("exam_name"),
         subject=args.get("subject"),
         limit=args.get("limit"),
+        offset=int(args.get("offset", 0) or 0),
     )
 
 
@@ -272,7 +275,7 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
                     "default": 3,
                     "minimum": 1,
                     "maximum": 10,
-                    "description": "include_samples=true 时每张表返回的样本行数（1-10，默认 3）。",
+                    "description": "include_samples=true 时每张表返回的样本行数（1-10，同时受全局 MCP_MAX_ROWS 上限约束，默认 3）。",
                 },
             },
             "additionalProperties": False,
@@ -467,7 +470,8 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
         description=(
             "导出学校/年级层面的官方基准原始数据：全年级班级均分表（workspace_class_average）、"
             "全年级名次段表（workspace_rank_band）、教学单科官方质量分析表（teaching_exam_scope + "
-            "teaching_class_quality）、教学对照名册与系统参考阈值配置。"
+            "teaching_class_quality）、教学对照名册与系统参考阈值配置。支持稳定排序、offset 翻页、"
+            "total_count 与 truncated/next_offset 截断提示（all 模式下 pagination 按分区独立汇报）。"
         ),
         input_schema={
             "type": "object",
@@ -482,7 +486,8 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
                 "grade": {"type": "integer", "enum": [1, 2, 3]},
                 "exam_name": {"type": "string", "description": "按考试名称子串过滤。"},
                 "subject": {"type": "string", "description": "按教学学科过滤（用于 teaching_quality / comparison_rosters）。"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "每个分页分区单页返回上限（受 MCP_MAX_ROWS 约束）。"},
+                "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "分页偏移量（all 模式下应用于各分页分区，翻页建议指定单一 benchmark_type）。"},
             },
             "additionalProperties": False,
         },

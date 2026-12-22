@@ -659,3 +659,107 @@ def test_homework_person_filter_before_pagination_and_migrated_roster(rich_mcp_c
     assert mig_for_jia["assignment_count"] == 1
     assert mig_for_jia["submissions"][0]["person_id"] == v1_seed.jia_h_id
     assert mig_for_jia["submissions"][0]["is_implicit"] is True
+
+
+def test_homework_object_format_snapshot_and_migrated_snapshot_priority(rich_mcp_client, v1_seed):
+    """第二轮 P2 回归：
+    1) 对象格式 {"person_ids": [...]} 与数组格式在应交人数、按人筛选和隐式已交展开上完全一致；
+    2) migration: 批次已含有效对象快照时优先采用快照，不回退覆盖为全班名册。
+    """
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    try:
+        obj_batch = wm.HomeworkAssignment(
+            data_domain="homeroom",
+            class_ref_id=v1_seed.h6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="生物",
+            homework_type="对象快照练习",
+            assigned_date=date(2025, 10, 12),
+            batch_token="mcp-obj-snapshot-bio-1",
+            expected_members_json=json.dumps({"person_ids": [v1_seed.jia_h_id, v1_seed.yi_h_id]}),
+            status="active",
+        )
+        # 迁移批次但自带有效对象快照（仅含甲），不应被全班 3 人名册覆盖
+        mig_with_obj = wm.HomeworkAssignment(
+            data_domain="homeroom",
+            class_ref_id=v1_seed.h6_id,
+            academic_year_id=v1_seed.ay_id,
+            subject="历史",
+            homework_type="带快照迁移",
+            assigned_date=date(2025, 10, 14),
+            batch_token="migration:h:obj-snapshot:hist-1",
+            expected_members_json=json.dumps({"person_ids": [v1_seed.jia_h_id]}),
+            status="active",
+        )
+        db.add_all([obj_batch, mig_with_obj])
+        db.flush()
+        db.add(
+            wm.HomeworkSubmission(
+                assignment_id=obj_batch.id,
+                person_id=v1_seed.yi_h_id,
+                submission_status="missing",
+                evaluation="生物未交",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # 1. 对象格式快照：应交 2 人 + 按甲分页前筛选命中 + 隐式已交展开一致
+    bio_all = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {"subjects": ["生物"], "expand_implicit_submitted": True},
+    )
+    assert bio_all["total_assignments"] == 1
+    bio_a = bio_all["assignments"][0]
+    assert bio_a["expected_count"] == 2
+    assert bio_a["expected_members"] == [v1_seed.jia_h_id, v1_seed.yi_h_id]
+    assert bio_a["expected_members_source"] == "snapshot"
+    bio_subs = {s["person_id"]: s for s in bio_all["submissions"]}
+    assert bio_subs[v1_seed.jia_h_id]["submission_status"] == "submitted"
+    assert bio_subs[v1_seed.jia_h_id]["is_implicit"] is True
+    assert bio_subs[v1_seed.yi_h_id]["submission_status"] == "missing"
+
+    bio_for_jia = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {"subjects": ["生物"], "person_ids": [v1_seed.jia_h_id], "limit": 1},
+    )
+    assert bio_for_jia["total_assignments"] == 1
+    assert bio_for_jia["assignment_count"] == 1
+    assert bio_for_jia["truncated"] is False
+
+    # 丙不在对象快照中，按丙筛选返回 0 批次
+    bio_for_bing = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {"subjects": ["生物"], "person_ids": [v1_seed.bing_h_id]},
+    )
+    assert bio_for_bing["total_assignments"] == 0
+    assert bio_for_bing["assignment_count"] == 0
+
+    # 2. 迁移批次有有效对象快照时优先使用快照（仅含甲，不回退扩展出乙/丙）
+    hist_res = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {"subjects": ["历史"], "expand_implicit_submitted": True},
+    )
+    assert hist_res["assignment_count"] == 1
+    ha = hist_res["assignments"][0]
+    assert ha["expected_members_source"] == "snapshot"
+    assert ha["expected_count"] == 1
+    assert ha["expected_members"] == [v1_seed.jia_h_id]
+    assert [s["person_id"] for s in hist_res["submissions"]] == [v1_seed.jia_h_id]
+
+    # 按丙查询带有效快照的迁移批次不应误匹配
+    hist_for_bing = _payload(
+        rich_mcp_client,
+        "get_homework_dataset",
+        {"subjects": ["历史"], "person_ids": [v1_seed.bing_h_id]},
+    )
+    assert hist_for_bing["total_assignments"] == 0
+    assert hist_for_bing["assignment_count"] == 0

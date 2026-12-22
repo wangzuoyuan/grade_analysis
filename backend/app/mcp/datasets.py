@@ -39,6 +39,35 @@ def _parse_json_field(value: Any) -> Any:
     return value
 
 
+def _parse_expected_member_ids(raw: Any) -> list[int]:
+    """解析 expected_members_json，兼容裸数组 [42, 43] 与对象格式 {"person_ids": [42, 43]}。"""
+    parsed = _parse_json_field(raw)
+    if isinstance(parsed, dict):
+        parsed = parsed.get("person_ids")
+    if not isinstance(parsed, list):
+        return []
+    out: list[int] = []
+    for item in parsed:
+        if isinstance(item, bool):
+            continue
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+# SQLite 规范化表达式：兼容裸数组 [42, 43] 与对象封装 {"person_ids": [42, 43]}，非法 JSON 兜底为 '[]'
+_NORMALIZED_EXPECTED_ARRAY_SQL = (
+    "(CASE "
+    "WHEN json_valid(ha.expected_members_json) AND json_type(ha.expected_members_json) = 'array' "
+    "THEN ha.expected_members_json "
+    "WHEN json_valid(ha.expected_members_json) AND json_type(ha.expected_members_json, '$.person_ids') = 'array' "
+    "THEN json_extract(ha.expected_members_json, '$.person_ids') "
+    "ELSE '[]' END)"
+)
+
+
 def _normalize_date_bound(
     value: str | None,
     *,
@@ -823,19 +852,17 @@ def get_homework_dataset(
         )
         params.extend(pids)
 
-        # (b) expected_members_json 应交快照
+        # (b) expected_members_json 应交快照（同时兼容裸数组 [42, 43] 与对象格式 {"person_ids": [42, 43]}）
         person_branches.append(
-            f"(json_valid(ha.expected_members_json) AND EXISTS ("
-            f"SELECT 1 FROM json_each(ha.expected_members_json) je_f "
-            f"WHERE CAST(je_f.value AS INTEGER) IN ({pid_ph})))"
+            f"EXISTS ("
+            f"SELECT 1 FROM json_each({_NORMALIZED_EXPECTED_ARRAY_SQL}) je_f "
+            f"WHERE CAST(je_f.value AS INTEGER) IN ({pid_ph}))"
         )
         params.extend(pids)
 
-        # (c) migration: 历史批次（快照为空数组）按布置当日有效在籍名册匹配
+        # (c) migration: 历史批次（且无有效快照名单）按布置当日有效在籍名册匹配；有有效快照时优先使用快照
         empty_migrated_sql = (
-            "(ha.batch_token LIKE 'migration:%' AND ("
-            "ha.expected_members_json IS NULL OR TRIM(ha.expected_members_json) = '' "
-            "OR (json_valid(ha.expected_members_json) AND json_array_length(ha.expected_members_json) = 0)))"
+            f"(ha.batch_token LIKE 'migration:%' AND json_array_length({_NORMALIZED_EXPECTED_ARRAY_SQL}) = 0)"
         )
         if include_homeroom:
             person_branches.append(
@@ -884,8 +911,7 @@ def get_homework_dataset(
             migrated_needing_roster: list[dict[str, Any]] = []
             for r in assign_rows:
                 d = dict(r)
-                raw_members = _parse_json_field(d.pop("expected_members_json"))
-                members = [int(m) for m in raw_members] if isinstance(raw_members, list) else []
+                members = _parse_expected_member_ids(d.pop("expected_members_json"))
                 batch_token = str(d.get("batch_token") or "")
                 d["expected_members"] = members
                 d["expected_count"] = len(members)
@@ -1155,6 +1181,18 @@ _BENCHMARK_TYPES = frozenset({
 })
 
 
+def _section_page_meta(total_count: int, row_count: int, limit: int, offset: int) -> dict[str, Any]:
+    truncated = (offset + row_count) < total_count
+    return {
+        "total_count": total_count,
+        "row_count": row_count,
+        "limit": limit,
+        "offset": offset,
+        "truncated": truncated,
+        "next_offset": (offset + row_count) if truncated else None,
+    }
+
+
 def get_official_benchmarks_dataset(
     policy: DataAccessPolicy,
     *,
@@ -1165,8 +1203,18 @@ def get_official_benchmarks_dataset(
     exam_name: str | None = None,
     subject: str | None = None,
     limit: int | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    """导出全年级官方班级均分表、名次段表、教学单科质量表、对照名册与系统参考阈值。"""
+    """导出全年级官方班级均分表、名次段表、教学单科质量表、对照名册与系统参考阈值。
+
+    分页与截断语义：
+    - 指定单一分页类 benchmark_type（class_averages / rank_bands / teaching_quality /
+      comparison_rosters）时，使用唯一主键作为尾键稳定排序，顶层直接返回 total_count、
+      row_count、limit、offset、truncated、next_offset 以及 pagination[<type>]；
+    - benchmark_type='all' 时，各分页分区独立应用同一 (limit, offset) 并分别在
+      pagination[<section>] 中汇报各自的 total_count、row_count、truncated 与 next_offset；
+      顶层 truncated 表示是否存在任一分区被截断，调用方可据此针对具体 benchmark_type 翻页取全。
+    """
     if benchmark_type not in _BENCHMARK_TYPES:
         return {
             "error": "invalid_param",
@@ -1176,8 +1224,14 @@ def get_official_benchmarks_dataset(
     if err:
         return err
 
+    offset = max(0, int(offset or 0))
     effective_limit = policy.clamp_limit(limit)
-    out: dict[str, Any] = {"benchmark_type": benchmark_type}
+    pagination: dict[str, dict[str, Any]] = {}
+    out: dict[str, Any] = {
+        "benchmark_type": benchmark_type,
+        "limit": effective_limit,
+        "offset": offset,
+    }
 
     try:
         with open_query_conn(policy) as conn:
@@ -1192,15 +1246,23 @@ def get_official_benchmarks_dataset(
                 if exam_name:
                     w.append("ca.exam_name LIKE ?")
                     p.append(f"%{exam_name}%")
+                where_sql = " AND ".join(w)
+                total = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS c FROM workspace_class_average ca WHERE {where_sql}",
+                        p,
+                    ).fetchone()["c"]
+                )
                 rows = conn.execute(
                     f"SELECT ca.id, ca.data_domain, ca.academic_year_id, ay.name AS academic_year_name, "
                     f"ca.exam_name, ca.exam_event_id, ca.exam_date, ca.grade, ca.class_type, "
                     f"ca.class_num, ca.teacher_name, ca.subject_averages, ca.total_averages, ca.source "
                     f"FROM workspace_class_average ca "
                     f"LEFT JOIN academic_year ay ON ay.id = ca.academic_year_id "
-                    f"WHERE {' AND '.join(w)} "
-                    f"ORDER BY ca.exam_date DESC, ca.exam_name, ca.grade, ca.class_num LIMIT ?",
-                    [*p, effective_limit],
+                    f"WHERE {where_sql} "
+                    f"ORDER BY ca.exam_date DESC, ca.exam_name ASC, ca.grade ASC, ca.class_num ASC, ca.id DESC "
+                    f"LIMIT ? OFFSET ?",
+                    [*p, effective_limit, offset],
                 ).fetchall()
                 out["class_averages"] = [
                     {
@@ -1210,6 +1272,9 @@ def get_official_benchmarks_dataset(
                     }
                     for r in rows
                 ]
+                pagination["class_averages"] = _section_page_meta(
+                    total, len(out["class_averages"]), effective_limit, offset
+                )
 
             if benchmark_type in ("all", "rank_bands"):
                 w = [_in_clause("rb.data_domain", domains, p := [])]
@@ -1222,20 +1287,31 @@ def get_official_benchmarks_dataset(
                 if exam_name:
                     w.append("rb.exam_name LIKE ?")
                     p.append(f"%{exam_name}%")
+                where_sql = " AND ".join(w)
+                total = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS c FROM workspace_rank_band rb WHERE {where_sql}",
+                        p,
+                    ).fetchone()["c"]
+                )
                 rows = conn.execute(
                     f"SELECT rb.id, rb.data_domain, rb.academic_year_id, ay.name AS academic_year_name, "
                     f"rb.exam_name, rb.exam_event_id, rb.exam_date, rb.grade, rb.total_type, "
                     f"rb.class_num, rb.teacher_name, rb.bands, rb.source "
                     f"FROM workspace_rank_band rb "
                     f"LEFT JOIN academic_year ay ON ay.id = rb.academic_year_id "
-                    f"WHERE {' AND '.join(w)} "
-                    f"ORDER BY rb.exam_date DESC, rb.exam_name, rb.total_type, rb.class_num LIMIT ?",
-                    [*p, effective_limit],
+                    f"WHERE {where_sql} "
+                    f"ORDER BY rb.exam_date DESC, rb.exam_name ASC, rb.total_type ASC, rb.class_num ASC, rb.id DESC "
+                    f"LIMIT ? OFFSET ?",
+                    [*p, effective_limit, offset],
                 ).fetchall()
                 out["rank_bands"] = [
                     {**dict(r), "bands": _parse_json_field(r["bands"])}
                     for r in rows
                 ]
+                pagination["rank_bands"] = _section_page_meta(
+                    total, len(out["rank_bands"]), effective_limit, offset
+                )
 
             if benchmark_type in ("all", "teaching_quality") and "teaching" in domains:
                 w = ["1 = 1"]
@@ -1252,16 +1328,22 @@ def get_official_benchmarks_dataset(
                 if subject:
                     w.append("tes.subject = ?")
                     p.append(str(subject))
-
+                where_sql = " AND ".join(w)
+                total = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS c FROM teaching_exam_scope tes WHERE {where_sql}",
+                        p,
+                    ).fetchone()["c"]
+                )
                 scopes = conn.execute(
                     f"SELECT tes.id AS teaching_exam_id, tes.academic_year_id, ay.name AS academic_year_name, "
                     f"tes.grade, tes.subject, tes.exam_name, tes.exam_event_id, tes.exam_date, "
                     f"tes.class_snapshot, tes.aggregates "
                     f"FROM teaching_exam_scope tes "
                     f"LEFT JOIN academic_year ay ON ay.id = tes.academic_year_id "
-                    f"WHERE {' AND '.join(w)} "
-                    f"ORDER BY tes.exam_date DESC, tes.id DESC LIMIT ?",
-                    [*p, effective_limit],
+                    f"WHERE {where_sql} "
+                    f"ORDER BY tes.exam_date DESC, tes.id DESC LIMIT ? OFFSET ?",
+                    [*p, effective_limit, offset],
                 ).fetchall()
                 scope_list: list[dict[str, Any]] = []
                 scope_ids: list[int] = []
@@ -1279,7 +1361,7 @@ def get_official_benchmarks_dataset(
                     for qr in conn.execute(
                         f"SELECT id, exam_id, class_kind, class_label, metrics, source "
                         f"FROM teaching_class_quality WHERE exam_id IN ({ph}) "
-                        f"ORDER BY class_kind, class_label",
+                        f"ORDER BY class_kind, class_label, id",
                         scope_ids,
                     ).fetchall():
                         qd = dict(qr)
@@ -1290,6 +1372,9 @@ def get_official_benchmarks_dataset(
                     for sd in scope_list:
                         sd["class_qualities"] = q_by_exam[sd["teaching_exam_id"]]
                 out["teaching_quality"] = scope_list
+                pagination["teaching_quality"] = _section_page_meta(
+                    total, len(scope_list), effective_limit, offset
+                )
 
             if benchmark_type in ("all", "comparison_rosters") and "teaching" in domains:
                 w = ["1 = 1"]
@@ -1303,19 +1388,30 @@ def get_official_benchmarks_dataset(
                 if subject:
                     w.append("tcr.subject = ?")
                     p.append(str(subject))
+                where_sql = " AND ".join(w)
+                total = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS c FROM teaching_comparison_roster tcr WHERE {where_sql}",
+                        p,
+                    ).fetchone()["c"]
+                )
                 rows = conn.execute(
                     f"SELECT tcr.id, tcr.academic_year_id, ay.name AS academic_year_name, "
                     f"tcr.grade, tcr.subject, tcr.version, tcr.source_exam_date, tcr.classes "
                     f"FROM teaching_comparison_roster tcr "
                     f"LEFT JOIN academic_year ay ON ay.id = tcr.academic_year_id "
-                    f"WHERE {' AND '.join(w)} "
-                    f"ORDER BY tcr.academic_year_id DESC, tcr.version DESC LIMIT ?",
-                    [*p, effective_limit],
+                    f"WHERE {where_sql} "
+                    f"ORDER BY tcr.academic_year_id DESC, tcr.version DESC, tcr.id DESC "
+                    f"LIMIT ? OFFSET ?",
+                    [*p, effective_limit, offset],
                 ).fetchall()
                 out["comparison_rosters"] = [
                     {**dict(r), "classes": _parse_json_field(r["classes"])}
                     for r in rows
                 ]
+                pagination["comparison_rosters"] = _section_page_meta(
+                    total, len(out["comparison_rosters"]), effective_limit, offset
+                )
 
             if benchmark_type in ("all", "thresholds"):
                 ac_rows = conn.execute(
@@ -1332,4 +1428,18 @@ def get_official_benchmarks_dataset(
     except DatabaseUnavailableError as exc:
         return {"error": "database_unavailable", "detail": str(exc)}
 
+    out["pagination"] = pagination
+    if benchmark_type in pagination:
+        sec = pagination[benchmark_type]
+        out["total_count"] = sec["total_count"]
+        out["row_count"] = sec["row_count"]
+        out["truncated"] = sec["truncated"]
+        out["next_offset"] = sec["next_offset"]
+    else:
+        out["truncated"] = any(sec["truncated"] for sec in pagination.values())
+        if benchmark_type == "all" and pagination:
+            out["pagination_note"] = (
+                "all 模式下 limit/offset 独立作用于各分页分区（见 pagination 字段）；"
+                "若某分区 truncated=true，请显式指定对应 benchmark_type 并传入其 next_offset 翻页取全。"
+            )
     return out

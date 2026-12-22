@@ -810,6 +810,128 @@ def test_slow_mcp_query_does_not_block_event_loop(mcp_app, sample_seed, monkeypa
     assert worker_threads and worker_threads[0].startswith("mcp-db")
 
 
+def test_official_benchmarks_pagination_520_rows_and_all_mode_meta(client, sample_seed):
+    """第二轮 P2 回归：520 条（26 场 × 20 班）官方班级均分可通过两页 500 + 20 完整无重复取回，
+    且单类模式与 all 模式均准确汇报 total_count / truncated / next_offset / pagination。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    inserted_ids: list[int] = []
+    db = SessionLocal()
+    try:
+        objs = []
+        for exam_idx in range(1, 27):
+            month = 1 + (exam_idx - 1) // 3
+            day = 1 + ((exam_idx - 1) % 3) * 8
+            for class_num in range(1, 21):
+                objs.append(
+                    wm.WorkspaceClassAverage(
+                        data_domain="homeroom",
+                        academic_year_id=sample_seed["ay_id"],
+                        exam_name=f"2099模拟考{exam_idx:02d}",
+                        exam_date=date(2099, month, day),
+                        grade=2,
+                        class_type="平行",
+                        class_num=class_num,
+                        subject_averages={"语文": 80.0 + class_num * 0.1},
+                        total_averages={"主三门": 240.0 + class_num},
+                        source="synthetic-pagination",
+                    )
+                )
+        db.add_all(objs)
+        db.commit()
+        inserted_ids = [o.id for o in objs]
+    finally:
+        db.close()
+
+    try:
+        page1 = _mcp_payload(
+            client,
+            "get_official_benchmarks_dataset",
+            {"benchmark_type": "class_averages"},
+            req_id=91,
+        )
+        assert page1["total_count"] == 520
+        assert page1["row_count"] == 500
+        assert page1["limit"] == 500
+        assert page1["offset"] == 0
+        assert page1["truncated"] is True
+        assert page1["next_offset"] == 500
+        assert page1["pagination"]["class_averages"]["total_count"] == 520
+        assert page1["pagination"]["class_averages"]["truncated"] is True
+
+        page2 = _mcp_payload(
+            client,
+            "get_official_benchmarks_dataset",
+            {"benchmark_type": "class_averages", "offset": page1["next_offset"]},
+            req_id=92,
+        )
+        assert page2["total_count"] == 520
+        assert page2["row_count"] == 20
+        assert page2["offset"] == 500
+        assert page2["truncated"] is False
+        assert page2["next_offset"] is None
+
+        ids1 = [r["id"] for r in page1["class_averages"]]
+        ids2 = [r["id"] for r in page2["class_averages"]]
+        assert len(ids1) == 500 and len(ids2) == 20
+        assert len(set(ids1) & set(ids2)) == 0
+        assert set(ids1) | set(ids2) == set(inserted_ids)
+
+        # all 模式下同样汇报各分区的分页截断状态与说明
+        all_res = _mcp_payload(
+            client,
+            "get_official_benchmarks_dataset",
+            {"benchmark_type": "all"},
+            req_id=93,
+        )
+        assert all_res["truncated"] is True
+        assert all_res["pagination"]["class_averages"] == {
+            "total_count": 520,
+            "row_count": 500,
+            "limit": 500,
+            "offset": 0,
+            "truncated": True,
+            "next_offset": 500,
+        }
+        assert "pagination_note" in all_res
+    finally:
+        db = SessionLocal()
+        try:
+            db.query(wm.WorkspaceClassAverage).filter(
+                wm.WorkspaceClassAverage.source == "synthetic-pagination"
+            ).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+
+
+def test_describe_schema_samples_respect_global_max_rows(client, sample_seed, monkeypatch):
+    """第二轮 P3 回归：MCP_MAX_ROWS=1 时，describe_schema(include_samples=True) 无论默认还是
+    显式传入更大 sample_limit，样本行数均不超过 MCP_MAX_ROWS。"""
+    monkeypatch.setenv("MCP_MAX_ROWS", "1")
+
+    default_res = _mcp_payload(
+        client,
+        "describe_schema",
+        {"tables": ["ws_student_identity"], "include_samples": True},
+        req_id=94,
+    )
+    tbl_default = default_res["tables"][0]
+    assert tbl_default["row_count"] == 2
+    assert len(tbl_default["sample_rows"]) == 1
+
+    explicit_res = _mcp_payload(
+        client,
+        "describe_schema",
+        {"tables": ["ws_student_identity"], "include_samples": True, "sample_limit": 5},
+        req_id=95,
+    )
+    tbl_explicit = explicit_res["tables"][0]
+    assert tbl_explicit["row_count"] == 2
+    assert len(tbl_explicit["sample_rows"]) == 1
+
+
 # ─────────────────────── 可选数据策略裁剪 ───────────────────────
 
 

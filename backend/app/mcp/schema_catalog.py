@@ -524,7 +524,7 @@ def describe_tables(
     sample_limit: int = 3,
 ) -> dict[str, Any]:
     """动态内省指定表（或全部可见表）的列定义、外键、索引、实时行数及可选样本行。"""
-    sample_limit = max(1, min(int(sample_limit), 10))
+    sample_limit = max(1, min(int(sample_limit), 10, policy.max_rows))
     with open_metadata_conn(policy) as meta_conn:
         visible = get_visible_table_map(meta_conn, policy)
 
