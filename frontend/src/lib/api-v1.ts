@@ -505,12 +505,21 @@ export interface StudentsResponse {
 
 export interface ProfileExam {
   exam_name: string
+  exam_key?: string | null
   exam_date: string | null
+  grade?: number | null
   /** 缺考为 null，不得转 0。 */
   score: number | null
   /** 后端画像条目携带的等级分（E03）；旧来源无等级分时为 null。 */
   grade_score?: number | null
+  /** 选科等级（A+–E），绝不反推名次。 */
+  grade_label?: string | null
   grade_percentile?: number | null
+  xueji_rank?: number | null
+  rank?: number | null
+  rank_column?: string | null
+  rank_fallback_used?: boolean | null
+  rank_rule?: string | null
   source_domain: SourceDomain
 }
 
@@ -677,6 +686,10 @@ export interface HomeroomSubjectStat {
   valid_count: number
   missing_count: number
   score_basis: string
+  grade_score_avg?: number | null
+  grade_score_valid_count?: number
+  percentile_avg?: number | null
+  percentile_valid_count?: number
   /** valid_count < 5 时后端标注（契约 §2.3）；前端同时按 valid_count 本地兜底。 */
   small_sample?: boolean
   coverage?: ScoreCoverage | null
@@ -696,6 +709,8 @@ export interface HomeroomTotalStat {
   valid_count: number
   rank_min?: number | null
   rank_max?: number | null
+  rank_count?: number
+  rank_rule?: string | null
   small_sample?: boolean
   coverage?: ScoreCoverage | null
 }
@@ -719,6 +734,7 @@ export interface HomeroomWeeklyFocusResponse {
 /** GET /api/v1/homeroom/analysis/exams/{exam_name}/stats 的响应。 */
 export interface HomeroomStatsResponse {
   metadata: ResponseMetadata
+  grade?: number | null
   subjects: HomeroomSubjectStat[]
   totals: HomeroomTotalStat[]
   cohort_size: number
@@ -978,6 +994,7 @@ export interface HomeroomTrendsResponse {
 export interface TeachingStatsResponse {
   metadata: ResponseMetadata
   subject: string
+  grade?: number | null
   avg: number | null
   max: number | null
   min: number | null
@@ -992,6 +1009,15 @@ export interface TeachingStatsResponse {
   /** 名次范围（本教学班内，min-rank）；不可计算时为 null（契约 §2.3 不编造）。 */
   rank_min: number | null
   rank_max: number | null
+  rank_denominator?: number
+  rank_rule?: string | null
+  population_key?: string | null
+  applicable_class_ids?: number[]
+  population_label?: string | null
+  grade_score_avg?: number | null
+  grade_score_valid_count?: number
+  percentile_avg?: number | null
+  percentile_valid_count?: number
   score_basis: 'raw' | 'grade'
   cohort_size: number
   small_sample?: boolean
@@ -1017,6 +1043,11 @@ export interface TeachingStudentRow {
 export interface TeachingStudentsResponse {
   metadata: ResponseMetadata
   grade?: number | null
+  population_key?: string | null
+  applicable_class_ids?: number[]
+  population_label?: string | null
+  rank_denominator?: number
+  rank_rule?: string | null
   students: TeachingStudentRow[]
   coverage?: ScoreCoverage | null
 }
@@ -1844,13 +1875,20 @@ export function readAliasConflicts(err: unknown): AliasConflictEntry[] | null {
 /** 打印视图的成绩点（后端 ProfileExam）：缺考 score=null，展示层显示「—」不转 0。 */
 export interface StudentReportExam {
   exam_name: string
+  exam_key?: string | null
   exam_date?: string | null
+  grade?: number | null
   score: number | null
   grade_score?: number | null
+  grade_label?: string | null
   /** 来源保存的年级百分比（0–1）；后端 ProfileExam 已下发，前端按需使用。 */
   grade_percentile?: number | null
+  xueji_rank?: number | null
   /** 名次（2026-10-24 起按学籍代码选列：学籍=1 取学籍排名、缺时补年级排名；学籍非1 只取年级排名；仅总分行有值）。 */
   rank?: number | null
+  rank_column?: string | null
+  rank_fallback_used?: boolean | null
+  rank_rule?: string | null
   source_domain: 'homeroom' | 'teaching'
 }
 

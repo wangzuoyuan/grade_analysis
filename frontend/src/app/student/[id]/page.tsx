@@ -1,16 +1,20 @@
 'use client'
 
 /**
- * 学生单科画像（教学工作台，P8-UXFIX 重接 v1）。
+ * 学生单科画像（教学工作台，P8-UXFIX 重接 v1 + A2 可比指标锁定）。
  *
  * 数据来自 /api/v1：teaching/students/{person_id}（画像）、
- * teaching/analysis/exams/{exam}/students（逐场名次/班级标签）、
+ * teaching/analysis/exams/{exam}/students（逐场名次/班级标签/年级/分母）、
  * homework/students/{person_id}（作业事件）、{mode}/students/{id}/notes（档案）。
- * 趋势使用导入年级百分比（0% 在顶部），分数 KPI 继续保留；
- * 缺考/无名次显示「—」，不转 0；迟到回包按请求序号丢弃。
+ *
+ * A2 可比口径：
+ * - 按年级、学科、选科制度与参照群体生成可比标识并支持显式选取与本地记忆；
+ * - 高一全科与高二/三语数英支持年级前百分比（0% 在顶部），高二/三选科支持
+ *   等级与等级分（40–70），原始分另列；
+ * - 缺指标或换口径留空断线并注明原因，严禁跨缺口计算相邻变化，绝不混用等级分
+ *   与原始分、绝不从等级分反推名次；
+ * - 排名注明实际列（原始分）、参照群体、有效分母与同分规则（1、2、2、4）。
  */
-
-import { percentileTrendValue } from '@/lib/teaching-score-display'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
@@ -37,7 +41,25 @@ import {
   fetchStudent,
   fetchTeachingStudents,
   type StudentProfile,
+  type TeachingStudentsResponse,
 } from '@/lib/api-v1'
+import {
+  buildScopePreferenceKey,
+  buildTeachingStudentMetricOptions,
+  buildTeachingStudentRankSeries,
+  buildTeachingStudentSeries,
+  formatMetricValue,
+  formatRankProvenance,
+  gradeLabelOf,
+  loadRememberedMetric,
+  NO_GRADE_RANK_INFERENCE_NOTE,
+  saveRememberedMetric,
+  stableExamKey,
+  TIE_RULE_MIN_RANK,
+  type ComparableDelta,
+  type ComparableMetricOption,
+  type TeachingArchiveExamInput,
+} from '@/lib/comparable-series'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -48,7 +70,7 @@ import { cn } from '@/lib/utils'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
@@ -59,25 +81,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 
-interface TrendPoint {
-  exam_name: string
-  exam_date: string | null
-  subject: string
-  score: number | null
-  grade_score: number | null
-  grade_percentile: number | null
-  source_domain: string
-  rank: number | null
-  class_label: string | null
-}
-
 const DASH = '—'
-
-function safeNum(v: unknown): number | null {
-  if (v === null || v === undefined) return null
-  if (typeof v === 'number' && Number.isFinite(v)) return v
-  return null
-}
 
 function formatScoreText(v: number | null | undefined): string {
   if (v == null) return DASH
@@ -89,46 +93,29 @@ function nameInitial(name: string | null): string {
   return name.trim().charAt(0)
 }
 
-function metricValue(point: TrendPoint): number | null {
-  return safeNum(point.grade_score) ?? safeNum(point.score)
-}
-
-function metricLabelFor(point: TrendPoint | null): string {
-  if (point != null && safeNum(point.grade_score) != null) return '最新等级分'
-  return '最新原始分'
-}
-
-function DeltaArrow({
-  current,
-  previous,
-  invert = false,
-  threshold = 0,
-}: {
-  current: number | null
-  previous: number | null
-  invert?: boolean
-  threshold?: number
-}) {
-  if (current === null || previous === null) {
-    return <span className="text-slate-400">{DASH}</span>
-  }
-  const diff = current - previous
-  if (Math.abs(diff) <= threshold) {
+function ComparableDeltaBadge({ delta }: { delta: ComparableDelta | null }) {
+  if (delta == null || !delta.comparable) {
     return (
-      <span className="inline-flex items-center gap-1 text-slate-500">
+      <span className="text-xs text-slate-400" title={delta?.reason ?? undefined}>
+        {DASH}
+      </span>
+    )
+  }
+  if (delta.direction === 'flat') {
+    return (
+      <span className="inline-flex items-center gap-1 text-sm text-slate-500">
         <Minus className="h-3.5 w-3.5" />
         持平
       </span>
     )
   }
-  const improved = invert ? diff < 0 : diff > 0
+  const improved = delta.direction === 'improved'
   const Icon = improved ? ArrowUpRight : ArrowDownRight
   const cls = improved ? 'text-success-500' : 'text-danger-500'
-  const display = `${diff > 0 ? '+' : ''}${diff}`
   return (
-    <span className={cn('inline-flex items-center gap-1 font-medium', cls)}>
+    <span className={cn('inline-flex items-center gap-1 text-sm font-medium', cls)}>
       <Icon className="h-3.5 w-3.5" />
-      {display}
+      {delta.text}
     </span>
   )
 }
@@ -179,6 +166,18 @@ function StudentDetailSkeleton() {
   )
 }
 
+interface ExamRankLookup {
+  rank: number | null
+  class_label: string | null
+  grade: number | null
+  grade_label: string | null
+  rank_denominator: number | null
+  rank_rule: string | null
+  population_key: string | null
+  applicable_class_ids: number[] | null
+  population_label: string | null
+}
+
 export default function StudentPage() {
   const params = useParams<{ id: string }>()
   const rawId = Array.isArray(params?.id) ? params?.id[0] : params?.id
@@ -187,11 +186,13 @@ export default function StudentPage() {
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
-  const [ranks, setRanks] = useState<Map<string, { rank: number | null; class_label: string | null }>>(new Map())
+  const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
+  const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
   const reqRef = useRef(0)
+  const lastPrefScopeRef = useRef<string | null>(null)
 
   useEffect(() => {
     // R03：班主任工作台不发任何教学域请求（页面显示指引卡）
@@ -208,25 +209,43 @@ export default function StudentPage() {
     setRanks(new Map())
     fetchStudent('teaching', personId, scopeQ)
       .then(async (p) => {
-        // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表
-        const examNames = Array.from(
-          new Set((p.subjects ?? []).flatMap((s) => (s.exams ?? []).map((e) => e.exam_name))),
+        // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表（使用稳定 exam_key）
+        const examKeys = Array.from(
+          new Set(
+            (p.subjects ?? []).flatMap((s) =>
+              (s.exams ?? []).map((e) => stableExamKey(e)),
+            ),
+          ),
         )
         const rows = await Promise.all(
-          examNames.map((name) =>
+          examKeys.map((name) =>
             fetchTeachingStudents(name, scopeQ)
-              .then((r) => [name, r.students ?? []] as const)
-              .catch(() => [name, []] as const),
+              .then((r) => [name, r] as const)
+              .catch(() => [name, null as TeachingStudentsResponse | null] as const),
           ),
         )
         return { p, rows }
       })
       .then(({ p, rows }) => {
         if (req !== reqRef.current) return
-        const map = new Map<string, { rank: number | null; class_label: string | null }>()
-        for (const [name, students] of rows) {
+        const map = new Map<string, ExamRankLookup>()
+        for (const [name, res] of rows) {
+          const students = res?.students ?? []
           const row = students.find((s) => s.person_id === personId)
-          map.set(name, { rank: row?.rank ?? null, class_label: row?.class_label ?? null })
+          const validCount =
+            res?.rank_denominator ??
+            students.filter((s) => s.score != null).length
+          map.set(name, {
+            rank: row?.rank ?? null,
+            class_label: row?.class_label ?? null,
+            grade: res?.grade ?? null,
+            grade_label: row?.grade_label ?? null,
+            rank_denominator: validCount > 0 ? validCount : null,
+            rank_rule: res?.rank_rule ?? null,
+            population_key: res?.population_key ?? null,
+            applicable_class_ids: res?.applicable_class_ids ?? null,
+            population_label: res?.population_label ?? null,
+          })
         }
         setProfile(p)
         setRanks(map)
@@ -239,43 +258,136 @@ export default function StudentPage() {
       })
   }, [mode, personId, scopeQ, generation])
 
-  const scoreTrend = useMemo<TrendPoint[]>(() => {
-    const points: TrendPoint[] = []
+  const academicYearId =
+    profile?.metadata?.scope?.academic_year_id ??
+    (typeof scopeQ.academic_year_id === 'number' ? scopeQ.academic_year_id : null)
+  const teachingClassId =
+    typeof scopeQ.teaching_class_id === 'number'
+      ? scopeQ.teaching_class_id
+      : profile?.metadata?.scope?.teaching_class_id ?? null
+  const referenceGroup =
+    teachingClassId != null ? `teaching_class:${teachingClassId}` : 'teaching_class:all'
+
+  const scoreTrend = useMemo<TeachingArchiveExamInput[]>(() => {
+    const points: TeachingArchiveExamInput[] = []
     for (const group of profile?.subjects ?? []) {
       for (const e of group.exams ?? []) {
-        const extra = ranks.get(e.exam_name)
+        const key = stableExamKey(e)
+        const extra = ranks.get(key) ?? ranks.get(e.exam_name)
         points.push({
-          exam_name: e.exam_name,
-          exam_date: e.exam_date,
+          examKey: key,
+          examName: e.exam_name,
+          examDate: e.exam_date,
+          academicYearId,
+          grade: e.grade ?? extra?.grade ?? null,
           subject: group.subject,
           score: e.score,
-          grade_score: e.grade_score ?? null,
-          grade_percentile: e.grade_percentile ?? null,
-          source_domain: e.source_domain,
+          gradeScore: e.grade_score ?? null,
+          gradeLabel: e.grade_label ?? extra?.grade_label ?? gradeLabelOf(e.grade_score),
+          gradePercentile: e.grade_percentile ?? null,
+          xuejiRank: e.xueji_rank ?? null,
           rank: extra?.rank ?? null,
-          class_label: extra?.class_label ?? null,
+          rankDenominator: extra?.rank_denominator ?? null,
+          rankRule: extra?.rank_rule ?? null,
+          populationKey: extra?.population_key ?? null,
+          applicableClassIds: extra?.applicable_class_ids ?? null,
+          populationLabel: extra?.population_label ?? null,
+          classLabel: extra?.class_label ?? null,
+          sourceDomain: e.source_domain,
         })
       }
     }
-    points.sort((a, b) => (a.exam_date ?? '').localeCompare(b.exam_date ?? '') || a.exam_name.localeCompare(b.exam_name))
+    points.sort(
+      (a, b) =>
+        (a.examDate ?? '').localeCompare(b.examDate ?? '') ||
+        a.examName.localeCompare(b.examName) ||
+        a.examKey.localeCompare(b.examKey),
+    )
     return points
-  }, [profile, ranks])
+  }, [profile, ranks, academicYearId])
 
-  const subject = profile?.subjects?.[0]?.subject ?? null
-
-  const kpi = useMemo(() => {
-    const last = scoreTrend[scoreTrend.length - 1] || null
-    const prev = scoreTrend.length >= 2 ? scoreTrend[scoreTrend.length - 2] : null
-    return {
-      metricNow: last ? metricValue(last) : null,
-      metricPrev: prev ? metricValue(prev) : null,
-      usesGrade: last != null && safeNum(last.grade_score) != null,
-      scopeRankNow: last?.rank ?? null,
-      scopeRankPrev: prev?.rank ?? null,
-      rawScoreNow: last?.score ?? null,
-      gradeScoreNow: last?.grade_score ?? null,
-    }
+  const subject = profile?.subjects?.[0]?.subject ?? profile?.metadata?.subject ?? null
+  const inferredGrade = useMemo(() => {
+    const grades = Array.from(
+      new Set(scoreTrend.map((p) => p.grade).filter((g): g is number => g === 1 || g === 2 || g === 3)),
+    )
+    return grades.length === 1 ? grades[0] : null
   }, [scoreTrend])
+
+  const populationLabel = useMemo(() => {
+    const latestPop = [...scoreTrend].reverse().find((p) => p.populationLabel)?.populationLabel
+    if (latestPop) return latestPop
+    return teachingClassId != null ? '当前教学班' : '全部所教班'
+  }, [scoreTrend, teachingClassId])
+
+  const metricOptions = useMemo(
+    () => buildTeachingStudentMetricOptions(scoreTrend, { grade: inferredGrade, subject }),
+    [scoreTrend, inferredGrade, subject],
+  )
+
+  const scopePreferenceKey = useMemo(
+    () =>
+      buildScopePreferenceKey({
+        mode: 'teaching',
+        surface: 'student-archive',
+        academicYearId,
+        grade: inferredGrade,
+        subject,
+        referenceGroup,
+      }),
+    [academicYearId, inferredGrade, subject, referenceGroup],
+  )
+
+  useEffect(() => {
+    if (metricOptions.length === 0) {
+      setSelectedMetricId(null)
+      lastPrefScopeRef.current = scopePreferenceKey
+      return
+    }
+    const allowedIds = metricOptions.map((o) => o.id)
+    const remembered = loadRememberedMetric(scopePreferenceKey, allowedIds)
+    const scopeChanged = lastPrefScopeRef.current !== scopePreferenceKey
+    lastPrefScopeRef.current = scopePreferenceKey
+    setSelectedMetricId((prev) => {
+      if (remembered) return remembered
+      if (!scopeChanged && prev && allowedIds.includes(prev)) return prev
+      return allowedIds[0]
+    })
+  }, [scopePreferenceKey, metricOptions])
+
+  const activeMetricOption = useMemo<ComparableMetricOption | null>(() => {
+    if (metricOptions.length === 0) return null
+    return metricOptions.find((o) => o.id === selectedMetricId) ?? metricOptions[0]
+  }, [metricOptions, selectedMetricId])
+
+  const handleSelectMetric = (metricId: string) => {
+    setSelectedMetricId(metricId)
+    saveRememberedMetric(scopePreferenceKey, metricId)
+  }
+
+  // A2：KPI 卡片、趋势折线与明细变化严格共用同一条可比序列，绝不混用等级分与原始分、绝不跨缺口算变化
+  const metricSeries = useMemo(() => {
+    if (!activeMetricOption) return null
+    return buildTeachingStudentSeries(scoreTrend, activeMetricOption, {
+      academicYearId,
+      grade: inferredGrade,
+      subject,
+      referenceGroup,
+      populationLabel,
+    })
+  }, [scoreTrend, activeMetricOption, academicYearId, inferredGrade, subject, referenceGroup, populationLabel])
+
+  const rankSeries = useMemo(
+    () =>
+      buildTeachingStudentRankSeries(scoreTrend, {
+        academicYearId,
+        grade: inferredGrade,
+        subject,
+        referenceGroup,
+        populationLabel,
+      }),
+    [scoreTrend, academicYearId, inferredGrade, subject, referenceGroup, populationLabel],
+  )
 
   if (mode === 'homeroom') {
     return (
@@ -327,14 +439,19 @@ export default function StudentPage() {
   }
 
   const name = profile.person?.name ?? null
-  const latest = scoreTrend[scoreTrend.length - 1] ?? null
-  const classHeaderText = latest?.class_label ?? null
+  const latestExam = scoreTrend[scoreTrend.length - 1] ?? null
+  const classHeaderText = latestExam?.classLabel ?? null
   const multiSubject = new Set(scoreTrend.map((p) => p.subject)).size > 1
-
-  // 趋势图数据
-  const sparkData = scoreTrend.map((p) => ({ name: p.exam_name, value: percentileTrendValue(p) }))
-  const hasSparkData = sparkData.some((d) => d.value !== null)
-  const metricLabel = metricLabelFor(latest)
+  const latestMetricPoint = metricSeries?.latestPoint ?? null
+  const latestMetricDelta = metricSeries?.latestAdjacentDelta ?? null
+  const latestRankPoint = rankSeries.latestPoint
+  const latestRankDelta = rankSeries.latestAdjacentDelta
+  const latestRankMeta = latestRankPoint?.meta.rankMeta ?? null
+  const hasTrendData = (metricSeries?.validCount ?? 0) > 0
+  const isPercentileAxis = activeMetricOption?.unit === 'percent_rank'
+  const showGradeColumn = inferredGrade !== 1 || scoreTrend.some((p) => p.gradeScore != null)
+  const showPercentileColumn =
+    inferredGrade === 1 || inferredGrade == null || scoreTrend.some((p) => p.gradePercentile != null)
 
   return (
     <div className="space-y-6">
@@ -377,34 +494,36 @@ export default function StudentPage() {
             </h1>
             <p className="mt-1 text-sm text-slate-500">
               {classHeaderText ?? DASH}
+              {inferredGrade ? ` · 高${inferredGrade === 1 ? '一' : inferredGrade === 2 ? '二' : '三'}` : ''}
             </p>
             {subject && (
               <p className="mt-0.5 text-xs text-brand-600">
-                任教学科：{subject}
+                任教学科：{subject} · 参照群体：{populationLabel}
               </p>
             )}
           </div>
         </CardContent>
       </Card>
 
-      {/* KPI 行 */}
+      {/* KPI 行（与下方趋势折线严格共用同一条可比序列） */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <Card>
           <CardContent className="py-5">
             <div className="flex items-center gap-2 text-sm text-slate-500">
               <Hash className="h-4 w-4" />
-              最新教学班排名
+              最新{populationLabel}排名
             </div>
             <div className="mt-2 flex items-baseline gap-3">
-              <span className="text-3xl font-semibold text-slate-900">
-                {kpi.scopeRankNow !== null ? kpi.scopeRankNow : DASH}
+              <span className="text-3xl font-semibold tabular-nums text-slate-900">
+                {latestRankPoint?.value != null ? latestRankPoint.value : DASH}
               </span>
-              <DeltaArrow
-                current={kpi.scopeRankNow}
-                previous={kpi.scopeRankPrev}
-                invert
-              />
+              <ComparableDeltaBadge delta={latestRankDelta} />
             </div>
+            <p className="mt-1.5 text-[11px] text-slate-400">
+              {latestRankMeta
+                ? formatRankProvenance(latestRankMeta)
+                : `实际列：原始分 · ${TIE_RULE_MIN_RANK} · ${NO_GRADE_RANK_INFERENCE_NOTE}`}
+            </p>
           </CardContent>
         </Card>
 
@@ -412,14 +531,21 @@ export default function StudentPage() {
           <CardContent className="py-5">
             <div className="flex items-center gap-2 text-sm text-slate-500">
               <TrendingUp className="h-4 w-4" />
-              {metricLabel}
+              最新{activeMetricOption?.label ?? '可比指标'}
             </div>
             <div className="mt-2 flex items-baseline gap-3">
-              <span className="text-3xl font-semibold text-slate-900">
-                {kpi.metricNow !== null ? kpi.metricNow : DASH}
+              <span className="text-3xl font-semibold tabular-nums text-slate-900">
+                {latestMetricPoint?.value != null ? latestMetricPoint.displayValue : DASH}
               </span>
-              <DeltaArrow current={kpi.metricNow} previous={kpi.metricPrev} />
+              <ComparableDeltaBadge delta={latestMetricDelta} />
             </div>
+            <p className="mt-1.5 text-[11px] text-slate-400">
+              {latestMetricPoint?.value == null
+                ? (latestMetricPoint?.missingReason ?? '最近一场缺少该指标，不跨口径补位')
+                : latestMetricDelta && !latestMetricDelta.comparable && latestMetricDelta.reason
+                  ? latestMetricDelta.reason
+                  : `单位：${activeMetricOption?.unitLabel ?? '—'}（与下方趋势折线同口径）`}
+            </p>
           </CardContent>
         </Card>
 
@@ -427,18 +553,24 @@ export default function StudentPage() {
           <CardContent className="py-5">
             <div className="flex items-center gap-2 text-sm text-slate-500">
               <Badge variant="secondary" className="text-xs">
-                最新
+                最新分列
               </Badge>
-              原始分 / 等级分
+              原始分 / 等级与等级分
             </div>
             <div className="mt-2 flex items-baseline gap-3">
-              <span className="text-3xl font-semibold text-slate-900">
-                {kpi.rawScoreNow !== null ? kpi.rawScoreNow : DASH}
+              <span className="text-3xl font-semibold tabular-nums text-slate-900">
+                {latestExam?.score != null ? formatScoreText(latestExam.score) : DASH}
               </span>
-              <span className="text-sm text-slate-400">
-                等级分 {kpi.gradeScoreNow !== null ? kpi.gradeScoreNow : DASH}
+              <span className="text-sm text-slate-500">
+                等级分{' '}
+                {latestExam?.score != null && latestExam.gradeScore != null
+                  ? `${formatScoreText(latestExam.gradeScore)}${latestExam.gradeLabel ? `（${latestExam.gradeLabel}）` : ''}`
+                  : DASH}
               </span>
             </div>
+            <p className="mt-1.5 text-[11px] text-slate-400">
+              原始分与等级分分列保存，缺等级分时留空不混算
+            </p>
           </CardContent>
         </Card>
       </div>
@@ -454,55 +586,135 @@ export default function StudentPage() {
         <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />
       )}
 
-      {/* 单科趋势图 */}
+      {/* 单科趋势图（按可比标识锁定指标，支持显式切换并记忆，缺指标/换口径断线） */}
       <Card>
-        <CardHeader>
-          <CardTitle className="text-base">
-            {subject ? `${subject}` : '单科'}成绩趋势
-          </CardTitle>
+        <CardHeader className="space-y-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+                <span>{subject ? `${subject}` : '单科'}成绩趋势</span>
+                {activeMetricOption && (
+                  <Badge variant="secondary" className="text-xs font-normal">
+                    {activeMetricOption.label}
+                  </Badge>
+                )}
+              </CardTitle>
+              {activeMetricOption && (
+                <CardDescription className="mt-1 text-xs">
+                  {activeMetricOption.description}
+                </CardDescription>
+              )}
+            </div>
+            {metricOptions.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择单科趋势指标">
+                {metricOptions.map((opt) => {
+                  const active = activeMetricOption?.id === opt.id
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleSelectMetric(opt.id)}
+                      className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                        active
+                          ? 'border-brand-500 bg-brand-50 font-medium text-brand-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         </CardHeader>
-        <CardContent>
-          {hasSparkData ? (
+        <CardContent className="space-y-3">
+          {hasTrendData && metricSeries && activeMetricOption ? (
             <>
               <ResponsiveContainer width="100%" height={280}>
-                <LineChart data={sparkData} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
-                  <RXAxis dataKey="name" tick={{ fontSize: 11 }} />
-                  <RYAxis domain={[0, 100]} reversed ticks={[0, 25, 50, 75, 100]} interval={0} tickFormatter={(v: number) => `${v}%`} tick={{ fontSize: 11 }} width={50} />
+                <LineChart data={metricSeries.chartRows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
+                  <RXAxis dataKey="exam" tick={{ fontSize: 11 }} />
+                  {isPercentileAxis ? (
+                    <RYAxis domain={[0, 100]} reversed ticks={[0, 25, 50, 75, 100]} interval={0} tickFormatter={(v: number) => `${v}%`} tick={{ fontSize: 11 }} width={50} />
+                  ) : (
+                    <RYAxis
+                      domain={activeMetricOption.yAxisDomain}
+                      reversed={activeMetricOption.yAxisReversed}
+                      ticks={activeMetricOption.yAxisTicks}
+                      tick={{ fontSize: 11 }}
+                      width={50}
+                    />
+                  )}
                   <RTooltip
                     contentStyle={{ fontSize: 12 }}
                     labelFormatter={(label) => String(label)}
-                    formatter={(value) => [`${String(value)}%`, '年级百分比']}
+                    formatter={(value) => {
+                      const num = typeof value === 'number' ? value : Number(value)
+                      if (!Number.isFinite(num)) return [DASH, activeMetricOption.label]
+                      return [formatMetricValue(num, activeMetricOption.unit), activeMetricOption.label]
+                    }}
                   />
-                  <Line
-                    type="monotone"
-                    dataKey="value"
-                    name="年级百分比"
-                    connectNulls={false}
-                    stroke="#1f7fd6"
-                    strokeWidth={2}
-                    dot={{ r: 3 }}
-                  />
+                  {metricSeries.segmentKeys.map((segKey) => (
+                    <Line
+                      key={segKey}
+                      type="monotone"
+                      dataKey={segKey}
+                      name={activeMetricOption.label}
+                      connectNulls={false}
+                      stroke="#1f7fd6"
+                      strokeWidth={2}
+                      dot={{ r: 3.5 }}
+                      isAnimationActive={false}
+                    />
+                  ))}
                 </LineChart>
               </ResponsiveContainer>
-              <p className="mt-2 text-xs text-slate-400">
-                纵轴使用导入的年级百分比，0% 在顶部，数值越小排名越靠前；缺少百分比或缺考处断开。
+
+              {metricSeries.breakNotices.length > 0 && (
+                <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
+                  <p className="font-medium">
+                    缺指标 / 换口径断线说明（共 {metricSeries.breakNotices.length} 处，绝不跨缺口计算相邻变化）：
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
+                    {metricSeries.breakNotices.map((notice, idx) => (
+                      <li key={`${notice.examName}-${idx}`}>
+                        · {notice.examName}：{notice.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <p className="text-xs text-slate-400">
+                {activeMetricOption.description} 切换指标后系统会按当前学段与学科范围自动记忆。
               </p>
             </>
           ) : (
-            <EmptyState title="趋势图数据待补" hint="当前考试记录缺少年级百分比，请在成绩导入时上传该指标。" />
+            <EmptyState
+              title={`暂无「${activeMetricOption?.label ?? '该指标'}」趋势数据`}
+              hint={
+                metricOptions.length > 1
+                  ? '当前所选指标在已导入考试中均为空，可切换上方其他独立指标查看（不同指标绝不混连）。'
+                  : '当前考试记录缺少该指标，请在成绩导入时上传对应列。'
+              }
+            />
           )}
         </CardContent>
       </Card>
 
-      {/* 历次考试明细 */}
+      {/* 历次考试明细（与趋势共用同一可比序列，展示严格相邻变化与排名口径） */}
       <Card>
         <CardHeader>
           <CardTitle className="text-base">
             历次{subject ?? ''}考试明细
           </CardTitle>
+          <CardDescription className="text-xs">
+            相邻变化按上方选定指标「{activeMetricOption?.label ?? '—'}」逐场计算，遇缺指标或换口径留空不跨缺口计算；范围内名次按原始分排序（{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}）。
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          {scoreTrend.length > 0 ? (
+          {metricSeries && metricSeries.points.length > 0 ? (
             <div className="overflow-x-auto">
               <Table>
                 <TableHeader>
@@ -511,39 +723,69 @@ export default function StudentPage() {
                     <TableHead>日期</TableHead>
                     {multiSubject && <TableHead>学科</TableHead>}
                     <TableHead className="text-right">原始分</TableHead>
-                    <TableHead className="text-right">等级分</TableHead>
-                    <TableHead className="text-right">教学班</TableHead>
-                    <TableHead className="text-right">班内排名</TableHead>
+                    {showGradeColumn && <TableHead className="text-right">等级 / 等级分</TableHead>}
+                    {showPercentileColumn && <TableHead className="text-right">年级前%</TableHead>}
+                    <TableHead className="text-right">相邻变化</TableHead>
+                    <TableHead>教学班</TableHead>
+                    <TableHead className="text-right">范围名次</TableHead>
                     <TableHead>来源</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {[...scoreTrend].reverse().map((p, i) => (
-                    <TableRow key={`${p.exam_name}-${p.subject}-${i}`} className="hover:bg-slate-50">
-                      <TableCell className="font-medium">{p.exam_name}</TableCell>
-                      <TableCell className="text-slate-500">{p.exam_date || DASH}</TableCell>
-                      {multiSubject && <TableCell className="text-slate-500">{p.subject}</TableCell>}
-                      <TableCell className="text-right tabular-nums">{formatScoreText(p.score)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{formatScoreText(p.grade_score)}</TableCell>
-                      <TableCell>
-                        {p.class_label ? (
-                          <Badge variant="secondary">{p.class_label}</Badge>
-                        ) : (
-                          <span className="text-slate-400">{DASH}</span>
+                  {[...metricSeries.points].reverse().map((point, i) => {
+                    const p = point.meta
+                    const validScore = p.score != null
+                    const rankPt = rankSeries.points.find((r) => r.examKey === point.examKey)
+                    const denom = rankPt?.meta.rankMeta.denominator
+                    return (
+                      <TableRow key={`${point.examKey}-${p.subject}-${i}`} className="hover:bg-slate-50">
+                        <TableCell className="font-medium">{p.examName}</TableCell>
+                        <TableCell className="text-slate-500">{p.examDate || DASH}</TableCell>
+                        {multiSubject && <TableCell className="text-slate-500">{p.subject}</TableCell>}
+                        <TableCell className="text-right tabular-nums">{formatScoreText(p.score)}</TableCell>
+                        {showGradeColumn && (
+                          <TableCell className="text-right tabular-nums">
+                            {validScore && p.gradeScore != null
+                              ? `${formatScoreText(p.gradeScore)}${p.gradeLabel ? ` (${p.gradeLabel})` : ''}`
+                              : DASH}
+                          </TableCell>
                         )}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {p.rank !== null ? p.rank : DASH}
-                      </TableCell>
-                      <TableCell>
-                        {p.source_domain === 'homeroom' ? (
-                          <Badge variant="outline">班主任域投影</Badge>
-                        ) : (
-                          <Badge variant="secondary">教学域</Badge>
+                        {showPercentileColumn && (
+                          <TableCell className="text-right tabular-nums">
+                            {validScore && p.gradePercentile != null
+                              ? `前 ${Math.round((p.gradePercentile > 1 ? p.gradePercentile : p.gradePercentile * 100) * 100) / 100}%`
+                              : DASH}
+                          </TableCell>
                         )}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                        <TableCell className="text-right whitespace-nowrap">
+                          {point.adjacentDelta ? (
+                            <ComparableDeltaBadge delta={point.adjacentDelta} />
+                          ) : (
+                            <span className="text-xs text-slate-400">首场</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {p.classLabel ? (
+                            <Badge variant="secondary">{p.classLabel}</Badge>
+                          ) : (
+                            <span className="text-slate-400">{DASH}</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {p.rank !== null
+                            ? `${p.rank}${denom ? ` / ${denom}` : ''}`
+                            : DASH}
+                        </TableCell>
+                        <TableCell>
+                          {p.sourceDomain === 'homeroom' ? (
+                            <Badge variant="outline">班主任域投影</Badge>
+                          ) : (
+                            <Badge variant="secondary">教学域</Badge>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
                 </TableBody>
               </Table>
             </div>

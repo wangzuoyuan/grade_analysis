@@ -203,10 +203,12 @@ test('趋势仅使用导入百分比，0分及0%有效，缺考和无百分比�
   for(const p of [null,undefined,NaN,Infinity,-.1,1.1])assert.equal(percentileTrendValue({score:90,grade_percentile:p}),null)
   assert.equal(percentileTrendValue({score:null,grade_percentile:.1}),null)
   const page=readFileSync(path.join(root,'app/student/[id]/page.tsx'),'utf8')
+  const comparable=readFileSync(path.join(root,'lib/comparable-series.ts'),'utf8')
   assert.match(page,/domain=\{\[0, 100\]\} reversed/)
   assert.match(page,/ticks=\{\[0, 25, 50, 75, 100\]\} interval=\{0\}/)
   assert.match(page,/connectNulls=\{false\}/)
-  assert.match(page,/value: percentileTrendValue\(p\)/)
+  assert.match(page,/buildTeachingStudentSeries/)
+  assert.match(comparable,/percentileTrendValue\(\{ score: p\.score, grade_percentile: p\.gradePercentile \}\)/)
   assert.doesNotMatch(page,/value: metricValue\(p\)/)
 })
 

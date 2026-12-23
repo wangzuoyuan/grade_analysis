@@ -93,6 +93,7 @@ from app.db.workspace_models import (
     WorkspaceRankBand,
 )
 from app.analysis import class_compare_stats as ccs
+from app.analysis import comparable as cmp
 from app.analysis import definitions as defs
 from app.analysis import validity as val
 from app.analysis.config import (
@@ -433,6 +434,16 @@ def homeroom_exam_stats(
         )
         subject_avails[subject] = avail
         valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
+        valid_grade_scores = [
+            float(fv.grade_score)
+            for fv in avail.by_person.values()
+            if fv.is_valid and fv.grade_score is not None
+        ]
+        valid_percentiles = [
+            round(fv.grade_percentile * 100, 2)
+            for fv in avail.by_person.values()
+            if fv.is_valid and fv.grade_percentile is not None
+        ]
         dist = ccs.compute_distribution_stats(valid)
         if len(valid) < 5:
             small_sample = True
@@ -452,6 +463,10 @@ def homeroom_exam_stats(
                 valid_count=len(valid),
                 missing_count=avail.coverage["absent_count"],
                 score_basis="raw",
+                grade_score_avg=_avg(valid_grade_scores),
+                grade_score_valid_count=len(valid_grade_scores),
+                percentile_avg=_avg(valid_percentiles),
+                percentile_valid_count=len(valid_percentiles),
                 coverage=ScoreCoverage(**avail.coverage),
             )
         )
@@ -475,6 +490,11 @@ def homeroom_exam_stats(
             for fv in avail.by_person.values()
             if fv.is_valid and fv.year_rank is not None
         ]
+        rank_rule = (
+            "+3总分为选科等级分之和，无年级排名（不从等级分反推名次）"
+            if total_type in cmp.RANKLESS_TOTAL_TYPES and not ranks
+            else "学籍=1优先学籍排名（缺时回退年级排名）；学籍非1只取年级排名；不从等级分反推名次"
+        )
         cov_model = ScoreCoverage(**avail.coverage)
         totals.append(
             HomeroomTotalStat(
@@ -492,9 +512,16 @@ def homeroom_exam_stats(
                 valid_count=len(valid),
                 rank_min=min(ranks) if ranks else None,
                 rank_max=max(ranks) if ranks else None,
+                rank_count=len(ranks),
+                rank_rule=rank_rule,
                 coverage=cov_model,
             )
         )
+    resolved_grade = exam_grade
+    if resolved_grade is None and ctx.class_ids:
+        admin_cls = db.get(AdministrativeClass, ctx.class_ids[0])
+        if admin_cls is not None and admin_cls.grade in (1, 2, 3):
+            resolved_grade = int(admin_cls.grade)
     overall_coverage = ScoreCoverage(
         **val.build_exam_overall_coverage(scope, member_ids, subject_avails, total_avails)
     )
@@ -504,6 +531,7 @@ def homeroom_exam_stats(
             scope.membership_basis,
             fact_revisions=[f.data_revision for f in facts],
         ),
+        grade=resolved_grade,
         subjects=subjects,
         totals=totals,
         cohort_size=len(member_ids),
@@ -1771,7 +1799,30 @@ def teaching_exam_stats(
         metric_kind="raw_score",
         class_ids=class_ids,
     )
+    entries = list(avail.scope.entries)
+    applicable_class_ids = sorted(set(avail.scope.applicable_class_ids or class_ids))
+    population_key = (
+        f"teaching_classes:{','.join(str(cid) for cid in applicable_class_ids)}"
+        if applicable_class_ids
+        else "teaching_classes:none"
+    )
+    labels = _class_labels(db, applicable_class_ids)
+    population_label = (
+        labels.get(class_ids[0], f"教学班 #{class_ids[0]}")
+        if teaching_class_id is not None and class_ids
+        else f"全部所教班（{len(applicable_class_ids)} 个班）"
+    )
     valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
+    valid_grade_scores = [
+        float(fv.grade_score)
+        for fv in avail.by_person.values()
+        if fv.is_valid and fv.grade_score is not None
+    ]
+    valid_percentiles = [
+        round(fv.grade_percentile * 100, 2)
+        for fv in avail.by_person.values()
+        if fv.is_valid and fv.grade_percentile is not None
+    ]
     dist = ccs.compute_distribution_stats(valid)
     rank_values = [
         rank
@@ -1780,14 +1831,22 @@ def teaching_exam_stats(
         ).values()
         if rank is not None
     ]
+    rank_meta = cmp.build_scope_rank_meta(
+        population_label=population_label, denominator=len(valid)
+    )
     return TeachingExamStatsResponse(
         metadata=_analysis_metadata(
             ctx,
             avail.scope.membership_basis,
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
-            fact_revisions=[e.fact.data_revision for e in avail.scope.entries],
+            fact_revisions=[e.fact.data_revision for e in entries],
         ),
         subject=subject,
+        grade=(
+            avail.scope.exam_grade
+            if avail.scope.exam_grade is not None
+            else _teaching_exam_grade(db, entries, class_ids)
+        ),
         avg=_avg(valid),
         max=max(valid) if valid else None,
         min=min(valid) if valid else None,
@@ -1801,6 +1860,15 @@ def teaching_exam_stats(
         missing_count=avail.coverage["absent_count"],
         rank_min=min(rank_values) if rank_values else None,
         rank_max=max(rank_values) if rank_values else None,
+        rank_denominator=len(valid),
+        rank_rule=rank_meta["note"],
+        population_key=population_key,
+        applicable_class_ids=applicable_class_ids,
+        population_label=population_label,
+        grade_score_avg=_avg(valid_grade_scores),
+        grade_score_valid_count=len(valid_grade_scores),
+        percentile_avg=_avg(valid_percentiles),
+        percentile_valid_count=len(valid_percentiles),
         score_basis="raw",
         cohort_size=len(avail.scope.applicable_member_ids),
         small_sample=len(valid) < 5,
@@ -1868,6 +1936,21 @@ def teaching_exam_students(
             )
         )
     students.sort(key=lambda s: (s.rank is None, s.rank or 0, s.person_id))
+    applicable_class_ids = sorted(set(avail.scope.applicable_class_ids or class_ids))
+    population_key = (
+        f"teaching_classes:{','.join(str(cid) for cid in applicable_class_ids)}"
+        if applicable_class_ids
+        else "teaching_classes:none"
+    )
+    population_label = (
+        labels.get(class_ids[0], f"教学班 #{class_ids[0]}")
+        if teaching_class_id is not None and class_ids
+        else f"全部所教班（{len(applicable_class_ids)} 个班）"
+    )
+    rank_denominator = sum(1 for e in entries if validities[e.person_id].is_valid)
+    rank_meta = cmp.build_scope_rank_meta(
+        population_label=population_label, denominator=rank_denominator
+    )
     return TeachingExamStudentsResponse(
         metadata=_analysis_metadata(
             ctx,
@@ -1875,7 +1958,16 @@ def teaching_exam_students(
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
             fact_revisions=[e.fact.data_revision for e in entries],
         ),
-        grade=avail.scope.exam_grade if avail.scope.exam_grade is not None else _teaching_exam_grade(db, entries, class_ids),
+        grade=(
+            avail.scope.exam_grade
+            if avail.scope.exam_grade is not None
+            else _teaching_exam_grade(db, entries, class_ids)
+        ),
+        population_key=population_key,
+        applicable_class_ids=applicable_class_ids,
+        population_label=population_label,
+        rank_denominator=rank_denominator,
+        rank_rule=rank_meta["note"],
         students=students,
         coverage=ScoreCoverage(**avail.coverage),
     )

@@ -2843,6 +2843,11 @@ def student_report(
     identity = db.get(WsStudentIdentity, person_id)
     person_xueji = identity.xueji if identity is not None else None
 
+    from app.api.students import _fact_grade
+
+    bound_class = db.get(AdministrativeClass, ctx.class_ids[0])
+    class_grade = int(bound_class.grade) if bound_class and bound_class.grade in (1, 2, 3) else None
+
     # 2026-10 用户裁决：两域成绩不互通，画像/打印只读本域事实（经 readable_facts
     # 根事件去重，避免已归并事件重计，同名异日分开）。
     # 2026-10-22 列序拍板：学科/总分按规范序输出（年级 = 该生最新一场
@@ -2852,7 +2857,9 @@ def student_report(
     for fact in sorted(
         subject_facts, key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id)
     ):
-        grouped.setdefault(fact.subject, []).append(_exam_entry(fact, "homeroom", db))
+        grouped.setdefault(fact.subject, []).append(
+            _exam_entry(fact, "homeroom", db, grade=_fact_grade(db, fact, class_grade))
+        )
     subjects = [
         SubjectGroup(subject=subject, exams=grouped[subject])
         for subject in order_subjects(grouped)
@@ -2862,12 +2869,13 @@ def student_report(
         total_facts, key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id)
     ):
         totals_grouped.setdefault(fact.total_type, []).append(
-            # 总分行带名次（2026-10-24 起按学籍代码选列，A1 缺考/非法屏蔽残留名次）
+            # 总分行带名次与实际取值列/学籍回退说明（A1 缺考/非法屏蔽残留名次）
             _exam_entry(
                 fact,
                 "homeroom",
                 db,
                 xueji=person_xueji,
+                grade=_fact_grade(db, fact, class_grade),
             )
         )
     totals = [
@@ -2877,7 +2885,6 @@ def student_report(
 
     enrollment = _strict_current_enrollment(db, ctx.class_ids[0], person_id, ctx.as_of)
     alias_map = q.aliases_for(db, [person_id], "homeroom", ctx.academic_year_id)
-    bound_class = db.get(AdministrativeClass, ctx.class_ids[0])
     bound_year = db.get(AcademicYear, ctx.academic_year_id)
     roster = ReportRoster(
         class_id=ctx.class_ids[0],

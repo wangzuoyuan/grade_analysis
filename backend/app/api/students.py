@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.api import _queries as q
 from app.api import current_teacher_id, domain_endpoint
 from app.api.exam_events import canonical_id
+from app.analysis import comparable as cmp
 from app.analysis.definitions import order_subjects, order_totals, resolve_year_rank
 from app.analysis import validity as val
 from app.api.schemas import (
@@ -36,7 +37,13 @@ from app.api.schemas import (
 from app.core.context import WorkspaceContext, resolve_workspace_context
 from app.core.errors import InvalidScopeParam, ResourceOutOfScope
 from app.db.models import get_db
-from app.db.workspace_models import WorkspaceExamEvent, WsStudentIdentity
+from app.db.workspace_models import (
+    AdministrativeClass,
+    TeachingClass,
+    TeachingExamScope,
+    WorkspaceExamEvent,
+    WsStudentIdentity,
+)
 
 router = APIRouter(tags=["students"])
 
@@ -176,33 +183,73 @@ def teaching_students(
 # ────────────────────────────── 画像 ──────────────────────────────
 
 
+def _fact_grade(db, fact, fallback_grade: Optional[int] = None) -> Optional[int]:
+    if db is not None:
+        if fact.exam_event_id:
+            event = db.get(WorkspaceExamEvent, canonical_id(db, fact.exam_event_id))
+            if event is not None and event.grade in (1, 2, 3):
+                return int(event.grade)
+        if getattr(fact, "teaching_exam_id", None):
+            texam = db.get(TeachingExamScope, fact.teaching_exam_id)
+            if texam is not None and texam.grade in (1, 2, 3):
+                return int(texam.grade)
+    return fallback_grade
+
+
 def _exam_entry(
     fact,
     source_domain: str,
     db=None,
     rank: Optional[int] = None,
     xueji: Optional[int] = None,
+    *,
+    rank_detail: Optional[dict] = None,
+    grade: Optional[int] = None,
 ) -> ProfileExam:
+    if db is not None:
+        exam_key = q.fact_key(db, fact)
+    elif fact.exam_event_id:
+        exam_key = f"event:{fact.exam_event_id}"
+    else:
+        exam_key = f"legacy:{fact.exam_name}|{q.display_exam_date(fact) or ''}"
+
     fv = val.evaluate_fact_validity(
         fact,
         xueji=xueji,
         subject=fact.subject,
         total_type=fact.total_type,
     )
-    # 缺考/非法原始分：屏蔽行内残留的 grade_score / grade_percentile / rank
+    # A1 + A2 统一口径：缺考/非法原始分一律屏蔽残留指标与名次；
+    # 实考总分行按清理后的学籍/年级名次解析实际列与回退说明。
+    effective_detail = None
+    if fv.is_valid and fact.total_type is not None:
+        effective_detail = (
+            rank_detail
+            if rank_detail is not None
+            else cmp.resolve_year_rank_detail(
+                fv.xueji_rank, fv.grade_rank, xueji, total_type=fact.total_type
+            )
+        )
     effective_rank = (
-        (rank if rank is not None else fv.year_rank)
-        if fv.is_valid and fact.total_type is not None
+        (rank if rank is not None else effective_detail["rank"])
+        if effective_detail is not None
         else None
     )
     return ProfileExam(
-        exam_name=q.exam_label(db, q.fact_key(db, fact)) if db is not None and fact.exam_event_id else fact.exam_name,
+        exam_name=q.exam_label(db, exam_key) if db is not None and fact.exam_event_id else fact.exam_name,
+        exam_key=exam_key,
         exam_date=q.display_exam_date(fact),
+        grade=grade,
         score=fv.score,
         grade_score=fv.grade_score,
+        grade_label=cmp.grade_label_of(fv.grade_score) if fv.is_valid else None,
         grade_percentile=fv.grade_percentile,
+        xueji_rank=fv.xueji_rank if fact.total_type is None and fv.is_valid else None,
         # 2026-10-22：总分行带校名次（学籍名次优先）；单科行恒 None；缺考/非法屏蔽。
         rank=effective_rank,
+        rank_column=effective_detail.get("column") if effective_detail is not None else None,
+        rank_fallback_used=effective_detail.get("fallback_used") if effective_detail is not None else None,
+        rank_rule=effective_detail.get("xueji_rule") if effective_detail is not None else None,
         source_domain=source_domain,
     )
 
@@ -229,13 +276,20 @@ def _report_grade_of(db, facts) -> Optional[int]:
     return None
 
 
-def _group_exams(facts, source_domain: str, db=None):
+def _group_exams(facts, source_domain: str, db=None, fallback_grade: Optional[int] = None):
     grouped: dict = {}
     for fact in sorted(
         facts,
         key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id),
     ):
-        grouped.setdefault(fact.subject, []).append(_exam_entry(fact, source_domain, db))
+        grouped.setdefault(fact.subject, []).append(
+            _exam_entry(
+                fact,
+                source_domain,
+                db,
+                grade=_fact_grade(db, fact, fallback_grade),
+            )
+        )
     return grouped
 
 
@@ -272,12 +326,17 @@ def homeroom_student_profile(
     subject_facts = [e.fact for e in entries if e.fact.total_type is None]
     total_facts = [e.fact for e in entries if e.fact.total_type is not None]
 
+    admin_class = db.get(AdministrativeClass, ctx.class_ids[0]) if ctx.class_ids else None
+    class_grade = int(admin_class.grade) if admin_class and admin_class.grade in (1, 2, 3) else None
+
     grouped: dict = {}
     for fact in sorted(
         subject_facts,
         key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id),
     ):
-        grouped.setdefault(fact.subject, []).append(_exam_entry(fact, "homeroom", db))
+        grouped.setdefault(fact.subject, []).append(
+            _exam_entry(fact, "homeroom", db, grade=_fact_grade(db, fact, class_grade))
+        )
 
     totals_grouped: dict = {}
     for fact in sorted(
@@ -285,12 +344,13 @@ def homeroom_student_profile(
         key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id),
     ):
         totals_grouped.setdefault(fact.total_type, []).append(
-            # 总分行带名次（2026-10-24 起按学籍代码选列，A1 缺考/非法屏蔽残留名次）
+            # 总分行带名次与实际取值列/学籍回退说明（A1 缺考/非法屏蔽残留名次）
             _exam_entry(
                 fact,
                 "homeroom",
                 db,
                 xueji=person_xueji,
+                grade=_fact_grade(db, fact, class_grade),
             )
         )
     # 2026-10-22 列序拍板：学科/总分按规范序输出。年级与
@@ -335,7 +395,15 @@ def teaching_student_profile(
     names = q.names_for(db, [person_id])
     # 统一可读事实口径（F09）：两域隔离后仅 T 本域事实。
     entries = q.readable_facts(db, ctx, member_ids=[person_id])
-    grouped = _group_exams([e.fact for e in entries], "teaching", db)
+    class_grades = {
+        int(g)
+        for (g,) in db.query(TeachingClass.grade)
+        .filter(TeachingClass.id.in_(list(class_ids)))
+        .all()
+        if g in (1, 2, 3)
+    }
+    fallback_grade = next(iter(class_grades)) if len(class_grades) == 1 else None
+    grouped = _group_exams([e.fact for e in entries], "teaching", db, fallback_grade=fallback_grade)
     subjects = [SubjectGroup(subject=s, exams=e) for s, e in grouped.items()]
     return TeachingStudentProfileResponse(
         metadata=_metadata(ctx, teaching_class_id=class_ids[0] if teaching_class_id is not None else None),

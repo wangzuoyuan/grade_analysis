@@ -54,6 +54,16 @@ import {
   type StudentReportResponse,
   type WorkspaceStudent,
 } from '@/lib/api-v1'
+import {
+  buildHomeroomTotalRankChart,
+  compareComparableValues,
+  disambiguateExamLabels,
+  gradeLabelOf,
+  NO_GRADE_RANK_INFERENCE_NOTE,
+  RANKLESS_TOTAL_TYPES,
+  stableExamKey,
+  type HomeroomExamMatrixRow,
+} from '@/lib/comparable-series'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { parsePositiveInt, resolveHomeroomUrlScope } from '@/lib/follow-up-sync'
@@ -91,7 +101,7 @@ import { cn } from '@/lib/utils'
 const DASH = '—'
 
 /** 图B 名次走势不参与的无名次总分口径（+3=等级分之和，与雷达总分轴/段位口径一致）。 */
-const PROFILE_RANKLESS_TOTALS = new Set<string>(['+3'])
+const PROFILE_RANKLESS_TOTALS = RANKLESS_TOTAL_TYPES
 
 function fmtDate(v: string | null | undefined): string {
   return v ? v.slice(0, 10) : DASH
@@ -102,25 +112,29 @@ function fmtScore(v: number | null | undefined): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
-/** KPI「最新考试总分」较上一场同口径的涨跌徽标：任一侧缺失不显示。 */
+/** KPI「最新考试总分」较上一场同口径的涨跌徽标：复用共享比较函数，任一侧缺失不显示，持平标「持平」。 */
 function KpiDiffBadge({ latest, prev }: { latest: number | null; prev: number | null | undefined }) {
-  if (latest == null || prev == null) return null
-  const diff = latest - prev
+  const cmp = compareComparableValues({ value: prev }, { value: latest }, 'raw_score')
+  if (!cmp.comparable || cmp.value == null) return null
   return (
     <span
       className={cn(
         'inline-flex items-center text-xs font-medium',
-        diff > 0 ? 'text-success-600' : diff < 0 ? 'text-danger-600' : 'text-slate-500',
+        cmp.direction === 'improved'
+          ? 'text-success-600'
+          : cmp.direction === 'declined'
+            ? 'text-danger-600'
+            : 'text-slate-500',
       )}
     >
-      {diff > 0 ? (
+      {cmp.direction === 'improved' ? (
         <ArrowUpRight className="h-3 w-3" />
-      ) : diff < 0 ? (
+      ) : cmp.direction === 'declined' ? (
         <ArrowDownRight className="h-3 w-3" />
       ) : (
         <Minus className="h-3 w-3" />
       )}
-      {diff > 0 ? `+${diff.toFixed(1)}` : diff.toFixed(1)}
+      {cmp.direction === 'flat' ? '持平' : cmp.value > 0 ? `+${cmp.value.toFixed(1)}` : cmp.value.toFixed(1)}
     </span>
   )
 }
@@ -142,13 +156,8 @@ function reportPercentile(v: number | null | undefined): number | null {
   return v != null ? Math.round(v * 10000) / 100 : null
 }
 
-/** 历次考试明细行：各科（原始分+选修等级分+年级前%）× 全部总分口径（分数+校名次+年级前%）。 */
-interface ExamMatrixRow {
-  exam_name: string
-  exam_date: string | null
-  subjects: Record<string, { score: number | null; grade_score: number | null; percentile: number | null }>
-  totals: Record<string, { score: number | null; rank: number | null; percentile: number | null }>
-}
+/** 历次考试明细行：以稳定 exam_key 为主键，各科×全部总分口径（含名次实际取值列与回退说明）。 */
+type ExamMatrixRow = HomeroomExamMatrixRow
 
 /** 走势折线分类色板（学科与总分口径共用，按键在全序列中的位置取色，切换显隐不漂移）。 */
 const TREND_LINE_COLORS = [
@@ -360,28 +369,38 @@ export function HomeroomProfileView() {
     }
   }
 
-  // 历次考试明细整合：各科（原始分+选修等级分）× 全部总分口径（分数+校名次），不再只取 totals[0]
+  // 历次考试明细整合：按稳定 exam_key 分组（同名不同事件/不同日期严格不覆盖），
+  // 各科（原始分+选修等级分）× 全部总分口径（分数+校名次+实际取值列），不再只取 totals[0]
   const examMatrix = useMemo<ExamMatrixRow[]>(() => {
     if (!report) return []
-    const examMap = new Map<string, ExamMatrixRow>()
+    const examMap = new Map<string, Omit<ExamMatrixRow, 'exam_label'>>()
 
-    const rowOf = (exam_name: string, exam_date: string | null): ExamMatrixRow => {
-      let row = examMap.get(exam_name)
+    const rowOf = (
+      exam_key: string,
+      exam_name: string,
+      exam_date: string | null,
+      grade: number | null,
+    ): Omit<ExamMatrixRow, 'exam_label'> => {
+      let row = examMap.get(exam_key)
       if (!row) {
-        row = { exam_name, exam_date: exam_date ?? null, subjects: {}, totals: {} }
-        examMap.set(exam_name, row)
+        row = { exam_key, exam_name, exam_date: exam_date ?? null, grade: grade ?? null, subjects: {}, totals: {} }
+        examMap.set(exam_key, row)
       }
       if (!row.exam_date && exam_date) row.exam_date = exam_date
+      if (row.grade == null && grade != null) row.grade = grade
       return row
     }
 
     // 填充全部总分口径（列顺序由 totalTypes 按 report.totals 顺序另行渲染）
     for (const t of report.totals ?? []) {
       for (const e of t.exams) {
-        rowOf(e.exam_name, e.exam_date ?? null).totals[t.total_type] = {
+        rowOf(stableExamKey(e), e.exam_name, e.exam_date ?? null, e.grade ?? null).totals[t.total_type] = {
           score: e.score,
           rank: e.rank ?? null,
           percentile: reportPercentile(e.grade_percentile),
+          rank_column: e.rank_column ?? null,
+          rank_fallback_used: e.rank_fallback_used ?? null,
+          rank_rule: e.rank_rule ?? null,
         }
       }
     }
@@ -389,7 +408,7 @@ export function HomeroomProfileView() {
     // 填充各科成绩（原始分 + 选修等级分）
     for (const sub of report.subjects ?? []) {
       for (const e of sub.exams) {
-        rowOf(e.exam_name, e.exam_date ?? null).subjects[sub.subject] = {
+        rowOf(stableExamKey(e), e.exam_name, e.exam_date ?? null, e.grade ?? null).subjects[sub.subject] = {
           score: e.score,
           grade_score: e.grade_score ?? null,
           percentile: reportPercentile(e.grade_percentile),
@@ -398,8 +417,13 @@ export function HomeroomProfileView() {
     }
 
     const list = Array.from(examMap.values())
-    list.sort((a, b) => (a.exam_date ?? '').localeCompare(b.exam_date ?? '') || a.exam_name.localeCompare(b.exam_name))
-    return list
+    list.sort(
+      (a, b) =>
+        (a.exam_date ?? '').localeCompare(b.exam_date ?? '') ||
+        a.exam_name.localeCompare(b.exam_name) ||
+        a.exam_key.localeCompare(b.exam_key),
+    )
+    return disambiguateExamLabels(list)
   }, [report])
 
   // 全部出现的学科名（顺序即后端规范学科序：语数英→物化生政史地）
@@ -453,7 +477,7 @@ export function HomeroomProfileView() {
   const percentileTrendRows = useMemo(
     () =>
       examMatrix.map((row) => {
-        const item: Record<string, string | number | null> = { exam_name: row.exam_name }
+        const item: Record<string, string | number | null> = { exam_key: row.exam_key, exam_name: row.exam_label }
         for (const sub of percentileSubjects) item[sub] = row.subjects[sub]?.percentile ?? null
         return item
       }),
@@ -464,34 +488,32 @@ export function HomeroomProfileView() {
   const gradeTrendRows = useMemo(
     () =>
       examMatrix.map((row) => {
-        const item: Record<string, string | number | null> = { exam_name: row.exam_name }
+        const item: Record<string, string | number | null> = { exam_key: row.exam_key, exam_name: row.exam_label }
         for (const sub of gradeSubjects) item[sub] = row.subjects[sub]?.grade_score ?? null
         return item
       }),
     [examMatrix, gradeSubjects],
   )
 
-  // 图B 数据：键=总分口径，值=校名次（+3 无名次不参与）
+  // 图B 数据：按 rank_column 分段建图（学籍排名 ↔ 年级排名切换时物理断线并说明；+3 无名次不参与）
   const rankTotalTypes = useMemo(
     () => totalTypes.filter((t) => !PROFILE_RANKLESS_TOTALS.has(t)),
     [totalTypes],
   )
-  const totalRankTrendRows = useMemo(
+  const totalRankChart = useMemo(
     () =>
-      examMatrix.map((row) => {
-        const item: Record<string, string | number | null> = { exam_name: row.exam_name }
-        for (const t of rankTotalTypes) item[t] = row.totals[t]?.rank ?? null
-        return item
+      buildHomeroomTotalRankChart(examMatrix, rankTotalTypes, {
+        academicYearId: report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null,
       }),
-    [examMatrix, rankTotalTypes],
+    [examMatrix, rankTotalTypes, report?.metadata?.scope?.academic_year_id, scopeQ.academic_year_id],
   )
 
-  // 雷达数据行（组装见 StudentScoreRadar 的 RadarExamRow 契约）
+  // 雷达数据行（组装见 StudentScoreRadar 的 RadarExamRow 契约，键用稳定 exam_key）
   const radarRows = useMemo<RadarExamRow[]>(
     () =>
       examMatrix.map((row) => ({
-        exam_key: `${row.exam_name}|${row.exam_date ?? ''}`,
-        exam_name: row.exam_name,
+        exam_key: row.exam_key,
+        exam_name: row.exam_label,
         exam_date: row.exam_date,
         subjects: Object.fromEntries(
           Object.entries(row.subjects).map(([s, c]) => [s, { percentile: c.percentile, grade_score: c.grade_score }]),
@@ -506,6 +528,10 @@ export function HomeroomProfileView() {
   const visiblePercentileSubjects = percentileSubjects.filter((s) => !hiddenSubjects.has(s))
   const visibleGradeSubjects = gradeSubjects.filter((s) => !hiddenSubjects.has(s))
   const visibleRankTotals = rankTotalTypes.filter((t) => !hiddenTotals.has(t))
+  const visibleRankBreakNotices = useMemo(
+    () => totalRankChart.breakNotices.filter((n) => !hiddenTotals.has(n.totalType)),
+    [totalRankChart.breakNotices, hiddenTotals],
+  )
 
   // KPI「最新考试总分」取数与历次考试记录同源：examMatrix 末行=最新一场（各口径同场可比），
   // 倒数第二行=上一场（同口径涨跌对比）；某口径该场缺失显示「—」，不回退到更早一场。
@@ -763,15 +789,17 @@ export function HomeroomProfileView() {
                               {cell?.score != null ? fmtScore(cell.score) : DASH}
                             </span>
                             <KpiDiffBadge latest={cell?.score ?? null} prev={prevExamRow?.totals[t]?.score} />
-                            {cell?.rank != null && (
-                              <span className="text-[11px] text-slate-400">· 第{cell.rank}名</span>
-                            )}
+                            {cell?.rank != null ? (
+                              <span className="text-[11px] text-slate-400" title={cell.rank_rule ?? undefined}>· 第{cell.rank}名</span>
+                            ) : PROFILE_RANKLESS_TOTALS.has(t) ? (
+                              <span className="text-[11px] text-slate-400" title={cell?.rank_rule ?? '+3总分无年级排名（不从等级分反推名次）'}>· 无排名</span>
+                            ) : null}
                           </span>
                         </div>
                       )
                     })}
                     <div className="text-[11px] text-slate-400">
-                      考试：{latestExamRow.exam_name}；『第N名』为校名次
+                      考试：{latestExamRow.exam_label}；『第N名』为校名次（学籍=1优先学籍排名、非1取年级排名；+3 无排名，{NO_GRADE_RANK_INFERENCE_NOTE}）
                     </div>
                   </>
                 ) : (
@@ -1027,40 +1055,61 @@ export function HomeroomProfileView() {
                         已隐藏全部总分口径，点击上方图例按钮恢复显示
                       </div>
                     ) : (
-                      <div className="h-48 w-full">
-                        <ResponsiveContainer width="100%" height="100%">
-                          <LineChart data={totalRankTrendRows} margin={{ top: 10, right: 20, left: 0, bottom: 12 }}>
-                            <RXAxis
-                              dataKey="exam_name"
-                              tick={{ fontSize: 11, fill: '#64748b' }}
-                              interval={0}
-                              angle={-15}
-                              textAnchor="end"
-                              height={45}
-                            />
-                            <RYAxis reversed allowDecimals={false} domain={['auto', 'auto']} tick={{ fontSize: 11, fill: '#64748b' }} />
-                            <RTooltip
-                              formatter={(val: unknown, name: unknown) => [
-                                val == null ? DASH : `第 ${Number(val)} 名`,
-                                String(name),
-                              ]}
-                              labelFormatter={(label) => `考试：${label}`}
-                            />
-                            {visibleRankTotals.map((t) => (
-                              <Line
-                                key={t}
-                                type="monotone"
-                                dataKey={t}
-                                name={totalTypeLabel(t)}
-                                stroke={trendLineColor(totalTypes, t)}
-                                strokeWidth={2.5}
-                                dot={{ r: 3 }}
-                                connectNulls={false}
-                                isAnimationActive={false}
+                      <div className="space-y-2">
+                        <div className="h-48 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <LineChart data={totalRankChart.rows} margin={{ top: 10, right: 20, left: 0, bottom: 12 }}>
+                              <RXAxis
+                                dataKey="exam_name"
+                                tick={{ fontSize: 11, fill: '#64748b' }}
+                                interval={0}
+                                angle={-15}
+                                textAnchor="end"
+                                height={45}
                               />
-                            ))}
-                          </LineChart>
-                        </ResponsiveContainer>
+                              <RYAxis reversed allowDecimals={false} domain={['auto', 'auto']} tick={{ fontSize: 11, fill: '#64748b' }} />
+                              <RTooltip
+                                formatter={(val: unknown, name: unknown, item: { dataKey?: unknown; payload?: { exam_name?: string } }) => {
+                                  if (val == null) return [DASH, String(name)]
+                                  const rawKey = typeof item?.dataKey === 'string' ? item.dataKey : ''
+                                  const totalMatch = rawKey.match(/^__rank__(.+?)__seg_\d+$/)
+                                  const rowLabel = item?.payload?.exam_name ?? ''
+                                  const colLabel =
+                                    totalMatch && rowLabel
+                                      ? totalRankChart.columnLabelByRowTotal[rowLabel]?.[totalMatch[1]]
+                                      : null
+                                  const baseText = `第 ${Number(val)} 名`
+                                  return [colLabel ? `${baseText}（${colLabel}）` : baseText, String(name)]
+                                }}
+                                labelFormatter={(label) => `考试：${label}`}
+                              />
+                              {visibleRankTotals.map((t) => (
+                                (totalRankChart.segmentKeysByTotal[t] ?? []).map((segKey, segIdx) => (
+                                  <Line
+                                    key={segKey}
+                                    type="monotone"
+                                    dataKey={segKey}
+                                    name={totalTypeLabel(t)}
+                                    legendType={segIdx === 0 ? 'line' : 'none'}
+                                    stroke={trendLineColor(totalTypes, t)}
+                                    strokeWidth={2.5}
+                                    dot={{ r: 3 }}
+                                    connectNulls={false}
+                                    isAnimationActive={false}
+                                  />
+                                ))
+                              ))}
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </div>
+                        {visibleRankBreakNotices.length > 0 && (
+                          <div className="rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800">
+                            <span className="font-medium">名次列切换断线说明：</span>
+                            {visibleRankBreakNotices
+                              .map((n) => `${totalTypeLabel(n.totalType)}·${n.examName}（${n.reason}）`)
+                              .join('；')}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1102,7 +1151,7 @@ export function HomeroomProfileView() {
                     </TableHeader>
                     <TableBody>
                       {examMatrix.map((row) => (
-                        <TableRow key={row.exam_name}>
+                        <TableRow key={row.exam_key}>
                           <TableCell className="whitespace-nowrap font-medium text-slate-800">
                             {row.exam_name}
                           </TableCell>
@@ -1119,6 +1168,7 @@ export function HomeroomProfileView() {
                                     {cell.grade_score != null && (
                                       <span className="ml-0.5 text-[10px] text-slate-400">
                                         等{fmtScore(cell.grade_score)}
+                                        {gradeLabelOf(cell.grade_score) ? `(${gradeLabelOf(cell.grade_score)})` : ''}
                                       </span>
                                     )}
                                   </>

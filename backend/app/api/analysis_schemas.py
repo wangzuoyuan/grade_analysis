@@ -55,7 +55,8 @@ class ScoreCoverage(BaseModel):
 
 
 class HomeroomSubjectStat(BaseModel):
-    """单科聚合行：本域事实必有原始分或 NULL，故 score_basis 恒 raw。"""
+    """单科聚合行：本域事实必有原始分或 NULL，故 score_basis 恒 raw；
+    A2 另附等级分均分与年级前%均值，与原始分严格分列。"""
 
     subject: str
     avg: Optional[float] = None
@@ -71,6 +72,10 @@ class HomeroomSubjectStat(BaseModel):
     valid_count: int = 0
     missing_count: int = 0
     score_basis: str = "raw"
+    grade_score_avg: Optional[float] = None
+    grade_score_valid_count: int = 0
+    percentile_avg: Optional[float] = None
+    percentile_valid_count: int = 0
     coverage: Optional[ScoreCoverage] = None
 
 
@@ -91,11 +96,14 @@ class HomeroomTotalStat(BaseModel):
     valid_count: int = 0
     rank_min: Optional[int] = None
     rank_max: Optional[int] = None
+    rank_count: int = 0
+    rank_rule: Optional[str] = None
     coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomExamStatsResponse(BaseModel):
     metadata: AnalysisMetadata
+    grade: Optional[int] = None
     subjects: List[HomeroomSubjectStat] = Field(default_factory=list)
     totals: List[HomeroomTotalStat] = Field(default_factory=list)
     cohort_size: int
@@ -370,10 +378,12 @@ class BandsResponse(BaseModel):
 
 class TeachingExamStatsResponse(BaseModel):
     """单科统计：rank 只在本教学班成员内计算（含反向投影的 H 域行），
-    同分同名次；无可计名次时 rank_min/rank_max 为 null。"""
+    同分同名次；无可计名次时 rank_min/rank_max 为 null。
+    A2 另附年级、等级分均分、年级前%均值与排名口径说明，三类指标严格分列。"""
 
     metadata: AnalysisMetadata
     subject: str
+    grade: Optional[int] = None
     avg: Optional[float] = None
     max: Optional[float] = None
     min: Optional[float] = None
@@ -387,8 +397,16 @@ class TeachingExamStatsResponse(BaseModel):
     missing_count: int = 0
     rank_min: Optional[int] = None
     rank_max: Optional[int] = None
-    # P3 域内事实以原始分计量（score 列）；grade_score 仅透出展示，
-    # 不作计量基准，故恒 raw
+    rank_denominator: int = 0
+    rank_rule: Optional[str] = None
+    population_key: Optional[str] = None
+    applicable_class_ids: List[int] = Field(default_factory=list)
+    population_label: Optional[str] = None
+    grade_score_avg: Optional[float] = None
+    grade_score_valid_count: int = 0
+    percentile_avg: Optional[float] = None
+    percentile_valid_count: int = 0
+    # P3 域内事实以原始分计量（score 列）；grade_score/percentile 另列不混算
     score_basis: str = "raw"
     cohort_size: int
     small_sample: bool = False
@@ -414,6 +432,11 @@ class TeachingAnalysisStudent(BaseModel):
 class TeachingExamStudentsResponse(BaseModel):
     metadata: AnalysisMetadata
     grade: Optional[int] = None
+    population_key: Optional[str] = None
+    applicable_class_ids: List[int] = Field(default_factory=list)
+    population_label: Optional[str] = None
+    rank_denominator: int = 0
+    rank_rule: Optional[str] = None
     students: List[TeachingAnalysisStudent] = Field(default_factory=list)
     coverage: Optional[ScoreCoverage] = None
 
