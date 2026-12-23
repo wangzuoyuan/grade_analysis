@@ -622,15 +622,25 @@ class StudentsResponse(BaseModel):
 
 class ProfileExam(BaseModel):
     exam_name: str
+    exam_key: Optional[str] = None
     exam_date: Optional[str] = None
+    grade: Optional[int] = None
     score: Optional[float] = None
     # P3 §1.3：等级分/赋分（缺考与 score 同为 null）
     grade_score: Optional[float] = None
+    # A2：选科等级（A+–E），绝不反推名次
+    grade_label: Optional[str] = None
     # 来源保存的年级百分比（0–1）；不由班内名次或分数推算。
     grade_percentile: Optional[float] = None
+    # 单科来源学籍名次（如有，如高一平台单科表）
+    xueji_rank: Optional[int] = None
     # 校名次（学籍名次优先，resolve_year_rank 口径）；仅总分行的考试点
     # 有值，单科行恒 None（2026-10-22：档案/打印页总分行显示「第N名」）。
     rank: Optional[int] = None
+    # A2：校名次实际取值列与学籍回退规则（不改变 rank 值口径）
+    rank_column: Optional[str] = None
+    rank_fallback_used: Optional[bool] = None
+    rank_rule: Optional[str] = None
     source_domain: str
 
     model_config = ConfigDict(

@@ -44,6 +44,23 @@ import {
   type WorkspaceMode,
   type CurrentSemester,
 } from '@/lib/api-v1'
+import {
+  buildHomeroomDashboardOptions,
+  buildHomeroomDashboardSeries,
+  buildScopePreferenceKey,
+  buildTeachingDashboardOptions,
+  buildTeachingDashboardSeries,
+  formatMetricValue,
+  loadRememberedMetric,
+  NO_GRADE_RANK_INFERENCE_NOTE,
+  RANKLESS_TOTAL_TYPES,
+  saveRememberedMetric,
+  TIE_RULE_MIN_RANK,
+  type ComparableMetricOption,
+  type ComparableSeries,
+  type HomeroomDashboardPointMeta,
+  type TeachingDashboardPointMeta,
+} from '@/lib/comparable-series'
 import { useWorkspace } from '@/lib/workspace'
 import { analysisScopeQuery, formatScore, sortExamsDesc } from '@/components/scores/shared'
 import { homeworkScopeQuery } from '@/components/homework/shared'
@@ -64,6 +81,9 @@ interface TrendDatum {
   examKey: string
   date: string
   value: number | null
+  displayValue?: string
+  missingReason?: string | null
+  breakReason?: string | null
 }
 
 /** 考试定位键：exam_key（"event:N" 稳定编号）优先，legacy 数据回退 exam_name；
@@ -76,14 +96,16 @@ function ClickableTrendDot({
   cx,
   cy,
   payload,
+  value,
   onOpen,
 }: {
   cx?: number
   cy?: number
   payload?: TrendDatum
+  value?: number | null
   onOpen: (exam: string) => void
 }) {
-  if (cx == null || cy == null || payload?.value == null) return <g />
+  if (cx == null || cy == null || value == null || payload?.examKey == null) return <g />
   return (
     <circle
       cx={cx}
@@ -109,9 +131,11 @@ interface FocusStudent {
 
 interface DashboardData {
   exams: ExamSummary[]
+  recentExams: ExamSummary[]
   latestHomeroom: HomeroomStatsResponse | null
   latestTeaching: TeachingStatsResponse | null
-  trend: TrendDatum[]
+  historyHomeroom: Array<HomeroomStatsResponse | null>
+  historyTeaching: Array<TeachingStatsResponse | null>
   focus: FocusStudent[]
   compare: TeachingClassCompareItem[]
   homework: Array<{ label: string; assignments: number }>
@@ -130,23 +154,16 @@ interface DashboardData {
 
 const EMPTY_DATA: DashboardData = {
   exams: [],
+  recentExams: [],
   latestHomeroom: null,
   latestTeaching: null,
-  trend: [],
+  historyHomeroom: [],
+  historyTeaching: [],
   focus: [],
   compare: [],
   homework: [],
   warnings: [],
   warningTotal: 0,
-}
-
-function shortDate(date: string | null): string {
-  return date ? date.slice(5, 10) : '日期未知'
-}
-
-function average(values: Array<number | null | undefined>): number | null {
-  const valid = values.filter((value): value is number => typeof value === 'number')
-  return valid.length ? valid.reduce((sum, value) => sum + value, 0) / valid.length : null
 }
 
 function examIsInSemester(examDate: string | null, semester: CurrentSemester): boolean {
@@ -209,7 +226,9 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
   const [error, setError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
   const [currentSemester, setCurrentSemester] = useState<CurrentSemester | null>(null)
+  const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
   const requestRef = useRef(0)
+  const lastPrefScopeRef = useRef<string | null>(null)
   // 列表折叠状态：空态视图与主视图是两个条件分支，状态统一提升到本组件顶层（hooks 规则），
   // 收起默认条数由渲染层控制（重点关注 6/3 条、需关注学生 8 人），数据层保留全量。
   const [warningsEmptyExpanded, setWarningsEmptyExpanded] = useState(false)
@@ -354,19 +373,22 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
         }))
       }
 
-      const trend = recent.map((exam, index) => {
-        const stats = historyStats[index]
-        let value: number | null = null
-        if (stats && 'totals' in stats) value = stats.totals[0]?.avg ?? average(stats.subjects.map((s) => s.avg))
-        if (stats && 'subject' in stats) value = stats.avg
-        return { exam: exam.exam_name, examKey: examKeyOf(exam), date: shortDate(exam.exam_date), value }
-      })
+      const historyHomeroom =
+        mode === 'homeroom'
+          ? historyStats.map((s) => (s && 'totals' in s ? s : null))
+          : []
+      const historyTeaching =
+        mode === 'teaching'
+          ? historyStats.map((s) => (s && 'subject' in s ? s : null))
+          : []
 
       setData({
         exams,
+        recentExams: recent,
         latestHomeroom: mode === 'homeroom' && 'totals' in latestStats ? latestStats : null,
         latestTeaching: mode === 'teaching' && 'subject' in latestStats ? latestStats : null,
-        trend,
+        historyHomeroom,
+        historyTeaching,
         focus,
         compare: compare.classes ?? [],
         homework: homeworkData,
@@ -385,15 +407,101 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
     }
   }, [mode, analysisQ, homeworkQ, generation, nonce, currentSemester])
 
+  // A2：按年级、学科、选科制度、参照群体与总分种类生成显式可比选项，并按当前范围记忆所选指标
+  const metricCatalog = useMemo(() => {
+    if (!data || data.recentExams.length === 0) {
+      return { options: [] as ComparableMetricOption[], defaultOptionId: null as string | null }
+    }
+    return mode === 'homeroom'
+      ? buildHomeroomDashboardOptions(data.historyHomeroom)
+      : buildTeachingDashboardOptions(data.historyTeaching)
+  }, [data, mode])
+
+  const scopePreferenceKey = useMemo(() => {
+    const grade =
+      mode === 'homeroom'
+        ? (data?.latestHomeroom?.grade ?? null)
+        : (data?.latestTeaching?.grade ?? null)
+    const subject = mode === 'teaching' ? (data?.latestTeaching?.subject ?? scope?.subject ?? null) : null
+    const refGroup =
+      mode === 'homeroom'
+        ? `admin_class:${analysisQ.class_id ?? data?.latestHomeroom?.metadata?.scope?.class_id ?? 'bound'}`
+        : `teaching_class:${analysisQ.teaching_class_id ?? 'all'}`
+    return buildScopePreferenceKey({
+      mode,
+      surface: 'dashboard-trend',
+      academicYearId: analysisQ.academic_year_id ?? currentSemester?.academic_year_id ?? null,
+      grade,
+      subject,
+      referenceGroup: refGroup,
+    })
+  }, [mode, analysisQ, currentSemester, data, scope?.subject])
+
+  useEffect(() => {
+    if (metricCatalog.options.length === 0) {
+      setSelectedMetricId(null)
+      lastPrefScopeRef.current = scopePreferenceKey
+      return
+    }
+    const allowedIds = metricCatalog.options.map((o) => o.id)
+    const remembered = loadRememberedMetric(scopePreferenceKey, allowedIds)
+    const scopeChanged = lastPrefScopeRef.current !== scopePreferenceKey
+    lastPrefScopeRef.current = scopePreferenceKey
+    setSelectedMetricId((prev) => {
+      if (remembered) return remembered
+      if (!scopeChanged && prev && allowedIds.includes(prev)) return prev
+      return metricCatalog.defaultOptionId ?? allowedIds[0]
+    })
+  }, [scopePreferenceKey, metricCatalog])
+
+  const activeMetricOption = useMemo<ComparableMetricOption | null>(() => {
+    if (metricCatalog.options.length === 0) return null
+    return (
+      metricCatalog.options.find((o) => o.id === selectedMetricId) ??
+      metricCatalog.options.find((o) => o.id === metricCatalog.defaultOptionId) ??
+      metricCatalog.options[0]
+    )
+  }, [metricCatalog, selectedMetricId])
+
+  const handleSelectMetric = (metricId: string) => {
+    setSelectedMetricId(metricId)
+    saveRememberedMetric(scopePreferenceKey, metricId)
+  }
+
+  // A2：首页卡片与折线严格共用同一条可比序列，缺指标或换口径断线并给出原因
+  const homeroomSeries = useMemo<ComparableSeries<HomeroomDashboardPointMeta> | null>(() => {
+    if (mode !== 'homeroom' || !data || !activeMetricOption || data.recentExams.length === 0) return null
+    return buildHomeroomDashboardSeries(data.recentExams, data.historyHomeroom, activeMetricOption, {
+      academicYearId: analysisQ.academic_year_id ?? currentSemester?.academic_year_id ?? null,
+      classId: analysisQ.class_id ?? data.latestHomeroom?.metadata?.scope?.class_id ?? null,
+      grade: data.latestHomeroom?.grade ?? null,
+    })
+  }, [mode, data, activeMetricOption, analysisQ, currentSemester])
+
+  const teachingSeries = useMemo<ComparableSeries<TeachingDashboardPointMeta> | null>(() => {
+    if (mode !== 'teaching' || !data || !activeMetricOption || data.recentExams.length === 0) return null
+    return buildTeachingDashboardSeries(data.recentExams, data.historyTeaching, activeMetricOption, {
+      academicYearId: analysisQ.academic_year_id ?? currentSemester?.academic_year_id ?? null,
+      teachingClassId: typeof analysisQ.teaching_class_id === 'number' ? analysisQ.teaching_class_id : 'all',
+      subject: data.latestTeaching?.subject ?? scope?.subject ?? null,
+      grade: data.latestTeaching?.grade ?? null,
+    })
+  }, [mode, data, activeMetricOption, analysisQ, currentSemester, scope?.subject])
+
+  const activeSeries = mode === 'homeroom' ? homeroomSeries : teachingSeries
+
   const latest = data?.exams[0] ?? null
-  // 名次范围口径（2026-10-22 修复「年级名次范围恒显 —」）：后端 totals 按码点
-  // 排序，totals[0] 恒为「+3」，而 +3 总分按导入设计没有名次列（名次存在
-  // 主三门/3+3 行上，库中全员齐全）——不是数据缺失。取第一个有名次的总分
-  // 口径（高二/高一都会选中主三门，与重点关注功能口径一致），全部无名次时
-  // 回退 totals[0]。均分卡与名次范围卡共用该口径（均分卡标签自动跟随口径名）。
-  // 勿再改回恒取 totals[0]。
+  // 名次范围口径（2026-10-22 修复「年级名次范围恒显 —」）：默认首选第一个有名次
+  // 的总分口径（如主三门/3+3）；当用户显式切换指标时，KPI 与折线共用所选口径，
+  // 若选中 +3 等无名次口径或单科口径则名次范围留空并注明原因（绝不反推名次）。
   const totals = data?.latestHomeroom?.totals ?? []
-  const homeroomTotal = totals.find((t) => t.rank_min != null) ?? totals[0] ?? null
+  const defaultHomeroomTotal = totals.find((t) => t.rank_min != null) ?? totals[0] ?? null
+  const homeroomTotal =
+    activeMetricOption?.totalType != null
+      ? (totals.find((t) => t.total_type === activeMetricOption.totalType) ?? null)
+      : activeMetricOption?.subject != null
+        ? null
+        : defaultHomeroomTotal
   const teachingStats = data?.latestTeaching ?? null
   const subjectRows = data?.latestHomeroom?.subjects ?? []
   const loading = data == null && error == null
@@ -401,8 +509,60 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
   const title = mode === 'homeroom' ? '班主任数据看板' : '教学数据看板'
   const scoreHref = `/${mode}/scores`
   const openExam = (exam: string) => router.push(`${scoreHref}?exam=${encodeURIComponent(exam)}`)
-  const comparableTrend = data?.trend.filter((item) => item.value != null) ?? []
+  const comparableTrend = activeSeries?.points.filter((item) => item.value != null) ?? []
   const homeworkAssignmentCount = data?.homework.reduce((sum, item) => sum + item.assignments, 0) ?? 0
+
+  // 趋势与卡片共用的最新点与相邻变化说明
+  const latestPoint = activeSeries?.latestPoint ?? null
+  const latestDelta = activeSeries?.latestAdjacentDelta ?? null
+  const latestMetricDisplay =
+    latestPoint != null && latestPoint.value != null && activeMetricOption
+      ? formatMetricValue(latestPoint.value, activeMetricOption.unit)
+      : '—'
+  const latestMetricNote = useMemo(() => {
+    if (!activeSeries || !activeMetricOption) {
+      return mode === 'homeroom'
+        ? `有效 ${String(homeroomTotal?.valid_count ?? 0)} 人`
+        : `${teachingStats?.score_basis === 'grade' ? '等级分' : '原始分'}口径`
+    }
+    if (!latestPoint || latestPoint.value == null) {
+      return latestPoint?.missingReason ?? `最近考试缺少${activeMetricOption.label}`
+    }
+    const validCount =
+      mode === 'homeroom'
+        ? (homeroomSeries?.latestPoint?.meta.validCount ?? homeroomTotal?.valid_count ?? 0)
+        : (teachingSeries?.latestPoint?.meta.validCount ?? teachingStats?.valid_count ?? 0)
+    const parts = [`有效 ${String(validCount)} 人`, `${activeMetricOption.unitLabel}口径`]
+    if (latestDelta?.comparable) {
+      parts.push(`较上场 ${latestDelta.text}`)
+    } else if (latestDelta?.reason) {
+      parts.push('较上场不可比（缺口或换口径）')
+    }
+    return parts.join(' · ')
+  }, [activeSeries, activeMetricOption, latestPoint, latestDelta, mode, homeroomSeries, homeroomTotal, teachingSeries, teachingStats])
+
+  const homeroomRankNote = useMemo(() => {
+    if (activeMetricOption?.subject != null) {
+      return '单科原始分均分不含总分年级名次'
+    }
+    if (activeMetricOption?.totalType && RANKLESS_TOTAL_TYPES.has(activeMetricOption.totalType) && homeroomTotal?.rank_min == null) {
+      return `+3 无年级排名（${NO_GRADE_RANK_INFERENCE_NOTE}）`
+    }
+    if (homeroomTotal?.rank_min != null && homeroomTotal?.rank_max != null) {
+      const cnt = homeroomTotal.rank_count ?? homeroomTotal.valid_count
+      return `口径：${homeroomTotal.total_type}（分母 ${cnt} 人 · 学籍=1取学籍排名/缺回退年级排名，非1仅年级排名；${NO_GRADE_RANK_INFERENCE_NOTE}）`
+    }
+    return homeroomTotal?.rank_rule ?? '最近一次考试无可用校名次'
+  }, [activeMetricOption, homeroomTotal])
+
+  const chartData = useMemo(() => {
+    if (!activeSeries) return []
+    return activeSeries.chartRows.map((row, idx) => {
+      const p = activeSeries.points[idx]
+      const exam = p.meta.exam
+      return { ...row, exam: exam.exam_name, examKey: examKeyOf(exam) }
+    })
+  }, [activeSeries])
 
   return (
     <div className="space-y-6">
@@ -482,9 +642,21 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <MetricCard label="最近考试" value={latest?.exam_name ?? '—'} note={latest?.exam_date ? latest.exam_date.slice(0, 10) : '日期未知'} icon={BookOpenCheck} />
             {mode === 'homeroom' ? (
-              <MetricCard label={homeroomTotal?.total_type ?? '综合均分'} value={formatScore(homeroomTotal?.avg)} note={`有效 ${String(homeroomTotal?.valid_count ?? 0)} 人`} icon={TrendingUp} tone="cyan" />
+              <MetricCard
+                label={activeMetricOption?.label ?? homeroomTotal?.total_type ?? '综合均分'}
+                value={latestMetricDisplay}
+                note={latestMetricNote}
+                icon={TrendingUp}
+                tone="cyan"
+              />
             ) : (
-              <MetricCard label={`${teachingStats?.subject ?? '任教学科'}均分`} value={formatScore(teachingStats?.avg)} note={`${teachingStats?.score_basis === 'grade' ? '等级分' : '原始分'}口径`} icon={TrendingUp} tone="cyan" />
+              <MetricCard
+                label={activeMetricOption?.label ?? `${teachingStats?.subject ?? '任教学科'}均分`}
+                value={latestMetricDisplay}
+                note={latestMetricNote}
+                icon={TrendingUp}
+                tone="cyan"
+              />
             )}
             {mode === 'homeroom' ? (
               <MetricCard
@@ -494,7 +666,7 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
                     ? `${homeroomTotal.rank_min}–${homeroomTotal.rank_max}`
                     : '—'
                 }
-                note="最近一次考试"
+                note={homeroomRankNote}
                 icon={FileSpreadsheet}
                 tone="green"
               />
@@ -502,7 +674,7 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
               <MetricCard
                 label="有效 / 缺考"
                 value={`${String(teachingStats?.valid_count ?? 0)} / ${String(teachingStats?.missing_count ?? 0)}`}
-                note="按当前学年与班级范围"
+                note={`${teachingStats?.population_label ?? '当前范围'} · ${TIE_RULE_MIN_RANK}`}
                 icon={Users}
                 tone="green"
               />
@@ -523,10 +695,133 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
 
           <div className="grid gap-4 xl:grid-cols-[1.45fr_1fr]">
             <Card>
-              <CardHeader className="flex-row items-start justify-between space-y-0"><div><CardTitle>成绩趋势</CardTitle><CardDescription>{mode === 'homeroom' ? '各次考试综合均分' : `各次${teachingStats?.subject ?? '任教学科'}平均分`}，点击数据点查看该次考试</CardDescription></div><CardFoldToggle folded={trendFold.folded} onToggle={trendFold.toggle} /></CardHeader>
+              <CardHeader className="flex-row items-start justify-between gap-3 space-y-0">
+                <div className="space-y-1">
+                  <CardTitle className="flex flex-wrap items-center gap-2">
+                    <span>成绩趋势</span>
+                    {activeMetricOption ? (
+                      <Badge variant="secondary" className="text-[11px] font-normal">
+                        {activeMetricOption.label}
+                      </Badge>
+                    ) : null}
+                  </CardTitle>
+                  <CardDescription>
+                    {activeMetricOption
+                      ? `${activeMetricOption.description} 点击数据点查看该次考试`
+                      : mode === 'homeroom'
+                        ? '各次考试同口径均分，点击数据点查看该次考试'
+                        : `各次${teachingStats?.subject ?? '任教学科'}同口径均分，点击数据点查看该次考试`}
+                  </CardDescription>
+                </div>
+                <CardFoldToggle folded={trendFold.folded} onToggle={trendFold.toggle} />
+              </CardHeader>
               {trendFold.folded ? null : (
-              <CardContent className="h-64">
-                {comparableTrend.length >= 2 ? <ResponsiveContainer width="100%" height="100%"><LineChart data={data.trend} margin={{ left: -12, right: 12, top: 8, bottom: 4 }} onClick={(state) => { const exam = state?.activePayload?.[0]?.payload?.examKey; if (exam) openExam(String(exam)) }}><CartesianGrid strokeDasharray="3 3" stroke="#e8f1f8" /><XAxis dataKey="date" tick={{ fontSize: 11, fill: '#7890a8' }} /><YAxis tick={{ fontSize: 11, fill: '#7890a8' }} domain={['auto', 'auto']} /><Tooltip formatter={(value) => [`${String(value)} 分`, '均分']} labelFormatter={(_, payload) => payload?.[0]?.payload?.exam ?? ''} /><Line type="monotone" dataKey="value" stroke="#1f7fd6" strokeWidth={3} dot={(props) => <ClickableTrendDot {...props} onOpen={openExam} />} activeDot={{ r: 7, cursor: 'pointer' }} connectNulls={false} /></LineChart></ResponsiveContainer> : <div className="flex h-full flex-col items-center justify-center text-center"><TrendingUp className="h-8 w-8 text-slate-300" /><p className="mt-3 text-sm font-medium text-slate-600">{comparableTrend.length === 1 ? '仅 1 场考试有可比均分' : '暂无可比均分'}</p><p className="mt-1 text-xs text-slate-400">{comparableTrend.length === 1 ? `${comparableTrend[0].exam}：${formatScore(comparableTrend[0].value)} 分，尚不足以形成趋势` : '缺失值保持为空，不按 0 分绘制'}</p></div>}
+              <CardContent className="space-y-3">
+                {metricCatalog.options.length > 1 ? (
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择可比趋势指标">
+                    <span className="text-xs text-slate-500">指标口径：</span>
+                    {metricCatalog.options.map((opt) => {
+                      const active = activeMetricOption?.id === opt.id
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => handleSelectMetric(opt.id)}
+                          className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                            active
+                              ? 'border-brand-500 bg-brand-50 font-medium text-brand-700'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : null}
+
+                <div className="h-60">
+                  {comparableTrend.length >= 2 && activeSeries && activeMetricOption ? (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart
+                        data={chartData}
+                        margin={{ left: -12, right: 12, top: 8, bottom: 4 }}
+                        onClick={(state) => {
+                          const exam = state?.activePayload?.[0]?.payload?.examKey
+                          if (exam) openExam(String(exam))
+                        }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" stroke="#e8f1f8" />
+                        <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#7890a8' }} />
+                        <YAxis
+                          tick={{ fontSize: 11, fill: '#7890a8' }}
+                          domain={activeMetricOption.yAxisDomain}
+                          reversed={activeMetricOption.yAxisReversed}
+                          ticks={activeMetricOption.yAxisTicks}
+                          tickFormatter={(v: number) =>
+                            activeMetricOption.unit === 'percent_rank' ? `前${v}%` : String(v)
+                          }
+                        />
+                        <Tooltip
+                          formatter={(value) => {
+                            const num = typeof value === 'number' ? value : Number(value)
+                            if (!Number.isFinite(num)) return ['—', activeMetricOption.label]
+                            return [
+                              formatMetricValue(num, activeMetricOption.unit),
+                              activeMetricOption.label,
+                            ]
+                          }}
+                          labelFormatter={(_, payload) => payload?.[0]?.payload?.exam ?? ''}
+                        />
+                        {activeSeries.segmentKeys.map((segKey) => (
+                          <Line
+                            key={segKey}
+                            type="monotone"
+                            dataKey={segKey}
+                            name={activeMetricOption.label}
+                            stroke="#1f7fd6"
+                            strokeWidth={3}
+                            dot={(props) => {
+                              const { key, ...dotProps } = props as typeof props & { key?: string | number }
+                              return <ClickableTrendDot key={key} {...dotProps} onOpen={openExam} />
+                            }}
+                            activeDot={{ r: 7, cursor: 'pointer' }}
+                            connectNulls={false}
+                            isAnimationActive={false}
+                          />
+                        ))}
+                      </LineChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="flex h-full flex-col items-center justify-center text-center">
+                      <TrendingUp className="h-8 w-8 text-slate-300" />
+                      <p className="mt-3 text-sm font-medium text-slate-600">
+                        {comparableTrend.length === 1
+                          ? `仅 1 场考试有可比「${activeMetricOption?.shortLabel ?? '指标'}」`
+                          : `暂无可比「${activeMetricOption?.shortLabel ?? '指标'}」`}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">
+                        {comparableTrend.length === 1
+                          ? `${comparableTrend[0].examName}：${comparableTrend[0].displayValue}，尚不足以形成趋势（不同口径不混连）`
+                          : '缺指标场次保持留空断线，不跨口径或按 0 分绘制'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {activeSeries && activeSeries.breakNotices.length > 0 ? (
+                  <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
+                    <p className="font-medium">断线与缺口说明（共 {activeSeries.breakNotices.length} 处，绝不跨口径连线或跨缺口算变化）：</p>
+                    <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
+                      {activeSeries.breakNotices.slice(0, 4).map((notice, idx) => (
+                        <li key={`${notice.examName}-${idx}`}>
+                          · {notice.examName}：{notice.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
               </CardContent>
               )}
             </Card>

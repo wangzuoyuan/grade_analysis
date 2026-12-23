@@ -91,6 +91,7 @@ from app.db.workspace_models import (
     WorkspaceClassAverage,
     WorkspaceRankBand,
 )
+from app.analysis import comparable as cmp
 from app.analysis import definitions as defs
 from app.analysis.config import (
     PROGRESS_RANK_THRESHOLD,
@@ -417,6 +418,16 @@ def homeroom_exam_stats(
     small_sample = False
     for subject in defs.order_subjects(by_subject):
         valid = [f.score for f in by_subject[subject] if f.score is not None]
+        valid_grade_scores = [
+            float(gs)
+            for f in by_subject[subject]
+            if f.score is not None and (gs := _grade_score_of(f)) is not None
+        ]
+        valid_percentiles = [
+            round(pct * 100, 2)
+            for f in by_subject[subject]
+            if f.score is not None and (pct := defs.normalized_percentile(f.grade_percentile)) is not None
+        ]
         if len(valid) < 5:
             small_sample = True
         subjects.append(
@@ -428,6 +439,10 @@ def homeroom_exam_stats(
                 valid_count=len(valid),
                 missing_count=len(by_subject[subject]) - len(valid),
                 score_basis="raw",
+                grade_score_avg=_avg(valid_grade_scores),
+                grade_score_valid_count=len(valid_grade_scores),
+                percentile_avg=_avg(valid_percentiles),
+                percentile_valid_count=len(valid_percentiles),
             )
         )
     xueji_map = _xueji_map(db, [f.identity_id for f in facts])
@@ -443,6 +458,11 @@ def homeroom_exam_stats(
             if f.score is not None
         ]
         ranks = [r for r in ranks if r is not None]
+        rank_rule = (
+            "+3总分为选科等级分之和，无年级排名（不从等级分反推名次）"
+            if total_type in cmp.RANKLESS_TOTAL_TYPES and not ranks
+            else "学籍=1优先学籍排名（缺时回退年级排名）；学籍非1只取年级排名；不从等级分反推名次"
+        )
         totals.append(
             HomeroomTotalStat(
                 total_type=total_type,
@@ -452,14 +472,22 @@ def homeroom_exam_stats(
                 valid_count=len(valid),
                 rank_min=min(ranks) if ranks else None,
                 rank_max=max(ranks) if ranks else None,
+                rank_count=len(ranks),
+                rank_rule=rank_rule,
             )
         )
+    resolved_grade = exam_grade
+    if resolved_grade is None and ctx.class_ids:
+        admin_cls = db.get(AdministrativeClass, ctx.class_ids[0])
+        if admin_cls is not None and admin_cls.grade in (1, 2, 3):
+            resolved_grade = int(admin_cls.grade)
     return HomeroomExamStatsResponse(
         metadata=_analysis_metadata(
             ctx,
             "exam",
             fact_revisions=[f.data_revision for f in facts],
         ),
+        grade=resolved_grade,
         subjects=subjects,
         totals=totals,
         cohort_size=len(member_ids),
@@ -1500,13 +1528,32 @@ def teaching_exam_stats(
             "exam not found in teaching domain", details={"exam_name": exam_name}
         )
     member_ids = _exam_member_ids(db, ctx, exam_name)
-    rows = _teaching_member_rows(db, ctx, class_ids, subject, exam_name, member_ids)
-    valid = [score for _, score, _, _, _ in rows if score is not None]
+    entries = _teaching_member_entries(db, ctx, class_ids, exam_name, member_ids)
+    labels = _class_labels(db, class_ids)
+    population_label = (
+        labels.get(class_ids[0], f"教学班 #{class_ids[0]}")
+        if teaching_class_id is not None and class_ids
+        else f"全部所教班（{len(class_ids)} 个班）"
+    )
+    valid = [e.fact.score for e in entries if e.fact.score is not None]
+    valid_grade_scores = [
+        float(gs)
+        for e in entries
+        if e.fact.score is not None and (gs := _grade_score_of(e.fact)) is not None
+    ]
+    valid_percentiles = [
+        round(pct * 100, 2)
+        for e in entries
+        if e.fact.score is not None and (pct := defs.normalized_percentile(e.fact.grade_percentile)) is not None
+    ]
     rank_values = [
         rank
-        for rank in _rank_map([(pid, score) for pid, score, _, _, _ in rows]).values()
+        for rank in _rank_map([(e.person_id, e.fact.score) for e in entries]).values()
         if rank is not None
     ]
+    rank_meta = cmp.build_scope_rank_meta(
+        population_label=population_label, denominator=len(valid)
+    )
     return TeachingExamStatsResponse(
         metadata=_analysis_metadata(
             ctx,
@@ -1514,13 +1561,21 @@ def teaching_exam_stats(
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
         ),
         subject=subject,
+        grade=_teaching_exam_grade(db, entries, class_ids),
         avg=_avg(valid),
         max=max(valid) if valid else None,
         min=min(valid) if valid else None,
         valid_count=len(valid),
-        missing_count=len(rows) - len(valid),
+        missing_count=len(entries) - len(valid),
         rank_min=min(rank_values) if rank_values else None,
         rank_max=max(rank_values) if rank_values else None,
+        rank_denominator=len(valid),
+        rank_rule=rank_meta["note"],
+        population_label=population_label,
+        grade_score_avg=_avg(valid_grade_scores),
+        grade_score_valid_count=len(valid_grade_scores),
+        percentile_avg=_avg(valid_percentiles),
+        percentile_valid_count=len(valid_percentiles),
         score_basis="raw",
         cohort_size=len(member_ids),
         small_sample=len(valid) < 5,
@@ -1567,12 +1622,25 @@ def teaching_exam_students(
         ) for e in entries
     ]
     students.sort(key=lambda s: (s.rank is None, s.rank or 0, s.person_id))
+    population_label = (
+        labels.get(class_ids[0], f"教学班 #{class_ids[0]}")
+        if teaching_class_id is not None and class_ids
+        else f"全部所教班（{len(class_ids)} 个班）"
+    )
+    rank_denominator = sum(1 for e in entries if e.fact.score is not None)
+    rank_meta = cmp.build_scope_rank_meta(
+        population_label=population_label, denominator=rank_denominator
+    )
     return TeachingExamStudentsResponse(
         metadata=_analysis_metadata(
             ctx, "exam",
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
         ),
-        grade=_teaching_exam_grade(db, entries, class_ids), students=students,
+        grade=_teaching_exam_grade(db, entries, class_ids),
+        population_label=population_label,
+        rank_denominator=rank_denominator,
+        rank_rule=rank_meta["note"],
+        students=students,
     )
 
 

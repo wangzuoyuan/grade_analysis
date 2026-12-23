@@ -54,6 +54,12 @@ import {
   type StudentReportResponse,
   type WorkspaceStudent,
 } from '@/lib/api-v1'
+import {
+  compareComparableValues,
+  gradeLabelOf,
+  NO_GRADE_RANK_INFERENCE_NOTE,
+  RANKLESS_TOTAL_TYPES,
+} from '@/lib/comparable-series'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { displayStudentId } from '@/lib/student-id'
@@ -90,7 +96,7 @@ import { cn } from '@/lib/utils'
 const DASH = '—'
 
 /** 图B 名次走势不参与的无名次总分口径（+3=等级分之和，与雷达总分轴/段位口径一致）。 */
-const PROFILE_RANKLESS_TOTALS = new Set<string>(['+3'])
+const PROFILE_RANKLESS_TOTALS = RANKLESS_TOTAL_TYPES
 
 function fmtDate(v: string | null | undefined): string {
   return v ? v.slice(0, 10) : DASH
@@ -101,25 +107,29 @@ function fmtScore(v: number | null | undefined): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(1)
 }
 
-/** KPI「最新考试总分」较上一场同口径的涨跌徽标：任一侧缺失不显示。 */
+/** KPI「最新考试总分」较上一场同口径的涨跌徽标：复用共享比较函数，任一侧缺失不显示，持平标「持平」。 */
 function KpiDiffBadge({ latest, prev }: { latest: number | null; prev: number | null | undefined }) {
-  if (latest == null || prev == null) return null
-  const diff = latest - prev
+  const cmp = compareComparableValues({ value: prev }, { value: latest }, 'raw_score')
+  if (!cmp.comparable || cmp.value == null) return null
   return (
     <span
       className={cn(
         'inline-flex items-center text-xs font-medium',
-        diff > 0 ? 'text-success-600' : diff < 0 ? 'text-danger-600' : 'text-slate-500',
+        cmp.direction === 'improved'
+          ? 'text-success-600'
+          : cmp.direction === 'declined'
+            ? 'text-danger-600'
+            : 'text-slate-500',
       )}
     >
-      {diff > 0 ? (
+      {cmp.direction === 'improved' ? (
         <ArrowUpRight className="h-3 w-3" />
-      ) : diff < 0 ? (
+      ) : cmp.direction === 'declined' ? (
         <ArrowDownRight className="h-3 w-3" />
       ) : (
         <Minus className="h-3 w-3" />
       )}
-      {diff > 0 ? `+${diff.toFixed(1)}` : diff.toFixed(1)}
+      {cmp.direction === 'flat' ? '持平' : cmp.value > 0 ? `+${cmp.value.toFixed(1)}` : cmp.value.toFixed(1)}
     </span>
   )
 }
@@ -146,7 +156,7 @@ interface ExamMatrixRow {
   exam_name: string
   exam_date: string | null
   subjects: Record<string, { score: number | null; grade_score: number | null; percentile: number | null }>
-  totals: Record<string, { score: number | null; rank: number | null; percentile: number | null }>
+  totals: Record<string, { score: number | null; rank: number | null; percentile: number | null; rank_rule?: string | null }>
 }
 
 /** 走势折线分类色板（学科与总分口径共用，按键在全序列中的位置取色，切换显隐不漂移）。 */
@@ -355,6 +365,7 @@ export function HomeroomProfileView() {
           score: e.score,
           rank: e.rank ?? null,
           percentile: reportPercentile(e.grade_percentile),
+          rank_rule: e.rank_rule ?? null,
         }
       }
     }
@@ -736,15 +747,17 @@ export function HomeroomProfileView() {
                               {cell?.score != null ? fmtScore(cell.score) : DASH}
                             </span>
                             <KpiDiffBadge latest={cell?.score ?? null} prev={prevExamRow?.totals[t]?.score} />
-                            {cell?.rank != null && (
-                              <span className="text-[11px] text-slate-400">· 第{cell.rank}名</span>
-                            )}
+                            {cell?.rank != null ? (
+                              <span className="text-[11px] text-slate-400" title={cell.rank_rule ?? undefined}>· 第{cell.rank}名</span>
+                            ) : PROFILE_RANKLESS_TOTALS.has(t) ? (
+                              <span className="text-[11px] text-slate-400" title={cell?.rank_rule ?? '+3总分无年级排名（不从等级分反推名次）'}>· 无排名</span>
+                            ) : null}
                           </span>
                         </div>
                       )
                     })}
                     <div className="text-[11px] text-slate-400">
-                      考试：{latestExamRow.exam_name}；『第N名』为校名次
+                      考试：{latestExamRow.exam_name}；『第N名』为校名次（学籍=1优先学籍排名、非1取年级排名；+3 无排名，{NO_GRADE_RANK_INFERENCE_NOTE}）
                     </div>
                   </>
                 ) : (
@@ -1092,6 +1105,7 @@ export function HomeroomProfileView() {
                                     {cell.grade_score != null && (
                                       <span className="ml-0.5 text-[10px] text-slate-400">
                                         等{fmtScore(cell.grade_score)}
+                                        {gradeLabelOf(cell.grade_score) ? `(${gradeLabelOf(cell.grade_score)})` : ''}
                                       </span>
                                     )}
                                   </>
