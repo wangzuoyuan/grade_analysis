@@ -37,6 +37,8 @@ import {
   homeworkCurrentSemester,
   homeworkWarnings,
   listExams,
+  patchFollowUp,
+  patchNote,
   type ExamSummary,
   type HomeroomStatsResponse,
   type TeachingClassCompareItem,
@@ -61,6 +63,18 @@ import {
   type HomeroomDashboardPointMeta,
   type TeachingDashboardPointMeta,
 } from '@/lib/comparable-series'
+import {
+  notifyFollowUpChanged,
+  subscribeFollowUpChanged,
+  type FollowUpFilterKey,
+  type FollowUpSectionSummary,
+} from '@/lib/follow-up-sync'
+import {
+  TEACHING_FOLLOW_UPS_ENDPOINT,
+  researchGet,
+  type FollowUpRecord,
+  type FollowUps,
+} from '@/components/research/focus-api'
 import { useWorkspace } from '@/lib/workspace'
 import { analysisScopeQuery, formatScore, sortExamsDesc } from '@/components/scores/shared'
 import { homeworkScopeQuery } from '@/components/homework/shared'
@@ -219,6 +233,235 @@ function MetricCard({
   return cardContent
 }
 
+function TeachingFollowUpSummary({
+  scopeQuery,
+  reloadToken,
+}: {
+  scopeQuery: { academic_year_id?: number; teaching_class_id?: number; subject?: string }
+  reloadToken: number
+}) {
+  const [follow, setFollow] = useState<FollowUpSectionSummary | null>(null)
+  const [asOf, setAsOf] = useState<string>('')
+  const [activeFilter, setActiveFilter] = useState<FollowUpFilterKey | null>(null)
+  const [listData, setListData] = useState<FollowUps | null>(null)
+  const [listLoading, setListLoading] = useState(false)
+  const [listError, setListError] = useState<string | null>(null)
+  const [listRetry, setListRetry] = useState(0)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<number | null>(null)
+  const [syncNonce, setSyncNonce] = useState(0)
+  const listSeqRef = useRef(0)
+
+  useEffect(() => subscribeFollowUpChanged(() => setSyncNonce((n) => n + 1)), [])
+
+  useEffect(() => {
+    let cancelled = false
+    const params = new URLSearchParams()
+    if (typeof scopeQuery.academic_year_id === 'number') {
+      params.set('academic_year_id', String(scopeQuery.academic_year_id))
+    }
+    if (typeof scopeQuery.teaching_class_id === 'number') {
+      params.set('teaching_class_id', String(scopeQuery.teaching_class_id))
+    }
+    if (scopeQuery.subject) {
+      params.set('subject', scopeQuery.subject)
+    }
+    fetch(`/api/v1/teaching/diagnosis/action-summary?${params.toString()}`, {
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body) => {
+        if (cancelled || !body?.sections?.follow_ups) return
+        setFollow(body.sections.follow_ups as FollowUpSectionSummary)
+        setAsOf(typeof body.as_of === 'string' ? body.as_of : '')
+      })
+      .catch(() => {
+        if (!cancelled) setFollow(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [scopeQuery.academic_year_id, scopeQuery.teaching_class_id, scopeQuery.subject, reloadToken, syncNonce])
+
+  useEffect(() => {
+    if (!activeFilter) {
+      listSeqRef.current += 1
+      setListData(null)
+      setListError(null)
+      setListLoading(false)
+      return
+    }
+    const seq = ++listSeqRef.current
+    const abort = new AbortController()
+    setListData(null)
+    setListError(null)
+    setListLoading(true)
+    researchGet<FollowUps>(
+      TEACHING_FOLLOW_UPS_ENDPOINT,
+      { ...scopeQuery, filter: activeFilter },
+      abort.signal,
+    )
+      .then((res) => {
+        if (seq !== listSeqRef.current) return
+        setListData(res)
+        setListError(null)
+        setListLoading(false)
+      })
+      .catch((err: unknown) => {
+        if (abort.signal.aborted || seq !== listSeqRef.current) return
+        setListData(null)
+        setListError(err instanceof Error ? err.message : '复查明细加载失败，请重试')
+        setListLoading(false)
+      })
+    return () => {
+      listSeqRef.current += 1
+      abort.abort()
+    }
+  }, [
+    activeFilter,
+    scopeQuery.academic_year_id,
+    scopeQuery.teaching_class_id,
+    scopeQuery.subject,
+    reloadToken,
+    syncNonce,
+    listRetry,
+  ])
+
+  async function toggleStatus(record: FollowUpRecord) {
+    if (busyId != null) return
+    const isOpen = record.record_status === 'open'
+    setBusyId(record.id)
+    setActionError(null)
+    try {
+      if (record.record_kind === 'reminder') {
+        await patchNote('teaching', record.id, { follow_up_done: isOpen ? 1 : 0 }, scopeQuery)
+      } else {
+        await patchFollowUp('teaching', record.id, { status: isOpen ? 'done' : 'open' }, scopeQuery)
+      }
+      notifyFollowUpChanged()
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : '状态更新失败，请重试')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  if (!follow) return null
+
+  const buttons: Array<[FollowUpFilterKey, string, number, string]> = [
+    ['due', '到期未关闭', follow.due_n, 'bg-amber-100 text-amber-900'],
+    ['due_ready', '已有新结果', follow.due_ready_n, 'bg-emerald-100 text-emerald-800'],
+    ['due_pending', '暂不可评', follow.due_pending_n, 'bg-slate-200/80 text-slate-700'],
+    ['overdue', '已逾期', follow.overdue_n, 'border border-rose-200 bg-white text-rose-700'],
+    ['today', '今天', follow.today_n, 'border border-amber-200 bg-white text-amber-800'],
+    ['next_7d', '未来 7 天', follow.next_7d_n, 'border border-sky-200 bg-white text-brand-700'],
+    ['open', '全部未关闭', follow.open_n, 'border border-slate-200 bg-white text-slate-700'],
+  ]
+
+  return (
+    <Card data-testid="teaching-followup-summary">
+      <CardContent className="space-y-2.5 py-4">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="font-medium text-slate-700">到期复查与跟进：</span>
+          {buttons.map(([key, label, count, toneClass]) => (
+            <button
+              key={key}
+              type="button"
+              data-testid={`teaching-followup-pill-${key}`}
+              aria-pressed={activeFilter === key}
+              onClick={() => setActiveFilter((prev) => (prev === key ? null : key))}
+              className={`rounded-full px-2.5 py-1 font-medium transition-opacity ${toneClass} ${activeFilter === key ? 'ring-2 ring-brand-500' : 'hover:opacity-85'}`}
+            >
+              {label} {count}
+            </button>
+          ))}
+          {follow.undated_n > 0 ? (
+            <button
+              type="button"
+              data-testid="teaching-followup-pill-undated"
+              aria-pressed={activeFilter === 'undated'}
+              onClick={() => setActiveFilter((prev) => (prev === 'undated' ? null : 'undated'))}
+              className={`rounded-full border border-slate-200 bg-white px-2.5 py-1 text-slate-500 ${activeFilter === 'undated' ? 'ring-2 ring-brand-500' : ''}`}
+            >
+              未设复查日 {follow.undated_n}
+            </button>
+          ) : null}
+          <span className="text-slate-300">|</span>
+          <button
+            type="button"
+            data-testid="teaching-followup-pill-past_7d_due"
+            aria-pressed={activeFilter === 'past_7d_due'}
+            onClick={() => setActiveFilter((prev) => (prev === 'past_7d_due' ? null : 'past_7d_due'))}
+            className={`rounded-full border border-dashed border-slate-300 bg-white px-2.5 py-1 text-slate-600 ${activeFilter === 'past_7d_due' ? 'ring-2 ring-brand-500' : ''}`}
+          >
+            独立回顾·过去 7 天到期 {follow.past_7d_due_n}
+          </button>
+        </div>
+        {follow.units ? (
+          <p className="text-[11px] text-slate-500">
+            按记录 ID 去重：普通提醒 {follow.units.reminders.open_n} 条 · 干预 {follow.units.interventions.open_n} 条 · 子目标 {follow.units.targets.open_n}/{follow.units.targets.total_n} 项 · 涉及 {follow.units.persons.open_n} 人{asOf ? ` · 截至 ${asOf}` : ''}
+          </p>
+        ) : null}
+        {activeFilter ? (
+          <div data-testid="teaching-followup-drawer" className="rounded-lg border border-slate-100 bg-slate-50/70 p-3">
+            {actionError ? (
+              <p role="alert" className="mb-2 text-xs text-rose-700">{actionError}</p>
+            ) : null}
+            {listLoading ? (
+              <p className="text-xs text-slate-500">正在加载复查明细…</p>
+            ) : listError ? (
+              <div role="alert" className="flex items-center justify-between gap-2 text-xs text-amber-800">
+                <span>{listError}</span>
+                <button
+                  type="button"
+                  onClick={() => setListRetry((n) => n + 1)}
+                  className="shrink-0 underline hover:text-amber-950"
+                >
+                  重试
+                </button>
+              </div>
+            ) : !listData || listData.records.length === 0 ? (
+              <p className="text-xs text-slate-500">当前筛选下暂无跟进记录。</p>
+            ) : (
+              <ul className="divide-y divide-slate-200/70 text-xs">
+                {listData.records.map((record) => (
+                  <li key={record.id} data-record-id={record.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Link href={`/student/${record.person_id}?ws=teaching`} className="font-semibold text-brand-700 hover:underline">
+                          {record.name ?? `学生 ${record.person_id}`}
+                        </Link>
+                        <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-600">
+                          {record.record_kind === 'reminder' ? '普通提醒' : '干预记录'}
+                        </span>
+                        <span className="text-slate-400">#{record.id}</span>
+                        <span className="text-slate-500">复查：{record.review_date || '未设定'}</span>
+                        <span className="text-slate-500">{record.contrast.status === 'ready' ? '已有新结果' : '暂不可评'}</span>
+                      </div>
+                      <p className="truncate text-slate-600">{record.problem || record.measures || record.follow_up || record.content}</p>
+                    </div>
+                    {record.in_current_roster ? (
+                      <button
+                        type="button"
+                        disabled={busyId === record.id}
+                        onClick={() => void toggleStatus(record)}
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        {busyId === record.id ? '处理中…' : record.record_status === 'open' ? '结案关闭' : '重新打开'}
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
+  )
+}
+
 export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
   const router = useRouter()
   const { filter, setFilter, scope, scopeError, scopeLoading, generation, switching } = useWorkspace()
@@ -239,6 +482,8 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
   const subjectFold = useCardFold(`${mode}:subject-latest`)
   const focusFold = useCardFold(`${mode}:focus-students`)
   const warningsFold = useCardFold(`${mode}:homework-warnings`)
+
+  useEffect(() => subscribeFollowUpChanged(() => setNonce((value) => value + 1)), [])
 
   useEffect(() => {
     homeworkCurrentSemester()
@@ -576,7 +821,15 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
             {switching ? ' · 正在切换…' : ''}
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => setNonce((value) => value + 1)} disabled={loading}>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setNonce((value) => value + 1)
+            notifyFollowUpChanged()
+          }}
+          disabled={loading}
+        >
           <RefreshCw className="h-4 w-4" /> 刷新数据
         </Button>
       </div>
@@ -596,6 +849,17 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
           </div>
         </CardContent>
       </Card>
+
+      {mode === 'teaching' && currentSemester && !scopeError ? (
+        <TeachingFollowUpSummary
+          scopeQuery={{
+            academic_year_id: analysisQ.academic_year_id,
+            teaching_class_id: typeof analysisQ.teaching_class_id === 'number' ? analysisQ.teaching_class_id : undefined,
+            subject: scope?.subject ?? undefined,
+          }}
+          reloadToken={generation + nonce}
+        />
+      ) : null}
 
       {mode === 'teaching' && currentSemester && !scopeLoading && !scopeError ? (
         <TeachingAttention

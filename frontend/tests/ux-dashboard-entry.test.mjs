@@ -227,12 +227,12 @@ test('班主任工作台仪表盘包含本周关注卡片、年级名次范围�
   assert.match(weeklyCard, /scroll-mt-20/, '锚点滚动定位须为粘性顶栏留白（scroll-mt-20）')
 })
 
-test('行动首页四段摘要卡整卡可点击直达对应页面与标签（2026-10-22）', () => {
+test('行动首页四段摘要卡整卡可点击直达对应页面与标签（含 Issue #6 统一复查入口）', () => {
   const card = readFileSync(new URL('../src/app/homeroom/action-summary.tsx', import.meta.url), 'utf8')
   assert.match(card, /\/homeroom\/scores\?tab=focus/, '趋势摘要卡须直达成绩页重点关注标签')
   assert.match(card, /\/homeroom\/scores\?tab=duanwei/, '结构摘要卡须直达成绩页段位分布标签')
   assert.match(card, /\/homeroom\/homework\?tab=overview/, '作业摘要卡须直达作业跟进作业管理标签')
-  assert.match(card, /'#weekly-focus'/, '待办摘要卡须直达本页本周关注锚点')
+  assert.match(card, /\/homeroom\/research\?tab=reviews&filter=due/, '待办摘要卡须直达复查页到期未关闭筛选')
   assert.match(card, /hover:border-slate-200 hover:bg-slate-50/, '摘要卡须有整卡悬浮反馈样式（可点击暗示）')
   // 锚点链接用原生 a 同页滚动，页面链接走 next/link
   assert.match(card, /href=\{row\.href\}/, '渲染层须以 row.href 作为跳转目标（契约字段驱动，不得硬编码两套）')

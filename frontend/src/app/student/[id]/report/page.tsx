@@ -23,9 +23,7 @@ import {
   type StudentProfile,
 } from '@/lib/api-v1'
 import {
-  buildTeachingStudentMetricOptions,
-  buildTeachingStudentSeries,
-  compareComparableValues,
+  buildTeachingStudentReportSummary,
   gradeLabelOf,
   NO_GRADE_RANK_INFERENCE_NOTE,
   stableExamKey,
@@ -53,6 +51,8 @@ interface TrendPoint {
   source_domain: string
   rank: number | null
   rank_denominator: number | null
+  rank_rule: string | null
+  population_label: string | null
 }
 
 function num(v: unknown): number | null {
@@ -74,7 +74,18 @@ export default function StudentReportPage() {
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, number | null>>(new Map())
-  const [rankMetaByExam, setRankMetaByExam] = useState<Map<string, { grade: number | null; denominator: number | null; grade_label: string | null }>>(new Map())
+  const [rankMetaByExam, setRankMetaByExam] = useState<
+    Map<
+      string,
+      {
+        grade: number | null
+        denominator: number | null
+        grade_label: string | null
+        population_label: string | null
+        rank_rule: string | null
+      }
+    >
+  >(new Map())
   const [missingCount, setMissingCount] = useState<number | null>(null)
   const [excusedCount, setExcusedCount] = useState<number>(0)
   const [notes, setNotes] = useState<StudentNote[]>([])
@@ -105,12 +116,22 @@ export default function StudentReportPage() {
           new Set((p.subjects ?? []).flatMap((s) => (s.exams ?? []).map((e) => stableExamKey(e)))),
         )
         const [rankRows, hw, ns] = await Promise.all([
-          // R05：逐场教学班名次，与画像页同学年/班级/考试口径；单场失败按「—」不中断报告
+          // R05：逐场教学班名次，与画像页同学年/班级/考试口径；保留每场参照群体与分母供同源可比判定
           Promise.all(
             examNames.map((name) =>
               fetchTeachingStudents(name, scopeQ)
-                .then((r) => [name, r.students ?? [], r.grade ?? null, r.rank_denominator ?? null] as const)
-                .catch(() => [name, [], null, null] as const),
+                .then(
+                  (r) =>
+                    [
+                      name,
+                      r.students ?? [],
+                      r.grade ?? null,
+                      r.rank_denominator ?? null,
+                      r.population_label ?? null,
+                      r.rank_rule ?? null,
+                    ] as const,
+                )
+                .catch(() => [name, [], null, null, null, null] as const),
             ),
           ),
           homeworkStudentEvents(personId, 'teaching', scopeQ).catch(() => null),
@@ -123,14 +144,25 @@ export default function StudentReportPage() {
       .then(({ p, rankRows, hw, ns }) => {
         if (req !== reqRef.current) return
         const rankMap = new Map<string, number | null>()
-        const extraMap = new Map<string, { grade: number | null; denominator: number | null; grade_label: string | null }>()
-        for (const [name, students, grade, denominator] of rankRows) {
+        const extraMap = new Map<
+          string,
+          {
+            grade: number | null
+            denominator: number | null
+            grade_label: string | null
+            population_label: string | null
+            rank_rule: string | null
+          }
+        >()
+        for (const [name, students, grade, denominator, populationLabel, rankRule] of rankRows) {
           rankMap.set(name, students.find((s) => s.person_id === personId)?.rank ?? null)
           const hit = students.find((s) => s.person_id === personId)
           extraMap.set(name, {
             grade,
             denominator: denominator ?? students.filter((s) => s.score != null).length,
             grade_label: hit?.grade_label ?? null,
+            population_label: populationLabel,
+            rank_rule: rankRule,
           })
         }
         setProfile(p)
@@ -170,21 +202,32 @@ export default function StudentReportPage() {
           source_domain: e.source_domain,
           rank: ranks.get(key) ?? ranks.get(e.exam_name) ?? null,
           rank_denominator: extra?.denominator ?? null,
+          rank_rule: extra?.rank_rule ?? null,
+          population_label: extra?.population_label ?? null,
         })
       }
     }
-    points.sort((a, b) => (a.exam_date ?? '').localeCompare(b.exam_date ?? '') || a.exam_name.localeCompare(b.exam_name))
+    points.sort(
+      (a, b) =>
+        (a.exam_date ?? '').localeCompare(b.exam_date ?? '') ||
+        a.exam_name.localeCompare(b.exam_name) ||
+        a.exam_key.localeCompare(b.exam_key),
+    )
     return points
   }, [profile, ranks, rankMetaByExam])
 
-  // A2：同口径可比序列（不混用等级分与原始分，持平标「持平」）
-  const comparableSummary = useMemo(() => {
-    if (trend.length < 2) return null
+  // A2：与学生档案页同源的可比指标与排名汇总（复用 buildTeachingStudentSeries / buildTeachingStudentRankSeries）
+  const reportSummaries = useMemo(() => {
+    const academicYearId = profile?.metadata?.scope?.academic_year_id ?? null
+    const teachingClassId =
+      typeof scopeQ.teaching_class_id === 'number'
+        ? scopeQ.teaching_class_id
+        : (profile?.metadata?.scope?.teaching_class_id ?? null)
     const archiveInputs: TeachingArchiveExamInput[] = trend.map((p) => ({
       examKey: p.exam_key,
       examName: p.exam_name,
       examDate: p.exam_date,
-      academicYearId: profile?.metadata?.scope?.academic_year_id ?? null,
+      academicYearId,
       grade: p.grade,
       subject: p.subject,
       score: p.score,
@@ -193,34 +236,22 @@ export default function StudentReportPage() {
       gradePercentile: p.grade_percentile,
       rank: p.rank,
       rankDenominator: p.rank_denominator,
+      rankRule: p.rank_rule,
+      populationLabel: p.population_label,
       classLabel: null,
       sourceDomain: p.source_domain,
     }))
-    const subjectName = trend[0]?.subject ?? null
-    const grades = Array.from(new Set(trend.map((p) => p.grade).filter((g): g is number => g === 1 || g === 2 || g === 3)))
-    const grade = grades.length === 1 ? grades[0] : null
-    const options = buildTeachingStudentMetricOptions(archiveInputs, { grade, subject: subjectName })
-    const opt = options[0]
-    if (!opt) return null
-    const series = buildTeachingStudentSeries(archiveInputs, opt, {
-      academicYearId: profile?.metadata?.scope?.academic_year_id ?? null,
-      grade,
-      subject: subjectName,
-      referenceGroup: typeof scopeQ.teaching_class_id === 'number' ? `teaching_class:${scopeQ.teaching_class_id}` : 'teaching_class:all',
-      populationLabel: typeof scopeQ.teaching_class_id === 'number' ? '当前教学班' : '全部所教班',
+    return buildTeachingStudentReportSummary(archiveInputs, {
+      academicYearId,
+      subject: trend[0]?.subject ?? null,
+      referenceGroup:
+        teachingClassId != null ? `teaching_class:${teachingClassId}` : 'teaching_class:all',
+      populationLabel: teachingClassId != null ? '当前教学班' : '全部所教班',
     })
-    const validPoints = series.points.filter((pt) => pt.value != null)
-    if (validPoints.length < 2) return null
-    const firstValid = validPoints[0]
-    const lastValid = validPoints[validPoints.length - 1]
-    const delta = compareComparableValues(
-      { value: firstValid.value, comparableKey: firstValid.comparableKey },
-      { value: lastValid.value, comparableKey: lastValid.comparableKey },
-      opt.unit,
-    )
-    if (!delta.comparable) return null
-    return { label: opt.label, fromText: firstValid.displayValue, toText: lastValid.displayValue, delta }
-  }, [trend, profile?.metadata?.scope?.academic_year_id, scopeQ.teaching_class_id])
+  }, [trend, profile?.metadata?.scope?.academic_year_id, profile?.metadata?.scope?.teaching_class_id, scopeQ.teaching_class_id])
+
+  const comparableSummary = reportSummaries.metricSummary
+  const rankSummary = reportSummaries.rankSummary
 
   // R03：班主任工作台指引（不取数、不显示教学域学生）
   if (mode === 'homeroom') {
@@ -263,9 +294,6 @@ export default function StudentReportPage() {
   }
 
   const subject = profile.subjects?.[0]?.subject ?? null
-  const latest = trend[trend.length - 1]
-  // 名次变化对比基准：第一个有名次的考试（首场缺考无名次时从首个有效名次算起）
-  const firstRanked = trend.find((p) => p.rank != null) ?? null
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 bg-white p-6 text-slate-900 print:p-0">
@@ -323,7 +351,7 @@ export default function StudentReportPage() {
           </thead>
           <tbody>
             {trend.map((p, i) => (
-              <tr key={`${p.exam_name}-${i}`} className="border-b border-slate-100">
+              <tr key={`${p.exam_key}-${i}`} className="border-b border-slate-100">
                 <td className="py-1.5">{p.exam_name}</td>
                 <td className="py-1.5 text-right tabular-nums">{scoreText(p.score)}</td>
                 <td className="py-1.5 text-right tabular-nums">
@@ -332,7 +360,16 @@ export default function StudentReportPage() {
                     : DASH}
                 </td>
                 <td className="py-1.5 text-right tabular-nums">
-                  {p.rank != null ? `${String(p.rank)}${p.rank_denominator ? ` / ${p.rank_denominator}` : ''}` : DASH}
+                  {p.rank != null ? (
+                    <>
+                      {`${String(p.rank)}${p.rank_denominator ? ` / ${p.rank_denominator}` : ''}`}
+                      {p.population_label && (
+                        <span className="ml-1 text-[11px] text-slate-400">({p.population_label})</span>
+                      )}
+                    </>
+                  ) : (
+                    DASH
+                  )}
                 </td>
               </tr>
             ))}
@@ -341,22 +378,37 @@ export default function StudentReportPage() {
         {trend.length === 0 && <p className="text-sm text-slate-400">暂无考试记录</p>}
         {comparableSummary && (
           <p className="mt-2 text-sm text-slate-600">
-            同口径{comparableSummary.label}从 {comparableSummary.fromText} 变化到 {comparableSummary.toText}
-            （{comparableSummary.delta.text}）。
+            {comparableSummary.delta.comparable ? (
+              <>
+                同口径{comparableSummary.label}从 {comparableSummary.fromText} 变化到 {comparableSummary.toText}
+                （{comparableSummary.delta.text}）。
+              </>
+            ) : (
+              <>
+                {comparableSummary.label}：{comparableSummary.fromExamName} {comparableSummary.fromText}，
+                {comparableSummary.toExamName} {comparableSummary.toText}
+                （{comparableSummary.delta.reason ?? '口径不一致'}，不计算进退）。
+              </>
+            )}
           </p>
         )}
-        {latest && firstRanked != null && firstRanked.rank != null && latest.rank != null && latest !== firstRanked && (() => {
-          const rankDelta = compareComparableValues(
-            { value: firstRanked.rank },
-            { value: latest.rank },
-            'rank',
-          )
-          return (
-            <p className="mt-1 text-sm text-slate-600">
-              教学班排名从 {String(firstRanked.rank)} 变化到 {String(latest.rank)}（{rankDelta.text}）。
-            </p>
-          )
-        })()}
+        {rankSummary && (
+          <p className="mt-1 text-sm text-slate-600">
+            {rankSummary.delta.comparable ? (
+              <>
+                教学班排名从 {rankSummary.fromText} 变化到 {rankSummary.toText}（{rankSummary.delta.text}）。
+              </>
+            ) : (
+              <>
+                教学班排名：{rankSummary.fromExamName} {rankSummary.fromText}
+                {rankSummary.fromPopulation ? ` · ${rankSummary.fromPopulation}` : ''}；
+                {rankSummary.toExamName} {rankSummary.toText}
+                {rankSummary.toPopulation ? ` · ${rankSummary.toPopulation}` : ''}
+                （{rankSummary.delta.reason ?? '参照群体或年级不一致'}，不计算排名进退）。
+              </>
+            )}
+          </p>
+        )}
         <p className="mt-1 text-[10px] text-slate-400">
           教学班排名按原始分在当前所选教学班范围内计算，{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}。
         </p>

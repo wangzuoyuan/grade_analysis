@@ -277,6 +277,14 @@ export function explainComparableMismatch(
       const labelA = RANK_COLUMN_LABELS[colA] ?? colA
       const labelB = RANK_COLUMN_LABELS[colB] ?? colB
       reasons.push(`排名取值列切换（${labelA} → ${labelB}），参照群体不同`)
+    } else if (refA.includes('::pop=') && refB.includes('::pop=')) {
+      const popA = refA.split('::pop=')[1]
+      const popB = refB.split('::pop=')[1]
+      if (popA !== popB) {
+        reasons.push(`参照群体变化（${popA} → ${popB}）`)
+      } else {
+        reasons.push('参照群体或筛选范围变化')
+      }
     } else {
       reasons.push('参照群体或筛选范围变化')
     }
@@ -1363,7 +1371,7 @@ export function buildTeachingStudentRankSeries(
     const pointGrade = p.grade ?? ctx.grade ?? null
     const pointYear = p.academicYearId ?? ctx.academicYearId ?? null
     const pop = p.populationLabel ?? ctx.populationLabel
-    const refGroup = `${ctx.referenceGroup}|pop=${pop}`
+    const refGroup = `${ctx.referenceGroup}::pop=${pop.replace(/\|/g, '/')}`
     const comparableKey = buildComparableKey({
       academicYearId: pointYear,
       grade: pointGrade,
@@ -1392,6 +1400,149 @@ export function buildTeachingStudentRankSeries(
   })
 
   return buildComparableSeries(option, scopeKey, rawPoints)
+}
+
+export interface TeachingReportEndpointSummary {
+  label: string
+  fromExamName: string
+  toExamName: string
+  fromText: string
+  toText: string
+  fromValue: number
+  toValue: number
+  fromPopulation: string | null
+  toPopulation: string | null
+  fromDenominator: number | null
+  toDenominator: number | null
+  fromComparableKey: string
+  toComparableKey: string
+  delta: ComparableDelta
+}
+
+export interface TeachingStudentReportSummaries {
+  metricSeries: ComparableSeries<TeachingArchiveExamInput> | null
+  rankSeries: ComparableSeries<{ exam: TeachingArchiveExamInput; rankMeta: RankMeta }>
+  metricSummary: TeachingReportEndpointSummary | null
+  rankSummary: TeachingReportEndpointSummary | null
+}
+
+function formatRankWithDenominator(rank: number, denominator: number | null): string {
+  const base = `第 ${Math.round(rank)} 名`
+  return denominator != null && denominator > 0 ? `${base}（${Math.round(rank)} / ${denominator}）` : base
+}
+
+/**
+ * 教学学生打印报告（student/[id]/report）与档案（student/[id]）同源汇总：
+ * 直接复用 buildTeachingStudentSeries 与 buildTeachingStudentRankSeries 生成的
+ * comparableKey 比较首末有效点；群体或年级不一致时保留两边原值与原因，绝不输出进退。
+ */
+export function buildTeachingStudentReportSummary(
+  points: ReadonlyArray<TeachingArchiveExamInput>,
+  ctx: {
+    academicYearId?: number | null
+    grade?: number | null
+    subject?: string | null
+    referenceGroup: string
+    populationLabel: string
+  },
+): TeachingStudentReportSummaries {
+  const subjectName = ctx.subject ?? points[0]?.subject ?? null
+  const knownGrades = Array.from(
+    new Set(
+      points
+        .map((p) => p.grade)
+        .filter((g): g is number => g === 1 || g === 2 || g === 3),
+    ),
+  )
+  const resolvedGrade =
+    ctx.grade === 1 || ctx.grade === 2 || ctx.grade === 3
+      ? ctx.grade
+      : knownGrades.length === 1
+        ? knownGrades[0]
+        : null
+
+  const options = buildTeachingStudentMetricOptions(points, {
+    grade: resolvedGrade,
+    subject: subjectName,
+  })
+  const defaultOpt = options[0] ?? null
+  const metricSeries = defaultOpt
+    ? buildTeachingStudentSeries(points, defaultOpt, {
+        academicYearId: ctx.academicYearId ?? null,
+        grade: resolvedGrade,
+        subject: subjectName,
+        referenceGroup: ctx.referenceGroup,
+        populationLabel: ctx.populationLabel,
+      })
+    : null
+
+  let metricSummary: TeachingReportEndpointSummary | null = null
+  if (metricSeries) {
+    const validMetricPoints = metricSeries.points.filter((pt) => pt.value != null)
+    if (validMetricPoints.length >= 2) {
+      const firstPt = validMetricPoints[0]
+      const lastPt = validMetricPoints[validMetricPoints.length - 1]
+      const delta = compareComparableValues(
+        { value: firstPt.value, comparableKey: firstPt.comparableKey },
+        { value: lastPt.value, comparableKey: lastPt.comparableKey },
+        metricSeries.option.unit,
+      )
+      metricSummary = {
+        label: metricSeries.option.label,
+        fromExamName: firstPt.examName,
+        toExamName: lastPt.examName,
+        fromText: firstPt.displayValue,
+        toText: lastPt.displayValue,
+        fromValue: firstPt.value!,
+        toValue: lastPt.value!,
+        fromPopulation: firstPt.meta.populationLabel ?? null,
+        toPopulation: lastPt.meta.populationLabel ?? null,
+        fromDenominator: firstPt.meta.rankDenominator ?? null,
+        toDenominator: lastPt.meta.rankDenominator ?? null,
+        fromComparableKey: firstPt.comparableKey,
+        toComparableKey: lastPt.comparableKey,
+        delta,
+      }
+    }
+  }
+
+  const rankSeries = buildTeachingStudentRankSeries(points, {
+    academicYearId: ctx.academicYearId ?? null,
+    grade: resolvedGrade,
+    subject: subjectName,
+    referenceGroup: ctx.referenceGroup,
+    populationLabel: ctx.populationLabel,
+  })
+
+  let rankSummary: TeachingReportEndpointSummary | null = null
+  const validRankPoints = rankSeries.points.filter((pt) => pt.value != null)
+  if (validRankPoints.length >= 2) {
+    const firstRank = validRankPoints[0]
+    const lastRank = validRankPoints[validRankPoints.length - 1]
+    const delta = compareComparableValues(
+      { value: firstRank.value, comparableKey: firstRank.comparableKey },
+      { value: lastRank.value, comparableKey: lastRank.comparableKey },
+      'rank',
+    )
+    rankSummary = {
+      label: rankSeries.option.label,
+      fromExamName: firstRank.examName,
+      toExamName: lastRank.examName,
+      fromText: formatRankWithDenominator(firstRank.value!, firstRank.meta.rankMeta.denominator),
+      toText: formatRankWithDenominator(lastRank.value!, lastRank.meta.rankMeta.denominator),
+      fromValue: firstRank.value!,
+      toValue: lastRank.value!,
+      fromPopulation: firstRank.meta.rankMeta.populationLabel ?? null,
+      toPopulation: lastRank.meta.rankMeta.populationLabel ?? null,
+      fromDenominator: firstRank.meta.rankMeta.denominator ?? null,
+      toDenominator: lastRank.meta.rankMeta.denominator ?? null,
+      fromComparableKey: firstRank.comparableKey,
+      toComparableKey: lastRank.comparableKey,
+      delta,
+    }
+  }
+
+  return { metricSeries, rankSeries, metricSummary, rankSummary }
 }
 
 /* ------------------------------------------------------------------ */

@@ -235,9 +235,15 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.match(teachingArchive, /缺指标 \/ 换口径断线说明/)
   assert.doesNotMatch(teachingArchive, /safeNum\(point\.grade_score\) \?\? safeNum\(point\.score\)/, '不得再混用等级分与原始分')
 
-  // 教学打印页：不再混用 grade_score ?? score，且名次持平用共享比较函数
-  assert.match(teachingReport, /compareComparableValues/)
+  // 教学打印页：与档案页同源复用 buildTeachingStudentReportSummary，保留 population_label 且绝不裸比名次
+  assert.match(teachingReport, /buildTeachingStudentReportSummary/)
+  assert.match(teachingReport, /population_label/)
   assert.doesNotMatch(teachingReport, /latest\.grade_score \?\? latest\.score/, '打印页不得混用等级分与原始分')
+  assert.doesNotMatch(
+    teachingReport,
+    /compareComparableValues\(\s*\{\s*value:\s*firstRanked\.rank\s*\}/,
+    '打印页不得绕过 comparableKey 直接比较首末名次',
+  )
 
   // 班主任档案：复用共享比较函数、稳定 exam_key 与图B 名次列切换断线
   assert.match(homeroomProfile, /from '@\/lib\/comparable-series'/)
@@ -373,4 +379,118 @@ test('审核 P1 #2：同名不同事件/不同日期考试不互相覆盖，不�
   assert.equal(legacyMatrix[1].exam_key, 'legacy:月考|2025-10-05')
   assert.equal(legacyMatrix[0].totals['主三门'].score, 240)
   assert.equal(legacyMatrix[1].totals['主三门'].score, 255)
+})
+
+test('二轮审核 P1：教学打印报告与学生档案排名同源（群体切换、年级切换拒算进退；同群体正常进退与持平）', () => {
+  const baseCtx = {
+    academicYearId: 1,
+    subject: '物理',
+    referenceGroup: 'teaching_class:all',
+    populationLabel: '全部所教班',
+  }
+
+  // 1) 复现用例：两场均为高二物理、原始分均 78，群体从「全部所教班（2 个班）」第 20/80 切到「全部所教班（1 个班）」第 10/40
+  const popSwitchInputs = [
+    {
+      examKey: 'event:201',
+      examName: '一模',
+      examDate: '2026-01-10',
+      academicYearId: 1,
+      grade: 2,
+      subject: '物理',
+      score: 78,
+      gradeScore: 58,
+      gradePercentile: null,
+      rank: 20,
+      rankDenominator: 80,
+      populationLabel: '全部所教班（2 个班）',
+      classLabel: '高二6班(物理)',
+      sourceDomain: 'teaching',
+    },
+    {
+      examKey: 'event:202',
+      examName: '二模',
+      examDate: '2026-02-10',
+      academicYearId: 1,
+      grade: 2,
+      subject: '物理',
+      score: 78,
+      gradeScore: 58,
+      gradePercentile: null,
+      rank: 10,
+      rankDenominator: 40,
+      populationLabel: '全部所教班（1 个班）',
+      classLabel: '高二6班(物理)',
+      sourceDomain: 'teaching',
+    },
+  ]
+  const archivePopRank = cmp.buildTeachingStudentRankSeries(popSwitchInputs, { ...baseCtx, grade: 2 })
+  const reportPop = cmp.buildTeachingStudentReportSummary(popSwitchInputs, baseCtx)
+
+  // 档案与打印报告同源判不可比，绝不返回「前进 10 名」
+  assert.equal(archivePopRank.segmentKeys.length, 2)
+  assert.equal(archivePopRank.points[1].adjacentDelta.comparable, false)
+  assert.equal(reportPop.rankSummary.delta.comparable, false)
+  assert.equal(reportPop.rankSummary.delta.value, null)
+  assert.equal(reportPop.rankSummary.delta.direction, null)
+  assert.match(reportPop.rankSummary.delta.reason, /参照群体/)
+  assert.equal(reportPop.rankSummary.fromComparableKey, archivePopRank.points[0].comparableKey)
+  assert.equal(reportPop.rankSummary.toComparableKey, archivePopRank.points[1].comparableKey)
+  assert.equal(reportPop.rankSummary.fromValue, 20)
+  assert.equal(reportPop.rankSummary.toValue, 10)
+  assert.equal(reportPop.rankSummary.fromPopulation, '全部所教班（2 个班）')
+  assert.equal(reportPop.rankSummary.toPopulation, '全部所教班（1 个班）')
+
+  // 2) 年级切换（高一 → 高二）：即使群体标签相同，档案与打印报告同样拒算排名进退
+  const gradeSwitchInputs = [
+    { ...popSwitchInputs[0], grade: 1, populationLabel: '物理1班', rank: 18, rankDenominator: 45 },
+    { ...popSwitchInputs[1], grade: 2, populationLabel: '物理1班', rank: 9, rankDenominator: 45 },
+  ]
+  const archiveGradeRank = cmp.buildTeachingStudentRankSeries(gradeSwitchInputs, { ...baseCtx, grade: null })
+  const reportGrade = cmp.buildTeachingStudentReportSummary(gradeSwitchInputs, baseCtx)
+  assert.equal(archiveGradeRank.segmentKeys.length, 2)
+  assert.equal(archiveGradeRank.points[1].adjacentDelta.comparable, false)
+  assert.equal(reportGrade.rankSummary.delta.comparable, false)
+  assert.equal(reportGrade.rankSummary.delta.value, null)
+  assert.match(reportGrade.rankSummary.delta.reason, /年级变化/)
+  assert.equal(reportGrade.rankSummary.fromComparableKey, archiveGradeRank.points[0].comparableKey)
+  assert.equal(reportGrade.rankSummary.toComparableKey, archiveGradeRank.points[1].comparableKey)
+
+  // 3) 同群体、同年级正常进步、退步与持平
+  const sameImproved = cmp.buildTeachingStudentReportSummary(
+    [
+      { ...popSwitchInputs[0], rank: 20, rankDenominator: 80, populationLabel: '全部所教班（2 个班）' },
+      { ...popSwitchInputs[1], rank: 12, rankDenominator: 79, populationLabel: '全部所教班（2 个班）' },
+    ],
+    baseCtx,
+  )
+  assert.equal(sameImproved.rankSummary.delta.comparable, true)
+  assert.equal(sameImproved.rankSummary.delta.value, -8)
+  assert.equal(sameImproved.rankSummary.delta.direction, 'improved')
+  assert.equal(sameImproved.rankSummary.delta.text, '前进 8 名')
+
+  const sameDeclined = cmp.buildTeachingStudentReportSummary(
+    [
+      { ...popSwitchInputs[0], rank: 12, rankDenominator: 80, populationLabel: '全部所教班（2 个班）' },
+      { ...popSwitchInputs[1], rank: 18, rankDenominator: 80, populationLabel: '全部所教班（2 个班）' },
+    ],
+    baseCtx,
+  )
+  assert.equal(sameDeclined.rankSummary.delta.comparable, true)
+  assert.equal(sameDeclined.rankSummary.delta.value, 6)
+  assert.equal(sameDeclined.rankSummary.delta.direction, 'declined')
+  assert.equal(sameDeclined.rankSummary.delta.text, '后退 6 名')
+
+  const sameFlat = cmp.buildTeachingStudentReportSummary(
+    [
+      { ...popSwitchInputs[0], rank: 15, rankDenominator: 80, populationLabel: '全部所教班（2 个班）' },
+      { ...popSwitchInputs[1], rank: 15, rankDenominator: 80, populationLabel: '全部所教班（2 个班）' },
+    ],
+    baseCtx,
+  )
+  assert.equal(sameFlat.rankSummary.delta.comparable, true)
+  assert.equal(sameFlat.rankSummary.delta.value, 0)
+  assert.equal(sameFlat.rankSummary.delta.direction, 'flat')
+  assert.equal(sameFlat.rankSummary.delta.directionLabel, '持平')
+  assert.equal(sameFlat.rankSummary.delta.text, '持平')
 })

@@ -6,9 +6,9 @@
 - 摘要同源：priority/types/sections 全部由 B1 class_features + B2
   classify_student 派生（与单生 features/types 端点逐字段一致），本模块
   断言理由中的数字 = B1 端点输出值（不另算第二口径）；
-- follow_ups 只读既有字段：open_n = Σ B1 每生 open_follow_ups；
-  due_this_week = 未关闭跟进中档案日期落在「本周」（as_of-6 天起、含当日，
-  沿用 analysis.py weekly-focus 约定）的条数，已关闭不计、绝不依赖 C4 新列；
+- follow_ups 统一查询（#6）：兼容仅旧文本提醒、仅结构化干预与两者并存，
+  按记录 ID 去重并输出普通提醒/干预/子目标/实际人数计数单位；未设 review_date
+  的空日期记录归入 undated_n，不再回落档案日期冒充到期；
 - 缺失纪律：数据不足且无作业风险的学生不进优先关注（不凑数）；教学域
   无总分/名次 → 结构计数如实为 0；T8 无作业无档案 → 全零空态；
 - 服务层学年错配 422；显式未知学年 404。
@@ -274,9 +274,18 @@ def test_action_summary_sections(client, p2c2_seed):
     }
     # 作业：庚/午/未 三人命中作业风险型（B2 判定）；缺交合计 3+4+3
     assert sections["homework"] == {"risk_n": 3, "missing_30d_total": 10, "stats_excluded_n": 0}
-    # 待办：未关闭 庚1+午1+未1=3；本周(今日-6起含当日) 午(d0)+未(d2)=2，
-    # 庚(d20) 出窗、已关闭两条不计
-    assert sections["follow_ups"] == {"open_n": 3, "due_this_week": 2}
+    # 待办：未关闭 庚1+午1+未1=3（均为仅旧文本且未设 review_date 的空日期提醒，
+    # 绝不回落档案日期伪造到期），已关闭两条计入 closed_n=2
+    follow = sections["follow_ups"]
+    assert follow["open_n"] == 3
+    assert follow["closed_n"] == 2
+    assert follow["total_n"] == 5
+    assert follow["due_n"] == 0
+    assert follow["undated_n"] == 3
+    assert follow["due_this_week"] == 0
+    assert follow["units"]["reminders"]["open_n"] == 3
+    assert follow["units"]["interventions"]["open_n"] == 0
+    assert follow["units"]["persons"]["open_n"] == 3
 
 
 def test_action_summary_homogeneous_with_b1_b2(client, p2c2_seed):
@@ -333,7 +342,13 @@ def test_teaching_domain_summary(client, p2c2_seed):
         "missing_reason": "teaching_no_total",
     }
     assert body["sections"]["homework"] == {"risk_n": 1, "missing_30d_total": 2, "stats_excluded_n": 0}
-    assert body["sections"]["follow_ups"] == {"open_n": 1, "due_this_week": 1}
+    t_follow = body["sections"]["follow_ups"]
+    assert t_follow["open_n"] == 1
+    assert t_follow["undated_n"] == 1
+    assert t_follow["due_n"] == 0
+    assert t_follow["due_this_week"] == 0
+    assert t_follow["units"]["reminders"]["open_n"] == 1
+    assert t_follow["units"]["persons"]["open_n"] == 1
 
     persons = body["priority_persons"]
     assert [p["person_id"] for p in persons] == [s.jia_t_id]
@@ -351,14 +366,23 @@ def test_teaching_empty_scope_all_zero(client, p2c2_seed):
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["priority_persons"] == []
-    assert body["sections"] == {
-        "trend_changes": {"improving_n": 0, "declining_n": 0,
-                          "status": "not_computable", "missing_reason": "teaching_no_total"},
-        "structure": {"band_counts": {"high_score": 0, "critical": 0, "weak": 0},
-                      "status": "not_computable", "missing_reason": "teaching_no_total"},
-        "homework": {"risk_n": 0, "missing_30d_total": 0, "stats_excluded_n": 0},
-        "follow_ups": {"open_n": 0, "due_this_week": 0},
+    assert body["sections"]["trend_changes"] == {
+        "improving_n": 0, "declining_n": 0,
+        "status": "not_computable", "missing_reason": "teaching_no_total",
     }
+    assert body["sections"]["structure"] == {
+        "band_counts": {"high_score": 0, "critical": 0, "weak": 0},
+        "status": "not_computable", "missing_reason": "teaching_no_total",
+    }
+    assert body["sections"]["homework"] == {
+        "risk_n": 0, "missing_30d_total": 0, "stats_excluded_n": 0,
+    }
+    empty_follow = body["sections"]["follow_ups"]
+    assert empty_follow["total_n"] == 0
+    assert empty_follow["open_n"] == 0
+    assert empty_follow["due_n"] == 0
+    assert empty_follow["due_this_week"] == 0
+    assert empty_follow["units"]["persons"]["open_n"] == 0
 
 
 def test_scope_guards(client, p2c2_seed):

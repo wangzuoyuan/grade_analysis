@@ -22,7 +22,7 @@ from app.diagnosis.research import (
     _check_year, _metric_options, _metric_change_of, _intervention_notes,
     LIMITATIONS_RETROSPECTIVE,
 )
-from app.diagnosis.interventions import target_items
+from app.diagnosis.interventions import query_follow_ups, target_items
 from app.diagnosis.review import metric_meta_or_422, unit_of_metric, metric_points, review_contrast
 from app.diagnosis.types import classify_student
 
@@ -291,35 +291,20 @@ def focus_outcome(db, ctx, cohort, from_exam, to_exam, metric):
             "limitations": [LIMITATIONS_RETROSPECTIVE, "名单来自当前名册；历史转出学生不属于本次类型回看。"]}
 
 
-def follow_ups(db, ctx):
-    notes = _intervention_notes(db, ctx)
-    names = q.names_for(db, [n.person_id for n in notes])
-    options = {m["value"]: m["label"] for m in _metric_options(db, ctx)}
-    members = set(ctx.member_person_ids)
-    records = []
-    for note in notes:
-        if note.person_id not in members:
-            # 历史成员保留记录，但 C4 不在当前范围不可跨名册读成绩。
-            contrast = {"status": "pending", "reason": "transferred_out", "note": "已离班，本页不跨当前名册读取后续成绩"}
-        else:
-            try:
-                contrast = review_contrast(db, ctx, note)
-            except InvalidScopeParam:
-                contrast = {"status": "pending", "reason": "unsupported_metric", "note": "目标指标不适用于当前学段，请在学生档案核对"}
-        closed = note.status != "open"
-        due = bool(note.review_date and note.review_date <= ctx.as_of)
-        records.append({"id": note.id, "person_id": note.person_id, "name": names.get(note.person_id),
-                        "in_current_roster": note.person_id in members, "problem": note.problem, "measures": note.measures,
-                        "subject": note.subject_scope, "start_date": (note.start_date or note.date).isoformat(),
-                        "review_date": note.review_date.isoformat() if note.review_date else None,
-                        "record_status": note.status, "due": due, "metric": note.target_metric,
-                        "targets": target_items(note),
-                        "target_summary": contrast.get("target_summary"),
-                        "metric_label": options.get(note.target_metric, "未设定或不适用的目标指标"), "contrast": contrast,
-                        "priority": 3 if closed else 0 if due else 1 if contrast["status"] == "ready" else 2})
-    records.sort(key=lambda r: (r["priority"], r["review_date"] or "9999", r["id"]))
-    return {"calc_version": CALC_VERSION, "as_of": ctx.as_of.isoformat(), "records": records,
-            "summary": {"total_n": len(records), "due_n": sum(r["due"] and r["record_status"] == "open" for r in records),
-                        "ready_n": sum(r["contrast"]["status"] == "ready" and r["record_status"] == "open" for r in records),
-                        "pending_n": sum(r["contrast"]["status"] == "pending" and r["record_status"] == "open" for r in records)},
-            "limitations": [LIMITATIONS_RETROSPECTIVE]}
+def follow_ups(db, ctx, *, filter_key: str = "all", kind: str = "all", as_of=None):
+    """统一跟进与到期复查列表（与行动首页共用 interventions.query_follow_ups）。"""
+    unified = query_follow_ups(db, ctx, as_of=as_of, filter_key=filter_key, kind=kind)
+    return {
+        "calc_version": CALC_VERSION,
+        "as_of": unified["as_of"],
+        "timezone": unified["timezone"],
+        "active_filter": unified["active_filter"],
+        "active_kind": unified["active_kind"],
+        "matched_n": unified["matched_n"],
+        "records": unified["records"],
+        "summary": unified["summary"],
+        "counts": unified["counts"],
+        "units": unified["units"],
+        "date_windows": unified["date_windows"],
+        "limitations": [LIMITATIONS_RETROSPECTIVE],
+    }

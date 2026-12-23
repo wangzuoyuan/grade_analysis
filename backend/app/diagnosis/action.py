@@ -45,15 +45,16 @@ structure / homework / follow_ups）。
 本模块输出不构成因果判断，也不预测成绩（作业风险=已观察异常的描述）。
 """
 
-from datetime import date, timedelta
+from datetime import date
 from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
-from app.core.context import WorkspaceContext
+from app.core.context import WorkspaceContext, today_in_timezone
 from app.core.errors import InvalidScopeParam
 from app.diagnosis import thresholds as th
 from app.diagnosis.features import class_features
+from app.diagnosis.interventions import query_follow_ups
 from app.diagnosis.types import classify_student
 
 # 本波口径版本（契约 p2-contracts.md 开头：「本波版本号 p2-v1」）
@@ -106,6 +107,12 @@ def _as_context(scope) -> WorkspaceContext:
         return scope
     if isinstance(scope, dict):
         as_of = scope.get("as_of")
+        if isinstance(as_of, str):
+            resolved_as_of = date.fromisoformat(as_of)
+        elif isinstance(as_of, date):
+            resolved_as_of = as_of
+        else:
+            resolved_as_of = today_in_timezone()
         return WorkspaceContext(
             teacher_id=int(scope.get("teacher_id") or 0),
             mode=scope["mode"],
@@ -116,7 +123,7 @@ def _as_context(scope) -> WorkspaceContext:
             link_id=scope.get("link_id"),
             link_version=scope.get("link_version"),
             member_person_ids=tuple(scope.get("member_person_ids") or ()),
-            as_of=date.fromisoformat(as_of) if isinstance(as_of, str) else date.today(),
+            as_of=resolved_as_of,
         )
     raise InvalidScopeParam(
         "scope must be a WorkspaceContext or a resolved scope snapshot dict",
@@ -313,52 +320,19 @@ def _homework(cls: dict, excluded_ids: set) -> dict:
 
 
 def _follow_ups(db: Session, ctx: WorkspaceContext, cls: dict, as_of: date) -> dict:
-    """待办摘要（只读既有 follow_up/review_date 字段）。
+    """待办摘要（与复查列表共用 interventions.query_follow_ups 唯一查询）。
 
-    - open_n：未关闭跟进总数 = Σ B1 每生 teacher_attention.open_follow_ups
-      （B1 已实现域内 + 系统辅助行排除的唯一口径，此处只做加总）；
-    - due_this_week：未关闭跟进中「计划复查日」落在「本周」（as_of-6 天起、
-      含当日，沿用 analysis.py weekly-focus 约定）的条数——到期日取
-      review_date，未填复查日的旧跟进回落档案日期（同一批 ws_student_note
-      行，同 _human_notes_filter 纪律）。
+    统一兼容仅旧文本提醒、仅结构化干预与两者并存，按记录 ID 去重，
+    保留子目标状态与实际人数单位，并按统一日期边界区分已逾期、今天、
+    未来 7 天（过去 7 天到期只作独立回顾计数，绝不重复合计）。
     """
-    open_n = 0
-    for row in cls.get("students") or []:
-        features = row.get("features")
-        if not isinstance(features, dict):
-            continue
-        open_follow_ups = (
-            ((features.get("indicators") or {}).get("teacher_attention")) or {}
-        ).get("open_follow_ups")
-        if open_follow_ups is not None:
-            open_n += int(open_follow_ups)
-
-    from sqlalchemy import func
-
-    from app.api.students_mgmt import _human_notes_filter
-    from app.db.workspace_models import WsStudentNote
-
-    member_ids = list(ctx.member_person_ids)
-    due_this_week = 0
-    if member_ids:
-        week_start = as_of - timedelta(days=DUE_THIS_WEEK_DAYS - 1)
-        due_date = func.coalesce(WsStudentNote.review_date, WsStudentNote.date)
-        rows = (
-            db.query(WsStudentNote.date)
-            .filter(
-                WsStudentNote.data_domain == ctx.data_domain,
-                WsStudentNote.person_id.in_(member_ids),
-                WsStudentNote.follow_up.isnot(None),
-                WsStudentNote.follow_up != "",
-                WsStudentNote.follow_up_done == 0,
-                due_date >= week_start,
-                due_date <= as_of,
-                _human_notes_filter(),
-            )
-            .all()
-        )
-        due_this_week = len(rows)
-    return {"open_n": open_n, "due_this_week": due_this_week}
+    del cls  # 计数完全由统一查询生成，避免首页与复查页出现第二口径
+    unified = query_follow_ups(db, ctx, as_of=as_of)
+    return {
+        **unified["counts"],
+        "units": unified["units"],
+        "date_windows": unified["date_windows"],
+    }
 
 
 # ────────────────────────── 服务入口 ──────────────────────────
