@@ -346,8 +346,9 @@ def _resolve_metric(db: Session, ctx: WorkspaceContext, metric: str) -> dict:
 
 
 def _y_by_person(db, ctx: WorkspaceContext, exam_name: str, roster: List[int], meta: dict) -> Dict[int, float]:
-    """Y = metric 对应的分数（该场考试；缺考/缺列不转 0、不进样本）。
-    经 readable_facts（F09 统一可读事实）取数，绝不自建投影。"""
+    """Y = metric 对应的分数（该场考试；缺考/非法原始分/缺列不转 0、不进样本）。
+    经 readable_facts（F09 统一可读事实）与 A1 有效性函数取数，屏蔽缺考残留值。"""
+    from app.analysis import validity as val
     from app.api import _queries as q
 
     kind = meta["kind"]
@@ -356,18 +357,19 @@ def _y_by_person(db, ctx: WorkspaceContext, exam_name: str, roster: List[int], m
     values: Dict[int, float] = {}
     for entry in entries:
         fact = entry.fact
+        fv = val.evaluate_fact_validity(fact, subject=fact.subject, total_type=fact.total_type)
+        if not fv.is_valid:
+            continue  # A1：缺考/非法原始分行残留等级分/原始分不进相关性样本
         value = None
         if kind == "total_rank":
-            if fact.total_type == key and fact.score is not None:
-                value = float(fact.score)
+            if fact.total_type == key and fv.score is not None:
+                value = float(fv.score)
         elif kind == "subject_grade_score":
-            if fact.total_type is None and fact.subject == key:
-                grade_score = getattr(fact, "grade_score", None)
-                if grade_score is not None:
-                    value = float(grade_score)
+            if fact.total_type is None and fact.subject == key and fv.grade_score is not None:
+                value = float(fv.grade_score)
         else:  # subject_percentile / subject_score（teaching 钉住任教学科）
-            if fact.total_type is None and fact.subject == key and fact.score is not None:
-                value = float(fact.score)
+            if fact.total_type is None and fact.subject == key and fv.score is not None:
+                value = float(fv.score)
         if value is not None:
             # 同一人同一口径多行（历史冲突保留行）取先到值：readable_facts
             # 已按域内优先消解，此处仅防御性去重
@@ -377,8 +379,8 @@ def _y_by_person(db, ctx: WorkspaceContext, exam_name: str, roster: List[int], m
 
 def _main3_rank_by_person(db, ctx: WorkspaceContext, exam_name: str, roster: List[int]) -> Dict[int, int]:
     """该场考试主三门名次（段位分层用；与 B1 current_level 同源：
-    resolve_year_rank + 主三门总分行）。名次不可得的学生不落段。
-    2026-10-24 起名次按学籍代码选列。"""
+    A1 有效性函数 + resolve_year_rank + 主三门总分行）。缺考残留名次绝不取用。"""
+    from app.analysis import validity as val
     from app.api import _queries as q
     from app.api.homework import DEFAULT_TOTAL_TYPE
     from app.db.workspace_models import WsStudentIdentity
@@ -394,11 +396,11 @@ def _main3_rank_by_person(db, ctx: WorkspaceContext, exam_name: str, roster: Lis
         fact = entry.fact
         if fact.total_type != DEFAULT_TOTAL_TYPE:
             continue
-        rank = defs.resolve_year_rank(
-            fact.xueji_rank, fact.grade_rank, xueji_map.get(entry.person_id)
+        fv = val.evaluate_fact_validity(
+            fact, xueji=xueji_map.get(entry.person_id), total_type=DEFAULT_TOTAL_TYPE
         )
-        if rank is not None:
-            ranks.setdefault(entry.person_id, rank)
+        if fv.is_valid and fv.year_rank is not None:
+            ranks.setdefault(entry.person_id, fv.year_rank)
     return ranks
 
 

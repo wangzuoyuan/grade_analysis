@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.analysis import definitions as defs
+from app.analysis import validity as val
 from app.api import _queries as q
 from app.core.context import WorkspaceContext
 from app.core.errors import InvalidScopeParam
@@ -151,33 +152,35 @@ def metric_points(
 def _metric_value_of(
     bucket: dict, source: str, key: str, xueji: Optional[int] = None
 ) -> Tuple[Optional[float], Optional[str]]:
-    """单场分组事实 → (指标值, 缺失原因)。共享定义解析，绝不另算。
-    缺考纪律：score=NULL 的行（登记缺考）指标值一律不可得——行内残留的
-    名次/百分位/等级分绝不冒成绩（reason="absent"）。"""
+    """单场分组事实 → (指标值, 缺失原因)。统一走 A1 有效性函数，绝不另算。
+    缺考/非法原始分行：名次/百分位/等级分一律屏蔽为 None。"""
     if source == "total":
         fact = bucket["totals"].get(key)
         if fact is None:
             return None, "no_total_row"
-        if fact.score is None:
+        fv = val.evaluate_fact_validity(fact, xueji=xueji, total_type=key)
+        if fv.status == val.STATUS_INVALID_SCORE:
+            return None, val.STATUS_INVALID_SCORE
+        if not fv.is_valid:
             return None, "absent"
-        rank = defs.resolve_year_rank(fact.xueji_rank, fact.grade_rank, xueji)
-        if rank is None:
+        if fv.year_rank is None:
             return None, "rank_missing"
-        return float(rank), None
+        return float(fv.year_rank), None
     fact = bucket["subjects"].get(key)
     if fact is None:
         return None, "no_subject_row"
-    if fact.score is None:
+    fv = val.evaluate_fact_validity(fact, xueji=xueji, subject=key)
+    if fv.status == val.STATUS_INVALID_SCORE:
+        return None, val.STATUS_INVALID_SCORE
+    if not fv.is_valid:
         return None, "absent"
     if source == "subject_grade":
-        grade_score = getattr(fact, "grade_score", None)
-        if grade_score is None:
+        if fv.grade_score is None:
             return None, "grade_score_missing"
-        return float(grade_score), None
-    percentile = defs.normalized_percentile(fact.grade_percentile)
-    if percentile is None:
+        return float(fv.grade_score), None
+    if fv.grade_percentile is None:
         return None, "percentile_missing"
-    return float(percentile), None
+    return float(fv.grade_percentile), None
 
 
 def capture_baseline(

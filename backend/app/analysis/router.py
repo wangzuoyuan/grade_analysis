@@ -216,7 +216,7 @@ async def get_band_trend(grade: int, class_num: Optional[int] = None):
     """某年级历次考试的三段（高分/临界/薄弱）人数趋势。
     class_num 为空时统计全年级；按当前 band_config 分段，改阈值后趋势同步变化。"""
     from app.db.models import SessionLocal, Exam, TotalScore, SubjectScore
-    from app.analysis.definitions import band_flags, resolve_year_rank
+    from app.analysis.definitions import band_flags, evaluate_fact_validity
     from app.analysis.config import get_band_config
 
     db = SessionLocal()
@@ -263,8 +263,11 @@ async def get_band_trend(grade: int, class_num: Optional[int] = None):
             for t in totals:
                 if allowed is not None and t.student_id not in allowed:
                     continue
-                # 共享口径：学籍名次优先、其次年级名次；缺名次不落段
-                rank = resolve_year_rank(t.xueji_rank, t.grade_rank)
+                # A1 统一口径：缺考/非法总分行屏蔽残留名次，不落段
+                fv = evaluate_fact_validity(t, total_type="主三门")
+                if not fv.is_valid:
+                    continue
+                rank = fv.year_rank
                 flags = band_flags(rank, cfg)
                 high += 1 if flags["high_score"] else 0
                 crit += 1 if flags["critical"] else 0
@@ -363,6 +366,7 @@ async def get_exam(exam_id: int):
 
     from app.analysis.definitions import (
         band_flags,
+        evaluate_fact_validity,
         rank_bucket_start,
         resolve_year_rank,
     )
@@ -407,9 +411,10 @@ async def get_exam(exam_id: int):
             class_counter_by_student[row.student_id][row.class_num] += 1
         if row.xueji is not None:
             student["xueji"] = row.xueji
-        student["subject_scores"][row.subject] = row.raw_score
-        student["subject_grade_scores"][row.subject] = row.grade_score
-        student["subject_percentiles"][row.subject] = row.grade_percentile
+        sfv = evaluate_fact_validity(row, subject=row.subject)
+        student["subject_scores"][row.subject] = sfv.score
+        student["subject_grade_scores"][row.subject] = sfv.grade_score
+        student["subject_percentiles"][row.subject] = sfv.grade_percentile
 
     for student_id, counter in class_counter_by_student.items():
         if counter:
@@ -432,8 +437,9 @@ async def get_exam(exam_id: int):
                 "grade_rank": None,
             },
         )
-        student["total_score"] = total.total_score
-        student["grade_rank"] = resolve_year_rank(total.xueji_rank, total.grade_rank)
+        tfv = evaluate_fact_validity(total, total_type=total.total_type)
+        student["total_score"] = tfv.score
+        student["grade_rank"] = tfv.year_rank
 
     teacher = db.query(Teacher).first()
     target_class = None
@@ -467,16 +473,17 @@ async def get_exam(exam_id: int):
                 "grade_rank": None,
             },
         )
+        tfv = evaluate_fact_validity(total, total_type=total.total_type)
         student["total_scores"][total.total_type] = {
-            "score": total.total_score,
-            "rank": resolve_year_rank(total.xueji_rank, total.grade_rank),
-            "percentile": total.grade_percentile,
-            "xueji_rank": total.xueji_rank,
-            "grade_rank": total.grade_rank,
+            "score": tfv.score,
+            "rank": tfv.year_rank,
+            "percentile": tfv.grade_percentile,
+            "xueji_rank": tfv.xueji_rank,
+            "grade_rank": tfv.grade_rank,
         }
         if total.total_type == "主三门":
-            student["total_score"] = total.total_score
-            student["grade_rank"] = resolve_year_rank(total.xueji_rank, total.grade_rank)
+            student["total_score"] = tfv.score
+            student["grade_rank"] = tfv.year_rank
 
     stat_totals = [t for t in main_totals if t.student_id in stat_student_ids]
     stat_totals_by_type = defaultdict(list)
@@ -485,12 +492,9 @@ async def get_exam(exam_id: int):
             stat_totals_by_type[total.total_type].append(total)
 
     def summarize_totals(rows):
-        scores = [t.total_score for t in rows if t.total_score is not None]
-        ranks = [
-            rank
-            for rank in (resolve_year_rank(t.xueji_rank, t.grade_rank) for t in rows)
-            if rank is not None
-        ]
+        fvs = [evaluate_fact_validity(t, total_type=t.total_type) for t in rows]
+        scores = [fv.score for fv in fvs if fv.is_valid and fv.score is not None]
+        ranks = [fv.year_rank for fv in fvs if fv.is_valid and fv.year_rank is not None]
         return {
             "count": len(scores),
             "avg": round(sum(scores) / len(scores), 1) if scores else None,
@@ -505,12 +509,9 @@ async def get_exam(exam_id: int):
         for total_type, rows in sorted(stat_totals_by_type.items())
     }
     main_summary = summarize_totals(stat_totals)
-    valid_scores = [t.total_score for t in stat_totals if t.total_score is not None]
-    valid_ranks = [
-        rank
-        for rank in (resolve_year_rank(t.xueji_rank, t.grade_rank) for t in stat_totals)
-        if rank is not None
-    ]
+    stat_fvs = [evaluate_fact_validity(t, total_type=t.total_type) for t in stat_totals]
+    valid_scores = [fv.score for fv in stat_fvs if fv.is_valid and fv.score is not None]
+    valid_ranks = [fv.year_rank for fv in stat_fvs if fv.is_valid and fv.year_rank is not None]
     avg_score = sum(valid_scores) / len(valid_scores) if valid_scores else None
 
     from app.analysis.config import get_band_config
@@ -526,8 +527,9 @@ async def get_exam(exam_id: int):
         class_num = student.get("class_num")
         if class_num is None:
             continue
-        # 共享口径：学籍名次优先、其次年级名次；缺名次不落段
-        rank = resolve_year_rank(total.xueji_rank, total.grade_rank)
+        # 共享口径：A1 缺考/非法原始分不落段
+        tfv = evaluate_fact_validity(total, total_type=total.total_type)
+        rank = tfv.year_rank if tfv.is_valid else None
         flags = band_flags(rank, band_cfg)
         bands = rank_bands_by_class[(total.total_type, class_num)]
         bands["high_score"] += 1 if flags["high_score"] else 0
@@ -565,12 +567,12 @@ async def get_exam(exam_id: int):
     ).all()
     max_rank = max(
         (
-            rank
-            for rank in (
-                resolve_year_rank(row.xueji_rank, row.grade_rank)
+            fv.year_rank
+            for fv in (
+                evaluate_fact_validity(row, total_type=row.total_type)
                 for row in distribution_rows
             )
-            if rank is not None
+            if fv.is_valid and fv.year_rank is not None
         ),
         default=0,
     )
@@ -583,8 +585,9 @@ async def get_exam(exam_id: int):
         item["band"]: item for item in rank_distribution
     }
     for row in distribution_rows:
-        # 共享口径：学籍名次优先、其次年级名次；40 名一档起点由共享定义给出
-        rank = resolve_year_rank(row.xueji_rank, row.grade_rank)
+        # 共享口径：A1 缺考/非法原始分残留名次不进名次分布
+        fv = evaluate_fact_validity(row, total_type=row.total_type)
+        rank = fv.year_rank if fv.is_valid else None
         if rank is None:
             continue
         start = rank_bucket_start(rank)
@@ -637,6 +640,7 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
     from app.db.models import SessionLocal, TotalScore, SubjectScore
     from app.analysis.definitions import (
         band_issues,
+        evaluate_fact_validity,
         resolve_year_rank,
         subject_weakness_subjects,
     )
@@ -666,8 +670,11 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
 
     for t in all_totals:
         student_id = t.student_id
-        # P0-A1 共享口径：名次不可得 → None（不落段），绝不用哨兵名次冒充
-        rank = resolve_year_rank(t.xueji_rank, t.grade_rank)
+        # P0-A1 + A1 共享口径：缺考/非法原始分残留名次与百分位一律屏蔽
+        tfv = evaluate_fact_validity(t, total_type="主三门")
+        if not tfv.is_valid:
+            continue
+        rank = tfv.year_rank
 
         # 获取该生各科成绩用于偏科检测
         subject_scores = db.query(SubjectScore).filter(
@@ -689,10 +696,15 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
         # 临界段/薄弱段（用户可自定义；名次不可得 → 不落段）
         issues = band_issues(rank, band_cfg)
 
-        # 严重偏科检测（共享口径：单科百分位 vs 主三门百分位差>=0.20）
+        # 严重偏科检测（共享口径：单科百分位 vs 主三门百分位差>=0.20，屏蔽缺考残留百分位）
+        valid_subj_pcts = []
+        for s in subject_scores:
+            sfv = evaluate_fact_validity(s, subject=s.subject)
+            if sfv.is_valid and sfv.grade_percentile is not None:
+                valid_subj_pcts.append((s.subject, sfv.grade_percentile))
         weak_subjects = subject_weakness_subjects(
-            [(s.subject, s.grade_percentile) for s in subject_scores],
-            t.grade_percentile,
+            valid_subj_pcts,
+            tfv.grade_percentile,
         )
         issues.extend(f"严重偏科({subject})" for subject in weak_subjects)
 
@@ -702,7 +714,7 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
                 "name": name,
                 "class_num": class_num_value,
                 "xueji_rank": rank,
-                "total_score": t.total_score,
+                "total_score": tfv.score,
                 "issues": issues,
             })
 
@@ -949,73 +961,47 @@ async def get_student(student_id: str):
             e = exam_map.get(exam_id)
             return getattr(e, attr) if e is not None else fallback
 
-        main_total_trend = [{
-            "exam_id": t.exam_id,
-            "exam_name": _exam_attr(t.exam_id, "name", str(t.exam_id) if t.exam_id else ""),
-            "exam_date": _exam_attr(t.exam_id, "exam_date"),
-            "grade": _exam_attr(t.exam_id, "grade"),
-            "total_score": t.total_score,
-            "xueji_rank": t.xueji_rank,
-            "grade_percentile": t.grade_percentile,
-            "class_rank": class_rank_by_exam.get(t.exam_id),
-            "imported": False,
-        } for t in main_totals_sorted]
+        from app.analysis.validity import evaluate_fact_validity as _eval_fv
 
-        five_trend = [{
-            "exam_id": t.exam_id,
-            "exam_name": _exam_attr(t.exam_id, "name", str(t.exam_id) if t.exam_id else ""),
-            "exam_date": _exam_attr(t.exam_id, "exam_date"),
-            "grade": _exam_attr(t.exam_id, "grade"),
-            "total_score": t.total_score,
-            "xueji_rank": t.xueji_rank,
-            "grade_percentile": t.grade_percentile,
-            "imported": False,
-        } for t in five_totals_sorted]
+        def _total_point(t, *, include_class_rank: bool = False):
+            fv = _eval_fv(t, total_type=t.total_type)
+            point = {
+                "exam_id": t.exam_id,
+                "exam_name": _exam_attr(t.exam_id, "name", str(t.exam_id) if t.exam_id else ""),
+                "exam_date": _exam_attr(t.exam_id, "exam_date"),
+                "grade": _exam_attr(t.exam_id, "grade"),
+                "total_score": fv.score,
+                "xueji_rank": fv.xueji_rank,
+                "grade_percentile": fv.grade_percentile,
+                "imported": False,
+            }
+            if include_class_rank:
+                point["class_rank"] = class_rank_by_exam.get(t.exam_id) if fv.is_valid else None
+            return point
 
-        nine_trend = [{
-            "exam_id": t.exam_id,
-            "exam_name": _exam_attr(t.exam_id, "name", str(t.exam_id) if t.exam_id else ""),
-            "exam_date": _exam_attr(t.exam_id, "exam_date"),
-            "grade": _exam_attr(t.exam_id, "grade"),
-            "total_score": t.total_score,
-            "xueji_rank": t.xueji_rank,
-            "grade_percentile": t.grade_percentile,
-            "imported": False,
-        } for t in nine_totals_sorted]
+        main_total_trend = [_total_point(t, include_class_rank=True) for t in main_totals_sorted]
+        five_trend = [_total_point(t) for t in five_totals_sorted]
+        nine_trend = [_total_point(t) for t in nine_totals_sorted]
 
-        subject_trend = [{
-            "exam_id": s.exam_id,
-            "exam_name": _exam_attr(s.exam_id, "name", str(s.exam_id) if s.exam_id else ""),
-            "exam_date": _exam_attr(s.exam_id, "exam_date"),
-            "grade": _exam_attr(s.exam_id, "grade"),
-            "subject": s.subject,
-            "raw_score": s.raw_score,
-            "grade_score": s.grade_score,
-            "grade_percentile": s.grade_percentile,
-            "imported": False,
-        } for s in subject_scores_with_score]
+        subject_trend = []
+        for s in subject_scores_with_score:
+            sfv = _eval_fv(s, subject=s.subject)
+            if not sfv.is_valid:
+                continue
+            subject_trend.append({
+                "exam_id": s.exam_id,
+                "exam_name": _exam_attr(s.exam_id, "name", str(s.exam_id) if s.exam_id else ""),
+                "exam_date": _exam_attr(s.exam_id, "exam_date"),
+                "grade": _exam_attr(s.exam_id, "grade"),
+                "subject": s.subject,
+                "raw_score": sfv.score,
+                "grade_score": sfv.grade_score,
+                "grade_percentile": sfv.grade_percentile,
+                "imported": False,
+            })
 
-        plus3_trend = [{
-            "exam_id": t.exam_id,
-            "exam_name": _exam_attr(t.exam_id, "name", str(t.exam_id) if t.exam_id else ""),
-            "exam_date": _exam_attr(t.exam_id, "exam_date"),
-            "grade": _exam_attr(t.exam_id, "grade"),
-            "total_score": t.total_score,
-            "xueji_rank": t.xueji_rank,
-            "grade_percentile": t.grade_percentile,
-            "imported": False,
-        } for t in plus3_totals_sorted]
-
-        san3_trend = [{
-            "exam_id": t.exam_id,
-            "exam_name": _exam_attr(t.exam_id, "name", str(t.exam_id) if t.exam_id else ""),
-            "exam_date": _exam_attr(t.exam_id, "exam_date"),
-            "grade": _exam_attr(t.exam_id, "grade"),
-            "total_score": t.total_score,
-            "xueji_rank": t.xueji_rank,
-            "grade_percentile": t.grade_percentile,
-            "imported": False,
-        } for t in san3_totals_sorted]
+        plus3_trend = [_total_point(t) for t in plus3_totals_sorted]
+        san3_trend = [_total_point(t) for t in san3_totals_sorted]
 
         # ── ImportedHistory 合并到对应 trend 列表（导入点 exam_id=None，imported=True）──
         if imported_rows:
@@ -1461,17 +1447,21 @@ async def compare_classes(exam_id: Optional[int] = None):
 async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
     """单科薄弱名单 - Step 5"""
     from app.db.models import SessionLocal, SubjectScore, TotalScore
-    from app.analysis.definitions import subject_weakness_subjects
+    from app.analysis.definitions import evaluate_fact_validity, subject_weakness_subjects
 
     db = SessionLocal()
 
-    # 获取主三门百分位作为基准
+    # 获取主三门百分位作为基准（屏蔽缺考/非法原始分残留值）
     main_totals = db.query(TotalScore).filter(
         TotalScore.exam_id == exam_id,
         TotalScore.total_type == "主三门"
     ).all()
 
-    main_pct_map = {t.student_id: t.grade_percentile for t in main_totals if t.grade_percentile is not None}
+    main_pct_map = {}
+    for t in main_totals:
+        tfv = evaluate_fact_validity(t, total_type="主三门")
+        if tfv.is_valid and tfv.grade_percentile is not None:
+            main_pct_map[t.student_id] = tfv.grade_percentile
 
     # 获取所有单科成绩
     query = db.query(SubjectScore).filter(SubjectScore.exam_id == exam_id)
@@ -1494,11 +1484,15 @@ async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
         if main_pct is None:
             continue
 
-        # 共享口径：单科百分位 − 主三门百分位 ≥ 0.20；百分位缺失不判
-        weak_subjects = subject_weakness_subjects(
-            [(s.subject, s.grade_percentile) for s in subjects],
-            main_pct,
-        )
+        # 共享口径：单科百分位 − 主三门百分位 ≥ 0.20；缺考/非法行残留百分位屏蔽
+        valid_pairs = []
+        valid_by_subject = {}
+        for s in subjects:
+            sfv = evaluate_fact_validity(s, subject=s.subject)
+            if sfv.is_valid and sfv.grade_percentile is not None:
+                valid_pairs.append((s.subject, sfv.grade_percentile))
+                valid_by_subject[s.subject] = sfv
+        weak_subjects = subject_weakness_subjects(valid_pairs, main_pct)
         if not weak_subjects:
             continue
         weak_set = set(weak_subjects)
@@ -1508,14 +1502,15 @@ async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
                 name = sub.name
                 break
         for s in subjects:
-            if s.subject in weak_set and s.grade_percentile is not None:
+            if s.subject in weak_set and s.subject in valid_by_subject:
+                sfv = valid_by_subject[s.subject]
                 weakness_list.append({
                     "student_id": student_id,
                     "name": name,
                     "subject": s.subject,
-                    "raw_score": s.raw_score,
-                    "grade_percentile": s.grade_percentile,
-                    "diff": round(s.grade_percentile - main_pct, 3),
+                    "raw_score": sfv.score,
+                    "grade_percentile": sfv.grade_percentile,
+                    "diff": round(sfv.grade_percentile - main_pct, 3),
                 })
 
     weakness_list.sort(key=lambda x: x["grade_percentile"])

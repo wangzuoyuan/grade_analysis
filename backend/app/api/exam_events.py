@@ -157,3 +157,15 @@ def exam_label(db, selector):
     if selector and selector.startswith("legacy:"):
         return selector[7:].rsplit("|", 1)[0]
     return selector
+
+
+def canonical_selector(db, selector):
+    """把事件选择器归一化到根事件 `event:<root_id>`，保证已归并子事件与根事件
+    比较、去重一致；legacy 与普通名称选择器原样返回。"""
+    if selector and selector.startswith("event:"):
+        try:
+            root = canonical_id(db, int(selector[6:]))
+        except (ValueError, TypeError):
+            raise InvalidScopeParam("无效考试标识")
+        return f"event:{root}"
+    return selector

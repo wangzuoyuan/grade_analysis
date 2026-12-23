@@ -391,12 +391,17 @@ def _member_guard(snapshot: dict, person_id) -> Optional[dict]:
 
 
 def _format_exam_catalog(exams: list, limit: int = 10) -> str:
-    """候选/可用考试清单的模型可读文本（名字+日期，每行一条，最多 limit 条）。
-    exams 直接用 service 天然序（有日期按日期降序、无日期排后）。"""
-    return "\n".join(
-        f"- {e['exam_name']}（考试日期：{e.get('exam_date') or '未知'}）"
-        for e in exams[:limit]
-    )
+    """候选/可用考试清单的模型可读文本（名字+日期，同名多场附稳定 exam_key，
+    每行一条，最多 limit 条）。exams 直接用 service 天然序。"""
+    name_counts: Dict[str, int] = {}
+    for e in exams[:limit]:
+        name_counts[e["exam_name"]] = name_counts.get(e["exam_name"], 0) + 1
+    lines = []
+    for e in exams[:limit]:
+        key = e.get("exam_key")
+        suffix = f"，标识：{key}" if key and name_counts.get(e["exam_name"], 0) > 1 else ""
+        lines.append(f"- {e['exam_name']}（考试日期：{e.get('exam_date') or '未知'}{suffix}）")
+    return "\n".join(lines)
 
 
 def _exam_candidates(db, snapshot: dict, year_id: int) -> list:
@@ -468,7 +473,23 @@ def _resolve_exam_name(
             "detail": "exam_name 必填",
         }
     exams = _exam_candidates(db, snapshot, year_id)
-    if any(e["exam_name"] == raw for e in exams) or _exam_gate_in_year(
+    # 1) 显式 exam_key（含已归并源 event:<id>）归并到规范根后精确命中：直接定位，绝不按名称混并
+    from app.api import exam_events as events
+
+    raw_canon = events.canonical_selector(db, raw) if raw.startswith("event:") else raw
+    if any(e.get("exam_key") == raw_canon for e in exams):
+        return raw_canon, None, None
+    # 2) 同名异日多场考试：按纯名称调用必须拒绝并列出日期与 exam_key，禁止静默混并
+    exact_name_matches = [e for e in exams if e["exam_name"] == raw]
+    if len(exact_name_matches) > 1:
+        return None, None, {
+            "error": "invalid_scope_param",
+            "detail": (
+                f"考试名「{raw}」对应 {len(exact_name_matches)} 场不同日期的考试，"
+                f"请用对应考试标识（exam_key）重试：\n{_format_exam_catalog(exact_name_matches)}"
+            ),
+        }
+    if len(exact_name_matches) == 1 or _exam_gate_in_year(
         db, snapshot, year_id, raw
     ):
         return raw, None, None
@@ -772,7 +793,10 @@ def _exam_year_id_of(db, snapshot: dict, args: dict) -> Tuple[Optional[int], Opt
 
     def answerable(year: int) -> bool:
         try:
-            if any(e["exam_name"] == raw for e in _exam_candidates(db, snapshot, year)):
+            if any(
+                e["exam_name"] == raw or e.get("exam_key") == raw
+                for e in _exam_candidates(db, snapshot, year)
+            ):
                 return True
         except DomainError:
             return False
@@ -1193,23 +1217,24 @@ def _tool_get_scores_table(db, snapshot: dict, args: dict) -> dict:
         # 会话薄调它会扩成全部所教班。改按快照班级重建 ctx，经同一
         # readable_facts 门复刻端点装配（不自写 SQL、聚合前限制班级）；
         # 跨年由 _teaching_ctx_for_year 显式解析该学年同学科班集合。
+        from app.analysis import validity as val
         from app.api.schemas import TeachingScoreRow, TeachingScoresResponse
         from app.api.students import _metadata
 
         ctx = _teaching_ctx_for_year(db, snapshot, year_id)
         entries = q.readable_facts(db, ctx, exam_name)
-        rows = [
-            TeachingScoreRow(
-                person_id=e.person_id,
-                name=None,
-                subject=e.fact.subject,
-                score=e.fact.score,  # 缺考保持 null，绝不转 0
-                source_domain=e.source_domain,
+        rows = []
+        for e in sorted(entries, key=lambda x: (x.person_id, x.fact.subject or "")):
+            fv = val.evaluate_fact_validity(e.fact, subject=e.fact.subject)
+            rows.append(
+                TeachingScoreRow(
+                    person_id=e.person_id,
+                    name=None,
+                    subject=e.fact.subject,
+                    score=fv.score,  # 缺考/非法保持 null，绝不转 0
+                    source_domain=e.source_domain,
+                )
             )
-            for e in sorted(
-                entries, key=lambda x: (x.person_id, x.fact.subject or "")
-            )
-        ]
         all_ids = sorted({r.person_id for r in rows})
         name_map = q.names_for(db, all_ids)
         for r in rows:
@@ -1479,12 +1504,11 @@ def _tool_get_class_comparison(db, snapshot: dict, args: dict) -> dict:
     exam_name, resolved, err = _resolve_exam_name(db, snapshot, args, year_id)
     if err:
         return err
+    from app.analysis import validity as val
     from app.api.analysis import (
         _avg,
         _class_labels,
         _exam_exists_for_teaching,
-        _exam_member_ids,
-        _teaching_member_rows,
     )
     from app.api.analysis_schemas import ClassCompareEntry, ClassCompareResponse
     from app.core.errors import ResourceOutOfScope
@@ -1495,16 +1519,26 @@ def _tool_get_class_comparison(db, snapshot: dict, args: dict) -> dict:
         raise ResourceOutOfScope(
             "exam not found in teaching domain", details={"exam_name": exam_name}
         )
-    # F08 考试维度成员口径：与端点一致按考试时点名册解析
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    labels = _class_labels(db, class_ids)
+    # A1 统一口径：与教学班级对比端点同源，排除非本场年级教学班、屏蔽非法原始分
+    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name, class_ids=class_ids)
+    applicable_ids = list(scope.applicable_class_ids)
+    labels = _class_labels(db, applicable_ids)
     classes = []
     small_sample = False
-    for tc_id in class_ids:
-        rows = _teaching_member_rows(
-            db, ctx, [tc_id], ctx.subject, exam_name, member_ids
+    for tc_id in applicable_ids:
+        cls_avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            subject=ctx.subject,
+            metric_kind="raw_score",
+            class_ids=[tc_id],
         )
-        valid = [score for _, score, _, _, _ in rows if score is not None]
+        valid = [
+            fv.score
+            for fv in cls_avail.by_person.values()
+            if fv.is_valid and fv.score is not None
+        ]
         if len(valid) < 5:
             small_sample = True
         classes.append(

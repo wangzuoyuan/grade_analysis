@@ -42,6 +42,7 @@ AnalysisConfig）：
 进退步与波动判定只在同一年度内的相邻考试间进行。
 """
 
+import math
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.analysis.config import (
@@ -123,13 +124,19 @@ def order_totals(names, grade) -> List[str]:
 
 
 def normalized_percentile(value: Optional[float]) -> Optional[float]:
-    """百分位归一化：>1 的按百分数（0–100）处理成 0–1；越界截断。"""
-    if value is None:
+    """百分位归一化：0–1 原样返回，(1, 100] 按百分数 ÷100 成 0–1；
+    负值、>100、NaN/Inf、布尔视为无效返回 None（绝不截断洗白成 0 或 1）。"""
+    if value is None or isinstance(value, bool):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0 or number > 100:
+        return None
     if number > 1:
         number /= 100
-    return min(max(number, 0), 1)
+    return number
 
 
 def resolve_year_rank(
@@ -145,17 +152,23 @@ def resolve_year_rank(
     - 学籍未采集（None）→ 维持历史行为：学籍名次优先、缺则年级名次
       （未采集不倒退为空，重导填上学籍代码后自动按上两条归位）。
 
-    候选值为非正数的非法值跳过。两者皆缺返回 None（名次不可得）。
-    调用方必须把 None 当「缺失」处理：不落段、不进名次区间、不参与
-    进退步/波动，绝不编造名次。"""
+    候选值为非正数、非整数、NaN/Inf 或布尔的非法值跳过。两者皆缺返回 None
+    （名次不可得）。调用方必须把 None 当「缺失」处理：不落段、不进名次区间、
+    不参与进退步/波动，绝不编造名次。"""
     if xueji is not None and int(xueji) != 1:
         candidates = (grade_rank,)
     else:
         # 学籍=1 或未采集（None）：学籍名次优先回退年级名次
         candidates = (xueji_rank, grade_rank)
     for candidate in candidates:
-        if candidate is not None and int(candidate) >= 1:
-            return int(candidate)
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        try:
+            num = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num) and num.is_integer() and int(num) >= 1:
+            return int(num)
     return None
 
 
@@ -336,3 +349,36 @@ def distribution_total_types(grade: int) -> Tuple[str, ...]:
     """名次分布图例的总分口径（唯一口径）：高一 主三门/五门/九门；
     高二/三 主三门/3+3。"""
     return ("主三门", "五门", "九门") if grade == 1 else ("主三门", "3+3")
+
+
+# ── A1 统一有效成绩与覆盖口径（重导出自 app.analysis.validity，唯一实现）──
+from app.analysis.validity import (  # noqa: E402, F401
+    EXPECTED_STATUS_CONFIRMED,
+    EXPECTED_STATUS_NEEDS_CHECK,
+    METRIC_GRADE_SCORE_MISSING,
+    METRIC_MISSING,
+    METRIC_PERCENTILE_MISSING,
+    METRIC_RANK_MISSING,
+    STATUS_ABSENT,
+    STATUS_INVALID_SCORE,
+    STATUS_NOT_SELECTED,
+    STATUS_STATS_EXCLUDED,
+    STATUS_UNIMPORTED,
+    STATUS_VALID,
+    ExamApplicableScope,
+    ExamAvailability,
+    FactValidity,
+    build_coverage_summary,
+    evaluate_exam_availability,
+    evaluate_fact_validity,
+    evaluate_metric_validity,
+    evaluate_student_exam_availability,
+    inspect_import_row_contradictions,
+    is_real_zero_score,
+    merge_coverage_summaries,
+    resolve_exam_applicable_scope,
+    sanitize_grade_score,
+    sanitize_percentile,
+    sanitize_rank,
+    sanitize_raw_score,
+)

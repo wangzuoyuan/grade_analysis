@@ -51,6 +51,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.analysis import definitions as defs
+from app.analysis import validity as val
 from app.analysis.config import get_band_config
 from app.api import _queries as q
 from app.api.homework import (
@@ -417,15 +418,14 @@ def _is_teaching_scope(scope) -> bool:
 
 
 def _exam_has_valid_score(bucket: dict) -> bool:
-    """该场是否提供任何有效成绩证据（score 非 NULL 的学科行或总分行）。
+    """该场是否提供任何有效成绩证据（有效原始分，含真实零分，屏蔽缺考与非法原始分）。
 
-    2026-10-18 审查修复 12.1：区分「有考试记录」与「有有效成绩」——全缺考
-    （行在但 score=NULL）不算有效考试，缺考不转 0 也不充当分类证据。"""
+    2026-10-18 审查修复 12.1 + A1 统一口径：全缺考或仅非法原始分不算有效考试。"""
     for fact in bucket["subjects"].values():
-        if fact is not None and fact.score is not None:
+        if fact is not None and val.evaluate_fact_validity(fact, subject=fact.subject).is_valid:
             return True
     for fact in bucket["totals"].values():
-        if fact is not None and fact.score is not None:
+        if fact is not None and val.evaluate_fact_validity(fact, total_type=fact.total_type).is_valid:
             return True
     return False
 
@@ -559,25 +559,26 @@ def _current_level_indicator(
     latest = ordered[-1]
     bucket = exams[latest]
     main3_row = bucket["totals"].get(DEFAULT_TOTAL_TYPE)
-    absent = main3_row is not None and main3_row.score is None
-    # 缺考纪律：score=NULL 的总分行，行内残留名次/百分位绝不取用
-    rank = (
-        defs.resolve_year_rank(main3_row.xueji_rank, main3_row.grade_rank, xueji)
-        if main3_row is not None and not absent
+    main3_fv = (
+        val.evaluate_fact_validity(main3_row, xueji=xueji, total_type=DEFAULT_TOTAL_TYPE)
+        if main3_row is not None
         else None
     )
-    percentile = (
-        defs.normalized_percentile(main3_row.grade_percentile)
-        if main3_row is not None and not absent
-        else None
-    )
+    absent = main3_fv is not None and not main3_fv.is_valid
+    # A1 缺考与非法原始分纪律：非实考行残留名次/百分位绝不取用
+    rank = main3_fv.year_rank if main3_fv is not None and main3_fv.is_valid else None
+    percentile = main3_fv.grade_percentile if main3_fv is not None and main3_fv.is_valid else None
     if main3_row is None:
         # 教学域（12.2）：无总分不是「数据没导」而是口径不适用——用专属
         # missing_reason 区分，绝不暗示老师去补总分（教学域只存任教学科）。
         missing_reason = th.TEACHING_NO_TOTAL if teaching else NO_MAIN3_ROW
     elif absent:
-        missing_reason = MAIN3_ABSENT
-        notes.append("最近一场主三门缺考（score 为空），名次/百分位不取残留值")
+        missing_reason = (
+            val.STATUS_INVALID_SCORE
+            if main3_fv.status == val.STATUS_INVALID_SCORE
+            else MAIN3_ABSENT
+        )
+        notes.append("最近一场主三门缺考或原始分无效，名次/百分位不取残留值")
     elif rank is None:
         missing_reason = RANK_MISSING
         notes.append("最近一场主三门名次不可得（缺考或未导入），未落段")
@@ -589,18 +590,18 @@ def _current_level_indicator(
     for subject, fact in sorted(bucket["subjects"].items()):
         if not subject:
             continue
-        if fact.score is None:
-            # 缺考科目：行保留、值一律 null（行内残留百分位/等级分绝不取）
+        sfv = val.evaluate_fact_validity(fact, xueji=xueji, subject=subject)
+        if not sfv.is_valid:
+            # 缺考/非法原始分科目：行保留、值一律 null（残留百分位/等级分绝不取）
             subjects.append(
                 {"subject": subject, "percentile": None, "grade_score": None}
             )
             continue
-        subject_pct = defs.normalized_percentile(fact.grade_percentile)
         subjects.append(
             {
                 "subject": subject,
-                "percentile": round(subject_pct, 4) if subject_pct is not None else None,
-                "grade_score": getattr(fact, "grade_score", None),
+                "percentile": round(sfv.grade_percentile, 4) if sfv.grade_percentile is not None else None,
+                "grade_score": sfv.grade_score,
             }
         )
     return (
@@ -629,16 +630,16 @@ def _current_level_indicator(
 def _main3_rank_points(
     exams: Dict[str, dict], ordered: List[str], xueji: Optional[int] = None
 ) -> List[Tuple[str, int]]:
-    """有效名次点：缺考（score=NULL，残留名次不取）/未导入名次/无总分行
+    """有效名次点：缺考/非法原始分（残留名次不取）/未导入名次/无总分行
     的那一场不进序列（不转 0、不残留）。"""
     points = []
     for name in ordered:
         row = exams[name]["totals"].get(DEFAULT_TOTAL_TYPE)
-        if row is None or row.score is None:
+        if row is None:
             continue
-        rank = defs.resolve_year_rank(row.xueji_rank, row.grade_rank, xueji)
-        if rank is not None:
-            points.append((name, rank))
+        fv = val.evaluate_fact_validity(row, xueji=xueji, total_type=DEFAULT_TOTAL_TYPE)
+        if fv.is_valid and fv.year_rank is not None:
+            points.append((name, fv.year_rank))
     return points
 
 
@@ -758,11 +759,11 @@ def _main3_percentile_points(exams: Dict[str, dict], ordered: List[str]) -> List
     points = []
     for name in ordered:
         row = exams[name]["totals"].get(DEFAULT_TOTAL_TYPE)
-        if row is None or row.score is None:
-            continue  # 缺考行残留百分位不取
-        percentile = defs.normalized_percentile(row.grade_percentile)
-        if percentile is not None:
-            points.append(percentile)
+        if row is None:
+            continue
+        fv = val.evaluate_fact_validity(row, total_type=DEFAULT_TOTAL_TYPE)
+        if fv.is_valid and fv.grade_percentile is not None:
+            points.append(fv.grade_percentile)
     return points
 
 
@@ -819,18 +820,21 @@ def _imbalance_indicator(
         return _imbalance_payload(
             "not_computable", th.TEACHING_NO_TOTAL if teaching else NO_MAIN3_ROW, [], []
         )
-    if main3_row.score is None:
-        return _imbalance_payload("not_computable", MAIN3_ABSENT, [], [])
-    base = defs.normalized_percentile(main3_row.grade_percentile)
+    main3_fv = val.evaluate_fact_validity(main3_row, total_type=DEFAULT_TOTAL_TYPE)
+    if not main3_fv.is_valid:
+        reason = val.STATUS_INVALID_SCORE if main3_fv.status == val.STATUS_INVALID_SCORE else MAIN3_ABSENT
+        return _imbalance_payload("not_computable", reason, [], [])
+    base = main3_fv.grade_percentile
     if base is None:
         return _imbalance_payload("not_computable", NO_MAIN3_PERCENTILE, [], [])
     subjects = []
     for subject, fact in sorted(bucket["subjects"].items()):
-        if not subject or fact.score is None:
-            continue  # 缺考/无百分位：该科本场不可比，不判不残留
-        percentile = defs.normalized_percentile(fact.grade_percentile)
-        if percentile is None:
-            continue  # 缺考/无百分位：该科本场不可比，不判不残留
+        if not subject:
+            continue
+        sfv = val.evaluate_fact_validity(fact, subject=subject)
+        if not sfv.is_valid or sfv.grade_percentile is None:
+            continue  # 缺考/非法原始分/无有效百分位：该科本场不可比，不判不残留
+        percentile = sfv.grade_percentile
         diff_pct_point = round((percentile - base) * 100, 2)
         consecutive = _consecutive_weak_exams(
             exams, ordered, subject, percentile, base
@@ -875,15 +879,14 @@ def _consecutive_weak_exams(
         bucket = exams[ordered[idx]]
         earlier_main = bucket["totals"].get(DEFAULT_TOTAL_TYPE)
         earlier_subject = bucket["subjects"].get(subject)
-        if (
-            earlier_main is None
-            or earlier_subject is None
-            or earlier_main.score is None
-            or earlier_subject.score is None
-        ):
-            break  # 任一侧缺失/缺考即断：缺考不伪造连续
-        main_pct = defs.normalized_percentile(earlier_main.grade_percentile)
-        subject_pct = defs.normalized_percentile(earlier_subject.grade_percentile)
+        if earlier_main is None or earlier_subject is None:
+            break
+        main_fv = val.evaluate_fact_validity(earlier_main, total_type=DEFAULT_TOTAL_TYPE)
+        subj_fv = val.evaluate_fact_validity(earlier_subject, subject=subject)
+        if not main_fv.is_valid or not subj_fv.is_valid:
+            break  # 任一侧缺失/缺考/非法即断：缺考不伪造连续
+        main_pct = main_fv.grade_percentile
+        subject_pct = subj_fv.grade_percentile
     return consecutive
 
 
@@ -1054,31 +1057,25 @@ def _class_missing_stats(db: Session, scope: WorkspaceContext) -> dict:
     - absent_by_subject：该科 score 为 NULL 的登记缺考行数（缺考不转 0）；
     - missing_main3（仅班主任域）：无主三门总分行的人数。
     考试名发现 = 本域本班事实的去重考试 ∪ 成员可读事实中的考试（含投影行）。"""
+    roots = q.canonical_map(db, scope.academic_year_id)
     own = db.query(ScoreFact).filter(ScoreFact.data_domain == scope.data_domain,
         ScoreFact.academic_year_id == scope.academic_year_id, ScoreFact.class_ref_id.in_(list(scope.class_ids))).all()
     entries_all = q.readable_facts(db, scope)
     facts = [*own, *[e.fact for e in entries_all]]
-    labels = {(q.fact_key(db, f) if f.exam_event_id else f.exam_name): f.exam_name for f in facts}
+    labels = {
+        (q.fact_key(db, f, roots) if f.exam_event_id else f.exam_name): (
+            q.exam_label(db, q.fact_key(db, f, roots)) if f.exam_event_id else f.exam_name
+        )
+        for f in facts
+    }
     exam_names = set(labels)
 
     exams = []
     for name in sorted(exam_names):
-        exam_date = (
-            db.query(func.max(ScoreFact.exam_date))
-            .filter(
-                ScoreFact.data_domain == scope.data_domain,
-                ScoreFact.academic_year_id == scope.academic_year_id,
-                ScoreFact.class_ref_id.in_(list(scope.class_ids)),
-                q.exam_predicate(db, ScoreFact, name),
-            )
-            .scalar()
-        )
-        members = (
-            q.members_at(db, scope.mode, scope.class_ids, exam_date)
-            if exam_date is not None
-            else list(scope.member_person_ids)
-        )
-        entries = q.readable_facts(db, scope, exam_name=name, member_ids=members)
+        applicable = val.resolve_exam_applicable_scope(db, scope, name)
+        members = list(applicable.applicable_member_ids)
+        exam_date = max(applicable.exam_dates) if applicable.exam_dates else None
+        entries = list(applicable.entries)
         subject_have: Dict[str, set] = defaultdict(set)
         subject_absent: Dict[str, int] = defaultdict(int)
         main3_have: set = set()
@@ -1087,7 +1084,8 @@ def _class_missing_stats(db: Session, scope: WorkspaceContext) -> dict:
             if fact.total_type is None:
                 if fact.subject:
                     subject_have[fact.subject].add(entry.person_id)
-                    if fact.score is None:
+                    fv = val.evaluate_fact_validity(fact, grade=applicable.exam_grade, subject=fact.subject)
+                    if fv.is_absent:
                         subject_absent[fact.subject] += 1
             elif fact.total_type == DEFAULT_TOTAL_TYPE:
                 main3_have.add(entry.person_id)
@@ -1095,6 +1093,8 @@ def _class_missing_stats(db: Session, scope: WorkspaceContext) -> dict:
             "exam_name": labels.get(name, name),
             "exam_date": exam_date.isoformat() if exam_date is not None else None,
             "members_at": len(members),
+            "expected_status": applicable.expected_status,
+            "other_grade_excluded_count": applicable.other_grade_excluded_count,
             "missing_by_subject": {
                 subject: sum(1 for pid in members if pid not in subject_have.get(subject, ()))
                 for subject in sorted(subject_have)
