@@ -602,7 +602,9 @@ def test_api_changes_split_boards_flat_not_declined_and_rank_meta(client, a2_see
     assert all(m["subject"] not in ("物理", "化学") for m in pct_board)
     assert all(m["subject"] not in ("语文", "数学") for m in grade_board)
 
-    # 主三门名次溯源：考 1 学籍=1 缺学籍名次回退年级名次 60，考 2 取学籍名次 52
+    # 主三门名次溯源：考 1 学籍=1 缺学籍名次回退年级名次 60，考 2 取学籍名次 52；
+    # 两侧实际取值列切换（grade_rank → xueji_rank），参照群体不同：
+    # 必须保留两边原始 rank 与 rank_meta，rank_change/direction/text 置空并说明原因。
     main3 = body["main3"]
     assert main3["from"]["rank"] == 60
     assert main3["from"]["rank_meta"]["column"] == "grade_rank"
@@ -610,14 +612,148 @@ def test_api_changes_split_boards_flat_not_declined_and_rank_meta(client, a2_see
     assert main3["to"]["rank"] == 52
     assert main3["to"]["rank_meta"]["column"] == "xueji_rank"
     assert main3["to"]["rank_meta"]["fallback_used"] is False
-    assert main3["rank_change"] == -8
-    assert main3["rank_change_text"] == "前进 8 名"
+    assert main3["rank_change"] is None
+    assert main3["rank_direction"] is None
+    assert main3["rank_change_text"] is None
+    assert "排名取值列切换" in main3["missing_reason"]
+    assert "年级排名 → 学籍排名" in main3["missing_reason"]
+
+    # 严格遵守变化分解禁因果词红线
+    blob = str(body)
+    for banned in ("因为", "由于", "导致", "归因", "原因归"):
+        assert banned not in blob
 
     # +3 缺排名留空
     plus3 = next(t for t in body["totals"] if t["total_type"] == "+3")
     assert plus3["from"]["rank"] is None and plus3["to"]["rank"] is None
     assert plus3["rank_change"] is None
     assert "不从等级分反推名次" in plus3["missing_reason"]
+
+
+def test_rank_column_switch_guard_bidirectional_and_same_column():
+    """审核 P1 #1：学籍排名与年级排名双向切换均不计算名次变化，同列正常计算。"""
+    from app.diagnosis.changes import _total_change
+
+    def make_fact(score, xueji_rank, grade_rank):
+        return SimpleNamespace(
+            score=score,
+            xueji_rank=xueji_rank,
+            grade_rank=grade_rank,
+            grade_score=None,
+            grade_percentile=None,
+            subject=None,
+            total_type="主三门",
+        )
+
+    # 复现用例：xueji=1，考1 有学籍名次 10/年级名次 20，考2 缺学籍名次仅年级名次 20
+    # 实际年级名次未变，绝不能输出「后退 10 名」
+    sw_forward = _total_change(
+        make_fact(250.0, 10, 20),
+        make_fact(250.0, None, 20),
+        "homeroom",
+        "主三门",
+        xueji=1,
+    )
+    assert sw_forward["from"]["rank"] == 10
+    assert sw_forward["from"]["rank_meta"]["column"] == "xueji_rank"
+    assert sw_forward["to"]["rank"] == 20
+    assert sw_forward["to"]["rank_meta"]["column"] == "grade_rank"
+    assert sw_forward["rank_change"] is None
+    assert sw_forward["rank_direction"] is None
+    assert sw_forward["rank_change_text"] is None
+    assert "学籍排名 → 年级排名" in sw_forward["missing_reason"]
+
+    # 反向切换：grade_rank → xueji_rank
+    sw_reverse = _total_change(
+        make_fact(250.0, None, 20),
+        make_fact(250.0, 10, 20),
+        "homeroom",
+        "主三门",
+        xueji=1,
+    )
+    assert sw_reverse["from"]["rank"] == 20
+    assert sw_reverse["from"]["rank_meta"]["column"] == "grade_rank"
+    assert sw_reverse["to"]["rank"] == 10
+    assert sw_reverse["to"]["rank_meta"]["column"] == "xueji_rank"
+    assert sw_reverse["rank_change"] is None
+    assert sw_reverse["rank_direction"] is None
+    assert sw_reverse["rank_change_text"] is None
+    assert "年级排名 → 学籍排名" in sw_reverse["missing_reason"]
+
+    # 同列正常计算：xueji_rank → xueji_rank
+    same_xj = _total_change(
+        make_fact(250.0, 10, 20),
+        make_fact(260.0, 8, 16),
+        "homeroom",
+        "主三门",
+        xueji=1,
+    )
+    assert same_xj["rank_change"] == -2
+    assert same_xj["rank_change_text"] == "前进 2 名"
+    assert same_xj["missing_reason"] is None
+
+    # 同列回退正常计算：grade_rank → grade_rank
+    same_gr = _total_change(
+        make_fact(250.0, None, 20),
+        make_fact(245.0, None, 25),
+        "homeroom",
+        "主三门",
+        xueji=1,
+    )
+    assert same_gr["rank_change"] == 5
+    assert same_gr["rank_change_text"] == "后退 5 名"
+    assert same_gr["missing_reason"] is None
+
+
+def test_class_group_skips_rank_column_switch_pairs():
+    """班级分组名次统计：跳过前后取值列切换的学生，保留同列学生。"""
+    from app.diagnosis.changes import _build_group
+
+    from_records = {
+        1: {"score": 250.0, "percentile": 0.45, "rank": 10, "rank_column": "xueji_rank", "grade_score": None},
+        2: {"score": 240.0, "percentile": 0.48, "rank": 30, "rank_column": "xueji_rank", "grade_score": None},
+        3: {"score": 230.0, "percentile": 0.50, "rank": 50, "rank_column": "xueji_rank", "grade_score": None},
+    }
+    to_records = {
+        # 学生 1 发生列切换（xueji_rank → grade_rank），不计入名次变化
+        1: {"score": 250.0, "percentile": 0.45, "rank": 20, "rank_column": "grade_rank", "grade_score": None},
+        2: {"score": 250.0, "percentile": 0.40, "rank": 25, "rank_column": "xueji_rank", "grade_score": None},
+        3: {"score": 235.0, "percentile": 0.48, "rank": 50, "rank_column": "xueji_rank", "grade_score": None},
+    }
+    grp = _build_group(
+        "p40_60",
+        "40%-60%",
+        [1, 2, 3],
+        from_records,
+        to_records,
+        data_domain="homeroom",
+        rank_basis="year_rank",
+    )
+    assert grp["n"] == 3
+    assert grp["total_change_avg"] == 5.0  # (0 + 10 + 5) / 3
+    rk = grp["rank_change"]
+    assert rk["counted_n"] == 2
+    assert rk["improved_n"] == 1 and rk["unchanged_n"] == 1 and rk["declined_n"] == 0
+    assert rk["excluded_column_mismatch_n"] == 1
+    assert rk["excluded_column_mismatch_person_ids"] == [1]
+
+    # 全部发生列切换时：counted_n=0 且输出明确原因
+    all_switched = _build_group(
+        "p40_60",
+        "40%-60%",
+        [1, 2, 3],
+        from_records,
+        {
+            1: {"score": 250.0, "percentile": 0.45, "rank": 20, "rank_column": "grade_rank", "grade_score": None},
+            2: {"score": 250.0, "percentile": 0.40, "rank": 35, "rank_column": "grade_rank", "grade_score": None},
+            3: {"score": 235.0, "percentile": 0.48, "rank": 60, "rank_column": "grade_rank", "grade_score": None},
+        },
+        data_domain="homeroom",
+        rank_basis="year_rank",
+    )
+    assert all_switched["rank_change"]["counted_n"] == 0
+    assert all_switched["rank_change"]["excluded_column_mismatch_n"] == 3
+    assert "取值列切换" in all_switched["rank_change"]["missing_reason"]
 
 
 def test_api_report_exposes_rank_column_and_scope_isolation(client, a2_seed):
@@ -642,3 +778,340 @@ def test_api_report_exposes_rank_column_and_scope_isolation(client, a2_seed):
         params={"academic_year_id": a2_seed.ay_id},
     )
     assert r_denied.status_code == 404
+
+
+def test_api_same_name_exams_emit_distinct_stable_exam_keys(client, a2_seed):
+    """审核 P1 #2：同名不同事件/不同日期的考试在画像与报告端点均返回独立稳定 exam_key，
+    绝不退化为裸 exam_name 导致前端覆盖合并。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    try:
+        ev1 = wm.WorkspaceExamEvent(academic_year_id=a2_seed.ay_id, grade=2, exam_name="A2同名月考")
+        ev2 = wm.WorkspaceExamEvent(academic_year_id=a2_seed.ay_id, grade=2, exam_name="A2同名月考")
+        db.add_all([ev1, ev2])
+        db.flush()
+        ev1_id, ev2_id = ev1.id, ev2.id
+
+        # 两场同名事件考 + 一场同名旧库无事件考：三场均名为「A2同名月考」，
+        # 且仅第 1 场事件考有语文，三场各自应返回独立稳定 exam_key
+        db.add_all(
+            [
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name="A2同名月考",
+                    exam_date=date(2025, 8, 20),
+                    exam_event_id=None,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.jia_h_id,
+                    subject=None,
+                    total_type="主三门",
+                    score=240.0,
+                    xueji_rank=18,
+                    source="a2-same-name-legacy",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name="A2同名月考",
+                    exam_date=date(2025, 9, 1),
+                    exam_event_id=ev1_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.jia_h_id,
+                    subject=None,
+                    total_type="主三门",
+                    score=250.0,
+                    xueji_rank=10,
+                    source="a2-same-name",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name="A2同名月考",
+                    exam_date=date(2025, 9, 1),
+                    exam_event_id=ev1_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.jia_h_id,
+                    subject="语文",
+                    total_type=None,
+                    score=90.0,
+                    grade_percentile=0.20,
+                    source="a2-same-name",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name="A2同名月考",
+                    exam_date=date(2025, 10, 1),
+                    exam_event_id=ev2_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.jia_h_id,
+                    subject=None,
+                    total_type="主三门",
+                    score=265.0,
+                    xueji_rank=6,
+                    source="a2-same-name",
+                ),
+                # 教学域两场同名事件考同样独立输出稳定 exam_key
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name="A2同名月考",
+                    exam_date=date(2025, 9, 1),
+                    exam_event_id=ev1_id,
+                    class_ref_id=a2_seed.t6_id,
+                    identity_id=a2_seed.jia_t_id,
+                    subject="物理",
+                    total_type=None,
+                    score=84.0,
+                    grade_score=61.0,
+                    source="a2-same-name",
+                ),
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name="A2同名月考",
+                    exam_date=date(2025, 10, 1),
+                    exam_event_id=ev2_id,
+                    class_ref_id=a2_seed.t6_id,
+                    identity_id=a2_seed.jia_t_id,
+                    subject="物理",
+                    total_type=None,
+                    score=91.0,
+                    grade_score=67.0,
+                    source="a2-same-name",
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    r = client.get(
+        f"{API}/homeroom/students/{a2_seed.jia_h_id}/report",
+        params={"academic_year_id": a2_seed.ay_id},
+    )
+    assert r.status_code == 200, r.text
+    totals = {t["total_type"]: t["exams"] for t in r.json()["totals"]}
+    same_rows = [e for e in totals["主三门"] if e["exam_name"] == "A2同名月考"]
+    assert [(e["exam_key"], e["exam_date"], e["score"]) for e in same_rows] == [
+        ("legacy:A2同名月考|2025-08-20", "2025-08-20", 240.0),
+        (f"event:{ev1_id}", "2025-09-01", 250.0),
+        (f"event:{ev2_id}", "2025-10-01", 265.0),
+    ]
+
+    r_tp = client.get(
+        f"{API}/teaching/students/{a2_seed.jia_t_id}",
+        params={"teaching_class_id": a2_seed.t6_id, "academic_year_id": a2_seed.ay_id},
+    )
+    assert r_tp.status_code == 200, r_tp.text
+    same_tp = [e for e in r_tp.json()["subjects"][0]["exams"] if e["exam_name"] == "A2同名月考"]
+    assert [(e["exam_key"], e["exam_date"], e["score"]) for e in same_tp] == [
+        (f"event:{ev1_id}", "2025-09-01", 84.0),
+        (f"event:{ev2_id}", "2025-10-01", 91.0),
+    ]
+
+
+def test_api_a1_a2_integration_shields_absent_residuals(client, a2_seed):
+    """集成 #3 (A1) + #4 (A2)：缺考行（score=None）残留的等级分/百分位/名次在统计、
+    画像、报告与变化分解端点全部屏蔽，不污染均分、名次范围或变化量。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    try:
+        ev_h = wm.WorkspaceExamEvent(academic_year_id=a2_seed.ay_id, grade=2, exam_name="A2缺考残留班主任考")
+        ev_t = wm.WorkspaceExamEvent(academic_year_id=a2_seed.ay_id, grade=2, exam_name="A2缺考残留教学考")
+        db.add_all([ev_h, ev_t])
+        db.flush()
+        ev_h_id, ev_t_id = ev_h.id, ev_t.id
+
+        # 班主任域：甲实考，乙缺考但库内残留极值（等级分 70、前 1%、名次 1）
+        db.add_all(
+            [
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev_h.exam_name,
+                    exam_date=date(2026, 3, 1),
+                    exam_event_id=ev_h_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.jia_h_id,
+                    subject="物理",
+                    total_type=None,
+                    score=80.0,
+                    grade_score=58.0,
+                    grade_percentile=0.40,
+                    source="a2-a1-integration",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev_h.exam_name,
+                    exam_date=date(2026, 3, 1),
+                    exam_event_id=ev_h_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.yi_h_id,
+                    subject="物理",
+                    total_type=None,
+                    score=None,
+                    grade_score=70.0,
+                    grade_percentile=0.01,
+                    source="a2-a1-integration",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev_h.exam_name,
+                    exam_date=date(2026, 3, 1),
+                    exam_event_id=ev_h_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.jia_h_id,
+                    subject=None,
+                    total_type="主三门",
+                    score=260.0,
+                    xueji_rank=50,
+                    grade_rank=60,
+                    source="a2-a1-integration",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev_h.exam_name,
+                    exam_date=date(2026, 3, 1),
+                    exam_event_id=ev_h_id,
+                    class_ref_id=a2_seed.h6_id,
+                    identity_id=a2_seed.yi_h_id,
+                    subject=None,
+                    total_type="主三门",
+                    score=None,
+                    xueji_rank=1,
+                    grade_rank=1,
+                    source="a2-a1-integration",
+                ),
+                # 教学域：甲T 实考，乙T 缺考但残留等级分 70 与前 1%
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev_t.exam_name,
+                    exam_date=date(2026, 3, 2),
+                    exam_event_id=ev_t_id,
+                    class_ref_id=a2_seed.t6_id,
+                    identity_id=a2_seed.jia_t_id,
+                    subject="物理",
+                    total_type=None,
+                    score=84.0,
+                    grade_score=61.0,
+                    grade_percentile=0.35,
+                    source="a2-a1-integration",
+                ),
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev_t.exam_name,
+                    exam_date=date(2026, 3, 2),
+                    exam_event_id=ev_t_id,
+                    class_ref_id=a2_seed.t6_id,
+                    identity_id=a2_seed.yi_t_id,
+                    subject="物理",
+                    total_type=None,
+                    score=None,
+                    grade_score=70.0,
+                    grade_percentile=0.01,
+                    xueji_rank=1,
+                    source="a2-a1-integration",
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # 1) 班主任统计：不计乙缺考残留值
+    r_hs = client.get(
+        f"{API}/homeroom/analysis/exams/event:{ev_h_id}/stats",
+        params={"academic_year_id": a2_seed.ay_id},
+    )
+    assert r_hs.status_code == 200, r_hs.text
+    hs = r_hs.json()
+    phy_stat = next(s for s in hs["subjects"] if s["subject"] == "物理")
+    assert phy_stat["valid_count"] == 1
+    assert phy_stat["grade_score_avg"] == 58.0
+    assert phy_stat["grade_score_valid_count"] == 1
+    assert phy_stat["percentile_avg"] == 40.0
+    assert phy_stat["percentile_valid_count"] == 1
+    assert phy_stat["coverage"]["masked_residual_count"] == 1
+    m3_stat = next(t for t in hs["totals"] if t["total_type"] == "主三门")
+    assert m3_stat["rank_min"] == 50 and m3_stat["rank_max"] == 50 and m3_stat["rank_count"] == 1
+
+    # 2) 教学统计：不计乙T 缺考残留值，rank_denominator 仅计实考 1 人
+    r_ts = client.get(
+        f"{API}/teaching/analysis/exams/event:{ev_t_id}/stats",
+        params={"teaching_class_id": a2_seed.t6_id, "academic_year_id": a2_seed.ay_id},
+    )
+    assert r_ts.status_code == 200, r_ts.text
+    ts_body = r_ts.json()
+    assert ts_body["valid_count"] == 1
+    assert ts_body["missing_count"] == 1
+    assert ts_body["grade_score_avg"] == 61.0
+    assert ts_body["grade_score_valid_count"] == 1
+    assert ts_body["percentile_avg"] == 35.0
+    assert ts_body["percentile_valid_count"] == 1
+    assert ts_body["rank_denominator"] == 1
+    assert ts_body["coverage"]["masked_residual_count"] == 1
+
+    # 3) 学生报告 & 教学画像：缺考条目的残留 grade_score / grade_label / percentile / rank 全屏蔽为 None
+    r_rep = client.get(
+        f"{API}/homeroom/students/{a2_seed.yi_h_id}/report",
+        params={"academic_year_id": a2_seed.ay_id},
+    )
+    assert r_rep.status_code == 200
+    yi_phy = next(
+        e
+        for s in r_rep.json()["subjects"]
+        if s["subject"] == "物理"
+        for e in s["exams"]
+        if e["exam_key"] == f"event:{ev_h_id}"
+    )
+    assert yi_phy["score"] is None and yi_phy["grade_score"] is None
+    assert yi_phy["grade_label"] is None and yi_phy["grade_percentile"] is None
+    yi_m3 = next(
+        e
+        for t in r_rep.json()["totals"]
+        if t["total_type"] == "主三门"
+        for e in t["exams"]
+        if e["exam_key"] == f"event:{ev_h_id}"
+    )
+    assert yi_m3["score"] is None and yi_m3["rank"] is None
+    assert yi_m3["rank_column"] is None and yi_m3["rank_rule"] is None
+
+    r_tp = client.get(
+        f"{API}/teaching/students/{a2_seed.yi_t_id}",
+        params={"teaching_class_id": a2_seed.t6_id, "academic_year_id": a2_seed.ay_id},
+    )
+    assert r_tp.status_code == 200
+    yit_exam = next(
+        e for e in r_tp.json()["subjects"][0]["exams"] if e["exam_key"] == f"event:{ev_t_id}"
+    )
+    assert yit_exam["score"] is None and yit_exam["grade_score"] is None
+    assert yit_exam["grade_label"] is None and yit_exam["grade_percentile"] is None
+    assert yit_exam["xueji_rank"] is None
+
+    # 4) 变化分解：缺考行残留值不进变化计算
+    r_chg = client.get(
+        f"{API}/homeroom/diagnosis/changes/student",
+        params={
+            "person_id": a2_seed.yi_h_id,
+            "from_exam": a2_seed.ev_m3_key,
+            "to_exam": f"event:{ev_h_id}",
+            "academic_year_id": a2_seed.ay_id,
+        },
+    )
+    assert r_chg.status_code == 200, r_chg.text
+    chg_body = r_chg.json()
+    assert chg_body["main3"]["to"]["score"] is None
+    assert chg_body["main3"]["to"]["rank"] is None
+    assert chg_body["main3"]["rank_change"] is None
+    assert "缺考" in chg_body["main3"]["missing_reason"]

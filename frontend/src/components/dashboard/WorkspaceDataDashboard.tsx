@@ -674,7 +674,13 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
               <MetricCard
                 label="有效 / 缺考"
                 value={`${String(teachingStats?.valid_count ?? 0)} / ${String(teachingStats?.missing_count ?? 0)}`}
-                note={`${teachingStats?.population_label ?? '当前范围'} · ${TIE_RULE_MIN_RANK}`}
+                note={
+                  teachingStats?.coverage?.expected_status === 'needs_check'
+                    ? `应考待核对 · ${teachingStats?.population_label ?? '按已导入口径'} · ${TIE_RULE_MIN_RANK}`
+                    : (teachingStats?.coverage?.other_grade_excluded_count ?? 0) > 0
+                      ? `本场适用 ${String(teachingStats?.cohort_size ?? 0)} 人（已排除他年级 ${String(teachingStats?.coverage?.other_grade_excluded_count ?? 0)} 人）· ${TIE_RULE_MIN_RANK}`
+                      : `${teachingStats?.population_label ?? '当前范围'} · ${TIE_RULE_MIN_RANK}`
+                }
                 icon={Users}
                 tone="green"
               />

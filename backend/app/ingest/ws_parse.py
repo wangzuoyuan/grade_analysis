@@ -26,6 +26,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, List, Optional
 
+from app.analysis.validity import inspect_import_row_contradictions
 from app.ingest import excel_parser as h_parser
 from app.ingest import teaching_excel as t_parser
 from app.ingest.filename_parser import parse_filename
@@ -53,6 +54,7 @@ class ParsedImportFile:
     # 去重学生清单（按学号聚合；rows 的身份事实源）
     students: List[dict] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    contradictions: List[dict] = field(default_factory=list)
 
 
 def _exam_from_filename(filename: str) -> tuple[Optional[str], Optional[date]]:
@@ -235,9 +237,12 @@ def parse_homeroom_file(
             }
         )
     warnings.extend(_missing_count_warning(rows))
+    contradictions, contradiction_warnings = inspect_import_row_contradictions(rows)
+    warnings.extend(contradiction_warnings)
     result.rows = rows
     result.students = students
     result.warnings = warnings
+    result.contradictions = contradictions
     return result
 
 
@@ -333,7 +338,12 @@ def parse_teaching_file(
         )
         warnings.append(f"已忽略非任教学科列（仅保留「{subject}」）：{detail}")
     warnings.extend(_missing_count_warning(rows))
+    contradictions, contradiction_warnings = inspect_import_row_contradictions(
+        rows, subject_fallback=subject
+    )
+    warnings.extend(contradiction_warnings)
     result.rows = rows
     result.students = students
     result.warnings = warnings
+    result.contradictions = contradictions
     return result

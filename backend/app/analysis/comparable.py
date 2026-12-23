@@ -51,6 +51,12 @@ GRADE_SCORE_LABELS: Dict[int, str] = {
 # 无年级排名的总分口径（+3 为选科等级分之和，绝不从等级分反推名次）
 RANKLESS_TOTAL_TYPES = frozenset({"+3"})
 
+# 校名次取值列中文映射（不同列对应不同参照群体：学籍群体 vs 全年级群体）
+RANK_COLUMN_LABELS: Dict[str, str] = {
+    "xueji_rank": "学籍排名",
+    "grade_rank": "年级排名",
+}
+
 # 同分同名次（min-rank）规则文案
 TIE_RULE_MIN_RANK = "同分同名次（1、2、2、4）"
 NO_GRADE_RANK_INFERENCE_NOTE = "不从等级分反推名次"
@@ -193,7 +199,16 @@ def explain_comparable_mismatch(
     if a.get("regime") != b.get("regime"):
         reasons.append("选科制度/评价标准变化")
     if a.get("ref") != b.get("ref"):
-        reasons.append("参照群体或筛选范围变化")
+        ref_a = a.get("ref") or ""
+        ref_b = b.get("ref") or ""
+        if ref_a.startswith("school_rank:") and ref_b.startswith("school_rank:"):
+            col_a = ref_a.split(":", 1)[1]
+            col_b = ref_b.split(":", 1)[1]
+            label_a = RANK_COLUMN_LABELS.get(col_a, col_a)
+            label_b = RANK_COLUMN_LABELS.get(col_b, col_b)
+            reasons.append(f"排名取值列切换（{label_a} → {label_b}），参照群体不同")
+        else:
+            reasons.append("参照群体或筛选范围变化")
     if a.get("metric") != b.get("metric") or a.get("unit") != b.get("unit"):
         reasons.append("指标或单位不同")
     if not reasons:
@@ -414,6 +429,71 @@ def build_scope_rank_meta(
             f"有效分母 {int(denominator)} 人，{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}"
         ),
     }
+
+
+def compare_year_rank_details(
+    from_detail: Optional[Dict[str, Any]],
+    to_detail: Optional[Dict[str, Any]],
+    *,
+    from_key: Optional[str] = None,
+    to_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """比较两次考试的校名次详情（resolve_year_rank_detail 输出）。
+
+    只有实际取值列（xueji_rank / grade_rank）一致时才允许做名次相减；
+    当取值列在学籍排名与年级排名之间切换时，参照群体不同，不计算名次变化并
+    说明原因，同时由调用方保留两侧原始 rank 与 rank_meta。
+    """
+    mismatch = explain_comparable_mismatch(from_key, to_key)
+    if mismatch is not None:
+        return {
+            "comparable": False,
+            "delta": None,
+            "unit": "rank",
+            "direction": None,
+            "direction_label": None,
+            "text": "—",
+            "reason": mismatch,
+        }
+
+    from_rank = from_detail.get("rank") if from_detail else None
+    to_rank = to_detail.get("rank") if to_detail else None
+    from_col = from_detail.get("column") if from_detail else None
+    to_col = to_detail.get("column") if to_detail else None
+    if (
+        from_rank is not None
+        and to_rank is not None
+        and from_col is not None
+        and to_col is not None
+        and from_col != to_col
+    ):
+        from_label = (
+            from_detail.get("column_label")
+            or RANK_COLUMN_LABELS.get(from_col, str(from_col))
+        )
+        to_label = (
+            to_detail.get("column_label")
+            or RANK_COLUMN_LABELS.get(to_col, str(to_col))
+        )
+        return {
+            "comparable": False,
+            "delta": None,
+            "unit": "rank",
+            "direction": None,
+            "direction_label": None,
+            "text": "—",
+            "reason": f"排名取值列切换（{from_label} → {to_label}），参照群体不同，不计算名次变化",
+        }
+
+    return compare_comparable_values(
+        from_rank,
+        to_rank,
+        unit="rank",
+        from_key=from_key,
+        to_key=to_key,
+        from_missing_reason=(from_detail or {}).get("missing_reason"),
+        to_missing_reason=(to_detail or {}).get("missing_reason"),
+    )
 
 
 def compare_comparable_values(

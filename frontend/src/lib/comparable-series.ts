@@ -41,6 +41,10 @@ export const GRADE_SCORE_LABELS: Readonly<Record<number, string>> = {
 }
 
 export const RANKLESS_TOTAL_TYPES = new Set<string>(['+3'])
+export const RANK_COLUMN_LABELS: Readonly<Record<string, string>> = {
+  xueji_rank: '学籍排名',
+  grade_rank: '年级排名',
+}
 export const TIE_RULE_MIN_RANK = '同分同名次（1、2、2、4）'
 export const NO_GRADE_RANK_INFERENCE_NOTE = '不从等级分反推名次'
 
@@ -264,7 +268,19 @@ export function explainComparableMismatch(
   if (a.total !== b.total) reasons.push(`总分种类不同（${a.total ?? '-'} → ${b.total ?? '-'}）`)
   if (a.sub !== b.sub) reasons.push(`学科不同（${a.sub ?? '-'} → ${b.sub ?? '-'}）`)
   if (a.regime !== b.regime) reasons.push('选科制度/评价标准变化')
-  if (a.ref !== b.ref) reasons.push('参照群体或筛选范围变化')
+  if (a.ref !== b.ref) {
+    const refA = a.ref ?? ''
+    const refB = b.ref ?? ''
+    if (refA.startsWith('school_rank:') && refB.startsWith('school_rank:')) {
+      const colA = refA.slice('school_rank:'.length)
+      const colB = refB.slice('school_rank:'.length)
+      const labelA = RANK_COLUMN_LABELS[colA] ?? colA
+      const labelB = RANK_COLUMN_LABELS[colB] ?? colB
+      reasons.push(`排名取值列切换（${labelA} → ${labelB}），参照群体不同`)
+    } else {
+      reasons.push('参照群体或筛选范围变化')
+    }
+  }
   if (a.metric !== b.metric || a.unit !== b.unit) reasons.push('指标或单位不同')
   return reasons.length > 0 ? reasons.join('；') : '口径标识不一致'
 }
@@ -470,6 +486,294 @@ export function formatRankProvenance(meta: RankMeta): string {
   if (meta.xuejiRule) parts.push(meta.xuejiRule)
   if (meta.tieRule) parts.push(meta.tieRule)
   return parts.join(' · ')
+}
+
+/** 比较两次考试的校名次详情：取值列（学籍排名 vs 年级排名）切换时拒算变化并说明原因。 */
+export function compareYearRankDetails(
+  fromDetail: {
+    rank?: number | null
+    column?: string | null
+    columnLabel?: string | null
+    missingReason?: string | null
+  } | null | undefined,
+  toDetail: {
+    rank?: number | null
+    column?: string | null
+    columnLabel?: string | null
+    missingReason?: string | null
+  } | null | undefined,
+): ComparableDelta {
+  const fromRank = cleanNum(fromDetail?.rank)
+  const toRank = cleanNum(toDetail?.rank)
+  const fromCol = fromDetail?.column ?? null
+  const toCol = toDetail?.column ?? null
+  if (fromRank !== null && toRank !== null && fromCol && toCol && fromCol !== toCol) {
+    const fromLabel = fromDetail?.columnLabel ?? RANK_COLUMN_LABELS[fromCol] ?? fromCol
+    const toLabel = toDetail?.columnLabel ?? RANK_COLUMN_LABELS[toCol] ?? toCol
+    return {
+      comparable: false,
+      value: null,
+      unit: 'rank',
+      direction: null,
+      directionLabel: null,
+      text: '—',
+      reason: `排名取值列切换（${fromLabel} → ${toLabel}），参照群体不同，不计算名次变化`,
+    }
+  }
+  return compareComparableValues(
+    { value: fromRank, missingReason: fromDetail?.missingReason ?? null },
+    { value: toRank, missingReason: toDetail?.missingReason ?? null },
+    'rank',
+  )
+}
+
+/* ------------------------------------------------------------------ */
+/* 稳定考试键与同名异日展示消歧（防同名考试合并覆盖）                   */
+/* ------------------------------------------------------------------ */
+
+/** 为任意考试条目生成稳定键：优先 event:/legacy: 键，绝不退化为裸 exam_name。 */
+export function stableExamKey(exam: {
+  exam_key?: string | null
+  exam_name: string
+  exam_date?: string | null
+}): string {
+  const raw = exam.exam_key?.trim()
+  if (raw && (raw.startsWith('event:') || raw.startsWith('legacy:') || raw !== exam.exam_name)) {
+    return raw
+  }
+  return `legacy:${exam.exam_name}|${exam.exam_date ?? ''}`
+}
+
+/** 当多场考试共享同一 exam_name 时，附带日期或序号生成不冲突的展示标签（供折线/雷达 X 轴使用）。 */
+export function disambiguateExamLabels<
+  T extends { exam_key: string; exam_name: string; exam_date: string | null },
+>(rows: ReadonlyArray<T>): Array<T & { exam_label: string }> {
+  const nameCount = new Map<string, number>()
+  for (const r of rows) {
+    nameCount.set(r.exam_name, (nameCount.get(r.exam_name) ?? 0) + 1)
+  }
+  const seen = new Map<string, number>()
+  return rows.map((r) => {
+    if ((nameCount.get(r.exam_name) ?? 0) <= 1) {
+      return { ...r, exam_label: r.exam_name }
+    }
+    const dateTag = r.exam_date ? r.exam_date.slice(5, 10) : null
+    const base = dateTag ? `${r.exam_name} (${dateTag})` : r.exam_name
+    const count = (seen.get(base) ?? 0) + 1
+    seen.set(base, count)
+    const label = !dateTag || count > 1 ? `${base} #${count}` : base
+    return { ...r, exam_label: label }
+  })
+}
+
+export interface HomeroomExamMatrixRow {
+  exam_key: string
+  exam_name: string
+  exam_label: string
+  exam_date: string | null
+  grade: number | null
+  subjects: Record<string, { score: number | null; grade_score: number | null; percentile: number | null }>
+  totals: Record<
+    string,
+    {
+      score: number | null
+      rank: number | null
+      percentile: number | null
+      rank_column?: string | null
+      rank_fallback_used?: boolean | null
+      rank_rule?: string | null
+    }
+  >
+}
+
+export interface HomeroomRankBreakNotice {
+  totalType: string
+  examKey: string
+  examName: string
+  reason: string
+}
+
+export interface HomeroomTotalRankChartModel {
+  rows: Array<Record<string, string | number | null | undefined>>
+  segmentKeysByTotal: Record<string, string[]>
+  breakNotices: HomeroomRankBreakNotice[]
+  columnLabelByRowTotal: Record<string, Record<string, string | null>>
+}
+
+function reportPct100(v: number | null | undefined): number | null {
+  return cleanNum(v) !== null ? Math.round(v! * 10000) / 100 : null
+}
+
+/** 按稳定 exam_key 汇总班主任学生报告历次矩阵，同名不同事件/不同日期严格分列不互盖。 */
+export function buildHomeroomExamMatrix(report: {
+  subjects?: ReadonlyArray<{
+    subject: string
+    exams: ReadonlyArray<{
+      exam_key?: string | null
+      exam_name: string
+      exam_date?: string | null
+      grade?: number | null
+      score: number | null
+      grade_score?: number | null
+      grade_percentile?: number | null
+    }>
+  }>
+  totals?: ReadonlyArray<{
+    total_type: string
+    exams: ReadonlyArray<{
+      exam_key?: string | null
+      exam_name: string
+      exam_date?: string | null
+      grade?: number | null
+      score: number | null
+      rank?: number | null
+      grade_percentile?: number | null
+      rank_column?: string | null
+      rank_fallback_used?: boolean | null
+      rank_rule?: string | null
+    }>
+  }>
+} | null | undefined): HomeroomExamMatrixRow[] {
+  if (!report) return []
+  const examMap = new Map<string, Omit<HomeroomExamMatrixRow, 'exam_label'>>()
+
+  const rowOf = (
+    examKey: string,
+    examName: string,
+    examDate: string | null,
+    grade: number | null,
+  ): Omit<HomeroomExamMatrixRow, 'exam_label'> => {
+    let row = examMap.get(examKey)
+    if (!row) {
+      row = {
+        exam_key: examKey,
+        exam_name: examName,
+        exam_date: examDate ?? null,
+        grade: grade ?? null,
+        subjects: {},
+        totals: {},
+      }
+      examMap.set(examKey, row)
+    }
+    if (!row.exam_date && examDate) row.exam_date = examDate
+    if (row.grade == null && grade != null) row.grade = grade
+    return row
+  }
+
+  for (const t of report.totals ?? []) {
+    for (const e of t.exams) {
+      const key = stableExamKey(e)
+      rowOf(key, e.exam_name, e.exam_date ?? null, e.grade ?? null).totals[t.total_type] = {
+        score: e.score,
+        rank: e.rank ?? null,
+        percentile: reportPct100(e.grade_percentile),
+        rank_column: e.rank_column ?? null,
+        rank_fallback_used: e.rank_fallback_used ?? null,
+        rank_rule: e.rank_rule ?? null,
+      }
+    }
+  }
+
+  for (const sub of report.subjects ?? []) {
+    for (const e of sub.exams) {
+      const key = stableExamKey(e)
+      rowOf(key, e.exam_name, e.exam_date ?? null, e.grade ?? null).subjects[sub.subject] = {
+        score: e.score,
+        grade_score: e.grade_score ?? null,
+        percentile: reportPct100(e.grade_percentile),
+      }
+    }
+  }
+
+  const list = Array.from(examMap.values())
+  list.sort(
+    (a, b) =>
+      (a.exam_date ?? '').localeCompare(b.exam_date ?? '') ||
+      a.exam_name.localeCompare(b.exam_name) ||
+      a.exam_key.localeCompare(b.exam_key),
+  )
+  return disambiguateExamLabels(list)
+}
+
+/** 为图B（总分校名次走势）按 rank_column 分段建图：学籍排名 ↔ 年级排名切换时物理断线并输出说明。 */
+export function buildHomeroomTotalRankChart(
+  examMatrix: ReadonlyArray<HomeroomExamMatrixRow>,
+  rankTotalTypes: ReadonlyArray<string>,
+  ctx: { academicYearId?: number | null; grade?: number | null } = {},
+): HomeroomTotalRankChartModel {
+  const rows: Array<Record<string, string | number | null | undefined>> = examMatrix.map((row) => ({
+    exam_key: row.exam_key,
+    exam_name: row.exam_label,
+  }))
+  const segmentKeysByTotal: Record<string, string[]> = {}
+  const breakNotices: HomeroomRankBreakNotice[] = []
+  const columnLabelByRowTotal: Record<string, Record<string, string | null>> = {}
+
+  for (const row of examMatrix) {
+    columnLabelByRowTotal[row.exam_label] = {}
+  }
+
+  for (const totalType of rankTotalTypes) {
+    const option: ComparableMetricOption = {
+      id: `year_rank:${totalType}`,
+      metric: 'year_rank',
+      label: `${totalTypeDisplayLabel(totalType)}校名次`,
+      shortLabel: totalTypeDisplayLabel(totalType),
+      unit: 'rank',
+      unitLabel: '名',
+      smallerIsBetter: true,
+      totalType,
+      yAxisDomain: ['auto', 'auto'],
+      yAxisReversed: true,
+      description: '总分校名次走势（取值列在学籍排名与年级排名间切换时自动断线）',
+    }
+    const rawPoints = examMatrix.map((row) => {
+      const cell = row.totals[totalType]
+      const col = cell?.rank_column ?? null
+      columnLabelByRowTotal[row.exam_label][totalType] = col ? (RANK_COLUMN_LABELS[col] ?? col) : null
+      const refGroup = col ? `school_rank:${col}` : 'school_rank:unspecified'
+      const comparableKey = buildComparableKey({
+        academicYearId: ctx.academicYearId ?? null,
+        grade: row.grade ?? ctx.grade ?? null,
+        totalType,
+        referenceGroup: refGroup,
+        metric: 'year_rank',
+        unit: 'rank',
+      })
+      return {
+        examKey: row.exam_key,
+        examName: row.exam_label,
+        examDate: row.exam_date,
+        dateLabel: row.exam_label,
+        value: cell?.rank ?? null,
+        comparableKey,
+        missingReason: cell?.rank == null ? `本场缺少${totalTypeDisplayLabel(totalType)}校名次` : null,
+        meta: { rankColumn: col },
+      }
+    })
+
+    const series = buildComparableSeries(option, `homeroom-profile-rank:${totalType}`, rawPoints)
+    const segKeys = series.segmentKeys.map((seg) => `__rank__${totalType}__${seg}`)
+    segmentKeysByTotal[totalType] = segKeys
+    for (let idx = 0; idx < examMatrix.length; idx += 1) {
+      for (let sIdx = 0; sIdx < series.segmentKeys.length; sIdx += 1) {
+        rows[idx][segKeys[sIdx]] = series.chartRows[idx][series.segmentKeys[sIdx]] ?? null
+      }
+    }
+    for (const notice of series.breakNotices) {
+      if (notice.kind === 'comparable_break') {
+        const pt = series.points[notice.index]
+        breakNotices.push({
+          totalType,
+          examKey: pt?.examKey ?? '',
+          examName: notice.examName,
+          reason: notice.reason,
+        })
+      }
+    }
+  }
+
+  return { rows, segmentKeysByTotal, breakNotices, columnLabelByRowTotal }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1119,7 +1423,7 @@ export interface TeachingDashboardPointMeta {
 }
 
 function examKeyOfSummary(exam: ExamSummary): string {
-  return exam.exam_key ?? exam.exam_name
+  return stableExamKey(exam)
 }
 
 function shortExamDate(date: string | null): string {

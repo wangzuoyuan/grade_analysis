@@ -107,7 +107,7 @@ export function ImportsPreviewTable({ items, examChoices = {}, onExamChoice }: {
                   </p>
                 ) : null}
                 {it.warnings.length > 0 || it.new_students.length > 0 ? (
-                  <details className="mt-1">
+                  <details className="mt-1" open={it.warnings.some((w) => w.startsWith('矛盾字段提示'))}>
                     <summary className="cursor-pointer text-xs text-brand-600">
                       展开明细（警告 {String(it.warnings.length)} 条 · 新学生{' '}
                       {String(it.new_students.length)} 人）

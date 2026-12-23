@@ -239,7 +239,138 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.match(teachingReport, /compareComparableValues/)
   assert.doesNotMatch(teachingReport, /latest\.grade_score \?\? latest\.score/, '打印页不得混用等级分与原始分')
 
-  // 班主任档案：复用共享比较函数与 +3 无排名说明
+  // 班主任档案：复用共享比较函数、稳定 exam_key 与图B 名次列切换断线
   assert.match(homeroomProfile, /from '@\/lib\/comparable-series'/)
   assert.match(homeroomProfile, /cmp\.direction === 'flat' \? '持平'/)
+  assert.match(homeroomProfile, /stableExamKey\(e\)/, 'examMatrix 必须按稳定 exam_key 分组')
+  assert.doesNotMatch(homeroomProfile, /examMap\.get\(exam_name\)/, '禁止按裸 exam_name 作为 examMatrix 键')
+  assert.match(homeroomProfile, /<TableRow key=\{row\.exam_key\}>/, '明细表行 key 必须用 exam_key')
+  assert.match(homeroomProfile, /exam_key: row\.exam_key/, '雷达行 key 必须用 exam_key')
+  assert.match(homeroomProfile, /buildHomeroomTotalRankChart/, '图B 必须按 rank_column 分段断线')
+  assert.match(homeroomProfile, /名次列切换断线说明/)
+})
+
+test('审核 P1 #1：校名次取值列切换（学籍排名 ↔ 年级排名）拒算变化，图B 物理断线并输出说明', () => {
+  // 双向切换均拒算变化
+  const fwd = cmp.compareYearRankDetails(
+    { rank: 10, column: 'xueji_rank', columnLabel: '学籍排名' },
+    { rank: 20, column: 'grade_rank', columnLabel: '年级排名' },
+  )
+  assert.equal(fwd.comparable, false)
+  assert.equal(fwd.value, null)
+  assert.match(fwd.reason, /学籍排名 → 年级排名/)
+
+  const rev = cmp.compareYearRankDetails(
+    { rank: 20, column: 'grade_rank', columnLabel: '年级排名' },
+    { rank: 10, column: 'xueji_rank', columnLabel: '学籍排名' },
+  )
+  assert.equal(rev.comparable, false)
+  assert.equal(rev.value, null)
+  assert.match(rev.reason, /年级排名 → 学籍排名/)
+
+  // 同列正常计算
+  const same = cmp.compareYearRankDetails(
+    { rank: 20, column: 'grade_rank' },
+    { rank: 15, column: 'grade_rank' },
+  )
+  assert.equal(same.comparable, true)
+  assert.equal(same.value, -5)
+  assert.equal(same.text, '前进 5 名')
+
+  // 图B：学籍排名 → 年级排名 → 学籍排名 必须物理拆成 3 段并输出 2 条断线说明
+  const switchedMatrix = cmp.buildHomeroomExamMatrix({
+    subjects: [],
+    totals: [
+      {
+        total_type: '主三门',
+        exams: [
+          { exam_key: 'event:1', exam_name: '一模', exam_date: '2026-01-10', grade: 2, score: 250, rank: 10, rank_column: 'xueji_rank' },
+          { exam_key: 'event:2', exam_name: '二模', exam_date: '2026-02-10', grade: 2, score: 250, rank: 20, rank_column: 'grade_rank' },
+          { exam_key: 'event:3', exam_name: '三模', exam_date: '2026-03-10', grade: 2, score: 255, rank: 12, rank_column: 'xueji_rank' },
+        ],
+      },
+    ],
+  })
+  const chart = cmp.buildHomeroomTotalRankChart(switchedMatrix, ['主三门'], { academicYearId: 1 })
+  const segs = chart.segmentKeysByTotal['主三门']
+  assert.equal(segs.length, 3, '两次列切换应拆为 3 条独立线段，绝不跨列连线')
+  assert.equal(chart.rows[0][segs[0]], 10)
+  assert.equal(chart.rows[1][segs[0]], null)
+  assert.equal(chart.rows[1][segs[1]], 20)
+  assert.equal(chart.rows[2][segs[1]], null)
+  assert.equal(chart.rows[2][segs[2]], 12)
+  assert.equal(chart.breakNotices.length, 2)
+  assert.match(chart.breakNotices[0].reason, /学籍排名 → 年级排名/)
+  assert.match(chart.breakNotices[1].reason, /年级排名 → 学籍排名/)
+
+  // 同列连续考试保持 1 段，不断线
+  const sameColMatrix = cmp.buildHomeroomExamMatrix({
+    subjects: [],
+    totals: [
+      {
+        total_type: '主三门',
+        exams: [
+          { exam_key: 'event:1', exam_name: '一模', exam_date: '2026-01-10', grade: 2, score: 250, rank: 10, rank_column: 'xueji_rank' },
+          { exam_key: 'event:2', exam_name: '二模', exam_date: '2026-02-10', grade: 2, score: 260, rank: 8, rank_column: 'xueji_rank' },
+        ],
+      },
+    ],
+  })
+  const sameChart = cmp.buildHomeroomTotalRankChart(sameColMatrix, ['主三门'], { academicYearId: 1 })
+  assert.equal(sameChart.segmentKeysByTotal['主三门'].length, 1)
+  assert.equal(sameChart.breakNotices.length, 0)
+})
+
+test('审核 P1 #2：同名不同事件/不同日期考试不互相覆盖，不拼接不存在的成绩行', () => {
+  // 复现场景：两场均名为「月考」，event:101（09-01，250 + 语文 90）与 event:102（10-01，265，无语文）
+  const matrix = cmp.buildHomeroomExamMatrix({
+    totals: [
+      {
+        total_type: '主三门',
+        exams: [
+          { exam_key: 'event:101', exam_name: '月考', exam_date: '2025-09-01', score: 250, rank: 10, rank_column: 'xueji_rank' },
+          { exam_key: 'event:102', exam_name: '月考', exam_date: '2025-10-01', score: 265, rank: 6, rank_column: 'xueji_rank' },
+        ],
+      },
+    ],
+    subjects: [
+      {
+        subject: '语文',
+        exams: [
+          { exam_key: 'event:101', exam_name: '月考', exam_date: '2025-09-01', score: 90, grade_percentile: 0.2 },
+        ],
+      },
+    ],
+  })
+  assert.equal(matrix.length, 2, '两场同名考试必须保留为两行')
+  assert.equal(matrix[0].exam_key, 'event:101')
+  assert.equal(matrix[0].exam_date, '2025-09-01')
+  assert.equal(matrix[0].totals['主三门'].score, 250)
+  assert.equal(matrix[0].subjects['语文'].score, 90)
+  assert.equal(matrix[1].exam_key, 'event:102')
+  assert.equal(matrix[1].exam_date, '2025-10-01')
+  assert.equal(matrix[1].totals['主三门'].score, 265)
+  assert.equal(matrix[1].subjects['语文'], undefined, '第二场月考不得拼入第一场的语文成绩')
+  assert.notEqual(matrix[0].exam_label, matrix[1].exam_label, '同名考试展示标签应消歧')
+  assert.match(matrix[0].exam_label, /09-01/)
+  assert.match(matrix[1].exam_label, /10-01/)
+
+  // 旧库无 exam_key 或裸 exam_name 时也按 exam_name|exam_date 稳定分离
+  const legacyMatrix = cmp.buildHomeroomExamMatrix({
+    totals: [
+      {
+        total_type: '主三门',
+        exams: [
+          { exam_key: '月考', exam_name: '月考', exam_date: '2025-09-05', score: 240, rank: 15 },
+          { exam_key: null, exam_name: '月考', exam_date: '2025-10-05', score: 255, rank: 11 },
+        ],
+      },
+    ],
+    subjects: [],
+  })
+  assert.equal(legacyMatrix.length, 2)
+  assert.equal(legacyMatrix[0].exam_key, 'legacy:月考|2025-09-05')
+  assert.equal(legacyMatrix[1].exam_key, 'legacy:月考|2025-10-05')
+  assert.equal(legacyMatrix[0].totals['主三门'].score, 240)
+  assert.equal(legacyMatrix[1].totals['主三门'].score, 255)
 })

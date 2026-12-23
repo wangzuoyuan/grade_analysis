@@ -851,7 +851,7 @@ def _deduplicate_entries(db, entries, selector=None, roots=None):
             first.conflict = {**(first.conflict or {}), "fields": fields, "duplicate_source": True}
             first.conflict_fact = entry.fact
     result = list(grouped.values())
-    if selector and not selector.startswith(("event:", "legacy:")) and len({fact_key(db, e.fact, roots) for e in result if e.fact.exam_event_id}) > 1:
+    if selector and not selector.startswith(("event:", "legacy:")) and len({fact_key(db, e.fact, roots) for e in result}) > 1:
         raise InvalidScopeParam("同名考试对应多场记录，请按日期和考试标识选择")
     return result
 

@@ -2836,25 +2836,26 @@ def student_report(
         .all()
     )
 
-    facts = q.homeroom_facts(db, ctx, identity_ids=[person_id])
+    entries = q.readable_facts(db, ctx, member_ids=[person_id])
+    facts = [e.fact for e in entries]
     subject_facts = [f for f in facts if f.total_type is None]
     total_facts = [f for f in facts if f.total_type is not None]
     identity = db.get(WsStudentIdentity, person_id)
     person_xueji = identity.xueji if identity is not None else None
 
-    from app.analysis import comparable as cmp
     from app.api.students import _fact_grade
 
     bound_class = db.get(AdministrativeClass, ctx.class_ids[0])
     class_grade = int(bound_class.grade) if bound_class and bound_class.grade in (1, 2, 3) else None
 
-    # 2026-10 用户裁决：两域成绩不互通，画像/打印只读本域事实。
+    # 2026-10 用户裁决：两域成绩不互通，画像/打印只读本域事实（经 readable_facts
+    # 根事件去重，避免已归并事件重计，同名异日分开）。
     # 2026-10-22 列序拍板：学科/总分按规范序输出（年级 = 该生最新一场
     # 可定位年级的考试事件；年级不可得 → 总分回退字母序）。
     report_grade = _report_grade_of(db, facts)
     grouped: dict = {}
     for fact in sorted(
-        subject_facts, key=lambda f: (f.exam_date is None, f.exam_date or date.min, f.id)
+        subject_facts, key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id)
     ):
         grouped.setdefault(fact.subject, []).append(
             _exam_entry(fact, "homeroom", db, grade=_fact_grade(db, fact, class_grade))
@@ -2865,23 +2866,15 @@ def student_report(
     ]
     totals_grouped: dict = {}
     for fact in sorted(
-        total_facts, key=lambda f: (f.exam_date is None, f.exam_date or date.min, f.id)
+        total_facts, key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id)
     ):
-        detail = (
-            cmp.resolve_year_rank_detail(
-                fact.xueji_rank, fact.grade_rank, person_xueji, total_type=fact.total_type
-            )
-            if fact.score is not None
-            else None
-        )
         totals_grouped.setdefault(fact.total_type, []).append(
-            # 总分行带名次与实际取值列/学籍回退说明；缺考不取残留名次
+            # 总分行带名次与实际取值列/学籍回退说明（A1 缺考/非法屏蔽残留名次）
             _exam_entry(
                 fact,
                 "homeroom",
                 db,
-                rank=detail["rank"] if detail is not None else None,
-                rank_detail=detail,
+                xueji=person_xueji,
                 grade=_fact_grade(db, fact, class_grade),
             )
         )

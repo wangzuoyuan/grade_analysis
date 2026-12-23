@@ -39,6 +39,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from app.api import _queries as q
 from app.analysis import comparable as cmp
 from app.analysis import definitions as defs
+from app.analysis import validity as val
 from app.core.context import WorkspaceContext
 from app.core.errors import InvalidScopeParam, ResourceOutOfScope
 
@@ -280,14 +281,17 @@ def _collect_class_facts(db, ctx: WorkspaceContext, exam_name: str, roster: Sequ
 
 def _side_reason(fact, need_percentile: bool = False, need_grade_score: bool = False) -> Optional[str]:
     """单侧缺失说明（调用方拼上「上次考试/本次考试」前缀）：
-    行缺失 → 缺考（score NULL）→ 字段缺失。"""
+    行缺失 → 缺考（score NULL）/原始分无效 → 字段缺失。"""
     if fact is None:
         return "无此成绩行"
-    if fact.score is None:
+    fv = val.evaluate_fact_validity(fact, subject=fact.subject, total_type=fact.total_type)
+    if fv.status == val.STATUS_INVALID_SCORE:
+        return "原始分无效"
+    if not fv.is_valid:
         return "缺考"
-    if need_percentile and defs.normalized_percentile(fact.grade_percentile) is None:
+    if need_percentile and fv.grade_percentile is None:
         return "年级百分位未导入"
-    if need_grade_score and getattr(fact, "grade_score", None) is None:
+    if need_grade_score and fv.grade_score is None:
         return "等级分未导入"
     return None
 
@@ -307,20 +311,11 @@ def _subject_change_item(
     *,
     comparable_mismatch: Optional[str] = None,
 ) -> dict:
-    # 缺考纪律（score=NULL）：该场该科不可比，百分位/等级分一律不取
-    # （行内残留的旧指标值绝不冒充本次成绩），只报缺考原因。
-    def _pct(fact):
-        if fact is None or fact.score is None:
-            return None
-        return defs.normalized_percentile(getattr(fact, "grade_percentile", None))
-
-    def _grade(fact):
-        if fact is None or fact.score is None:
-            return None
-        return getattr(fact, "grade_score", None)
-
-    from_pct, to_pct = _pct(from_fact), _pct(to_fact)
-    from_grade, to_grade = _grade(from_fact), _grade(to_fact)
+    # A1 + A2 统一口径：缺考或原始分无效时，百分位/等级分一律屏蔽为 None
+    from_fv = val.evaluate_fact_validity(from_fact, subject=subject)
+    to_fv = val.evaluate_fact_validity(to_fact, subject=subject)
+    from_pct, to_pct = from_fv.grade_percentile, to_fv.grade_percentile
+    from_grade, to_grade = from_fv.grade_score, to_fv.grade_score
 
     pct_missing_reason = comparable_mismatch or _join_reasons(
         _side_reason(from_fact, need_percentile=True),
@@ -365,14 +360,14 @@ def _subject_change_item(
         "subject": subject,
         "from": {
             "present": from_fact is not None,
-            "score": from_fact.score if from_fact is not None else None,
+            "score": from_fv.score,
             "percentile": round(from_pct, 4) if from_pct is not None else None,
             "grade_score": from_grade,
             "grade_label": cmp.grade_label_of(from_grade),
         },
         "to": {
             "present": to_fact is not None,
-            "score": to_fact.score if to_fact is not None else None,
+            "score": to_fv.score,
             "percentile": round(to_pct, 4) if to_pct is not None else None,
             "grade_score": to_grade,
             "grade_label": cmp.grade_label_of(to_grade),
@@ -402,29 +397,30 @@ def _total_change(
                 "rank": None,
                 "rank_basis": None,
                 "rank_meta": None,
-            }
-        # 缺考（score=NULL）：行在但名次不取——行内残留名次绝不冒充成绩
-        if fact.score is None:
+            }, None
+        fv = val.evaluate_fact_validity(fact, xueji=xueji, total_type=total_type)
+        if not fv.is_valid:
+            # 缺考或原始分无效：行内残留名次一律屏蔽
             return {
                 "present": True,
                 "score": None,
                 "rank": None,
                 "rank_basis": None,
                 "rank_meta": None,
-            }
+            }, fv
         detail = cmp.resolve_year_rank_detail(
-            fact.xueji_rank, fact.grade_rank, xueji, total_type=total_type
+            fv.xueji_rank, fv.grade_rank, xueji, total_type=total_type
         )
         return {
             "present": True,
-            "score": fact.score,
+            "score": fv.score,
             "rank": detail["rank"],
             "rank_basis": detail["basis"],
             "rank_meta": detail,
-        }
+        }, fv
 
-    from_side = _side(from_fact)
-    to_side = _side(to_fact)
+    from_side, from_fv = _side(from_fact)
+    to_side, to_fv = _side(to_fact)
     label = "主三门" if total_type == MAIN3_TOTAL_TYPE else f"{total_type}总分"
     if comparable_mismatch is not None:
         missing_reason = comparable_mismatch
@@ -432,13 +428,15 @@ def _total_change(
         missing_reason = "教学域只有任教学科事实，无总分（绝不跨域取数）"
     else:
         reasons = []
-        for side_label, fact, side in (
-            ("上次", from_fact, from_side),
-            ("本次", to_fact, to_side),
+        for side_label, fv, side in (
+            ("上次", from_fv, from_side),
+            ("本次", to_fv, to_side),
         ):
             if not side["present"]:
                 reasons.append(f"{side_label}考试{label}成绩行缺失")
-            elif fact.score is None:
+            elif fv is not None and fv.status == val.STATUS_INVALID_SCORE:
+                reasons.append(f"{side_label}考试{label}原始分无效")
+            elif fv is not None and not fv.is_valid:
                 reasons.append(f"{side_label}考试{label}缺考")
             elif side["rank"] is None:
                 if total_type in cmp.RANKLESS_TOTAL_TYPES:
@@ -450,10 +448,15 @@ def _total_change(
     rank_direction = None
     rank_change_text = None
     if comparable_mismatch is None and from_side["rank"] is not None and to_side["rank"] is not None:
-        rank_cmp = cmp.compare_comparable_values(from_side["rank"], to_side["rank"], unit="rank")
-        rank_change = int(rank_cmp["delta"])  # 负=名次变小=上升；0=持平
-        rank_direction = rank_cmp["direction_label"]
-        rank_change_text = rank_cmp["text"]
+        # 校名次相减前核验实际取值列（学籍排名 vs 年级排名）一致；
+        # 列切换时保留两侧原始 rank 与 rank_meta，变化置空并注明原因。
+        rank_cmp = cmp.compare_year_rank_details(from_side["rank_meta"], to_side["rank_meta"])
+        if rank_cmp["comparable"]:
+            rank_change = int(rank_cmp["delta"])  # 负=名次变小=上升；0=持平
+            rank_direction = rank_cmp["direction_label"]
+            rank_change_text = rank_cmp["text"]
+        elif missing_reason is None:
+            missing_reason = rank_cmp["reason"]
     return {
         "total_type": total_type,
         "from": from_side,
@@ -631,15 +634,24 @@ def _basis_records_homeroom(
     records: Dict[int, dict] = {}
     for pid in person_ids:
         main3 = (total_rows.get(pid) or {}).get(MAIN3_TOTAL_TYPE)
-        if main3 is None or main3.score is None:
-            continue  # 基准行缺考/缺失 → 不进可比集合（绝不转 0）
+        if main3 is None:
+            continue
+        xueji = xueji_map.get(pid) if xueji_map else None
+        fv = val.evaluate_fact_validity(
+            main3,
+            xueji=xueji,
+            total_type=MAIN3_TOTAL_TYPE,
+        )
+        if not fv.is_valid:
+            continue  # 基准行缺考/非法 → 不进可比集合（绝不转 0）
+        rank_detail = cmp.resolve_year_rank_detail(
+            fv.xueji_rank, fv.grade_rank, xueji, total_type=MAIN3_TOTAL_TYPE
+        )
         records[pid] = {
-            "score": main3.score,
-            "percentile": defs.normalized_percentile(main3.grade_percentile),
-            "rank": defs.resolve_year_rank(
-                main3.xueji_rank, main3.grade_rank,
-                xueji_map.get(pid) if xueji_map else None,
-            ),
+            "score": fv.score,
+            "percentile": fv.grade_percentile,
+            "rank": rank_detail["rank"],
+            "rank_column": rank_detail["column"],
             "grade_score": None,
         }
     return records
@@ -649,13 +661,16 @@ def _basis_records_teaching(subject_rows, person_ids, subject: str) -> Dict[int,
     records: Dict[int, dict] = {}
     for pid in person_ids:
         row = subject_rows.get(pid, {}).get(subject)
-        if row is None or row.score is None:
+        if row is None:
+            continue
+        fv = val.evaluate_fact_validity(row, subject=subject)
+        if not fv.is_valid:
             continue
         records[pid] = {
-            "score": row.score,
-            "percentile": defs.normalized_percentile(row.grade_percentile),
+            "score": fv.score,
+            "percentile": fv.grade_percentile,
             "rank": None,  # 教学域无年级名次；组内名次用 min_ranks 另算
-            "grade_score": getattr(row, "grade_score", None),
+            "grade_score": fv.grade_score,
         }
     return records
 
@@ -726,11 +741,17 @@ def _build_group(
             if score_avg is None:
                 score_reason = "组内没有成对单科分数"
         changes: List[int] = []
+        column_mismatch_pids: List[int] = []
         if rank_basis == "year_rank":
             for pid in person_ids:
                 base_rank, cur_rank = from_records[pid]["rank"], to_records[pid]["rank"]
+                base_col = from_records[pid].get("rank_column")
+                cur_col = to_records[pid].get("rank_column")
                 if base_rank is not None and cur_rank is not None:
-                    changes.append(int(cur_rank) - int(base_rank))
+                    if base_col is not None and cur_col is not None and base_col != cur_col:
+                        column_mismatch_pids.append(pid)
+                    else:
+                        changes.append(int(cur_rank) - int(base_rank))
         else:  # class_min_rank：教学域组内名次（同分同名次 min-rank 共享口径）
             from_ranks = defs.min_ranks([(pid, from_records[pid]["score"]) for pid in person_ids])
             to_ranks = defs.min_ranks([(pid, to_records[pid]["score"]) for pid in person_ids])
@@ -739,11 +760,18 @@ def _build_group(
                     changes.append(int(to_ranks[pid]) - int(from_ranks[pid]))
         rank_change = _rank_summary(changes)
         rank_change["rank_basis"] = rank_basis
+        if rank_basis == "year_rank":
+            rank_change["excluded_column_mismatch_n"] = len(column_mismatch_pids)
+            rank_change["excluded_column_mismatch_person_ids"] = sorted(column_mismatch_pids)
+            if not changes and column_mismatch_pids:
+                rank_change["missing_reason"] = (
+                    "组内成对名次取值列切换（学籍排名与年级排名不一致），参照群体不同，不计算名次变化"
+                )
         rank_change["rank_meta"] = (
             {
                 "column": "xueji_rank/grade_rank",
                 "denominator": len(changes),
-                "xueji_rule": "学籍=1优先学籍排名（缺时回退年级排名）；学籍非1只取年级排名",
+                "xueji_rule": "学籍=1优先学籍排名（缺时回退年级排名）；学籍非1只取年级排名；前后取值列切换时不计入名次变化",
                 "tie_rule": f"来源校名次列；{cmp.NO_GRADE_RANK_INFERENCE_NOTE}",
             }
             if rank_basis == "year_rank"
@@ -784,8 +812,14 @@ def class_change_decomposition(db, scope, from_exam, to_exam) -> dict:
     to_date = _exam_date_of(db, ctx, to_exam)
     _ensure_date_order(from_date, to_date)
 
-    roster_from = set(_roster_at(db, ctx, from_exam, from_date))
-    roster_to = set(_roster_at(db, ctx, to_exam, to_date))
+    if ctx.data_domain == "teaching":
+        scope_from = val.resolve_exam_applicable_scope(db, ctx, from_exam)
+        scope_to = val.resolve_exam_applicable_scope(db, ctx, to_exam)
+        roster_from = set(scope_from.applicable_member_ids)
+        roster_to = set(scope_to.applicable_member_ids)
+    else:
+        roster_from = set(_roster_at(db, ctx, from_exam, from_date))
+        roster_to = set(_roster_at(db, ctx, to_exam, to_date))
     subject_rows_from, total_rows_from = _collect_class_facts(db, ctx, from_exam, roster_from)
     subject_rows_to, total_rows_to = _collect_class_facts(db, ctx, to_exam, roster_to)
 

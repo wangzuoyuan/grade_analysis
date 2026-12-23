@@ -21,6 +21,7 @@ from app.api import current_teacher_id, domain_endpoint
 from app.api.exam_events import canonical_id
 from app.analysis import comparable as cmp
 from app.analysis.definitions import order_subjects, order_totals, resolve_year_rank
+from app.analysis import validity as val
 from app.api.schemas import (
     Metadata,
     PersonInfo,
@@ -200,28 +201,55 @@ def _exam_entry(
     source_domain: str,
     db=None,
     rank: Optional[int] = None,
+    xueji: Optional[int] = None,
     *,
     rank_detail: Optional[dict] = None,
     grade: Optional[int] = None,
 ) -> ProfileExam:
-    exam_key = q.fact_key(db, fact) if db is not None and fact.exam_event_id else fact.exam_name
-    valid_score = fact.score is not None
-    resolved_rank = rank_detail["rank"] if rank_detail is not None else rank
+    if db is not None:
+        exam_key = q.fact_key(db, fact)
+    elif fact.exam_event_id:
+        exam_key = f"event:{fact.exam_event_id}"
+    else:
+        exam_key = f"legacy:{fact.exam_name}|{q.display_exam_date(fact) or ''}"
+
+    fv = val.evaluate_fact_validity(
+        fact,
+        xueji=xueji,
+        subject=fact.subject,
+        total_type=fact.total_type,
+    )
+    # A1 + A2 统一口径：缺考/非法原始分一律屏蔽残留指标与名次；
+    # 实考总分行按清理后的学籍/年级名次解析实际列与回退说明。
+    effective_detail = None
+    if fv.is_valid and fact.total_type is not None:
+        effective_detail = (
+            rank_detail
+            if rank_detail is not None
+            else cmp.resolve_year_rank_detail(
+                fv.xueji_rank, fv.grade_rank, xueji, total_type=fact.total_type
+            )
+        )
+    effective_rank = (
+        (rank if rank is not None else effective_detail["rank"])
+        if effective_detail is not None
+        else None
+    )
     return ProfileExam(
         exam_name=q.exam_label(db, exam_key) if db is not None and fact.exam_event_id else fact.exam_name,
         exam_key=exam_key,
         exam_date=q.display_exam_date(fact),
         grade=grade,
-        score=fact.score,
-        grade_score=fact.grade_score,
-        grade_label=cmp.grade_label_of(fact.grade_score) if valid_score else None,
-        grade_percentile=fact.grade_percentile,
-        xueji_rank=fact.xueji_rank if fact.total_type is None and valid_score else None,
-        # 2026-10-22：总分行带校名次（学籍名次优先）；单科行调用方不传，恒 None。
-        rank=resolved_rank,
-        rank_column=rank_detail.get("column") if rank_detail is not None else None,
-        rank_fallback_used=rank_detail.get("fallback_used") if rank_detail is not None else None,
-        rank_rule=rank_detail.get("xueji_rule") if rank_detail is not None else None,
+        score=fv.score,
+        grade_score=fv.grade_score,
+        grade_label=cmp.grade_label_of(fv.grade_score) if fv.is_valid else None,
+        grade_percentile=fv.grade_percentile,
+        xueji_rank=fv.xueji_rank if fact.total_type is None and fv.is_valid else None,
+        # 2026-10-22：总分行带校名次（学籍名次优先）；单科行恒 None；缺考/非法屏蔽。
+        rank=effective_rank,
+        rank_column=effective_detail.get("column") if effective_detail is not None else None,
+        rank_fallback_used=effective_detail.get("fallback_used") if effective_detail is not None else None,
+        rank_rule=effective_detail.get("xueji_rule") if effective_detail is not None else None,
         source_domain=source_domain,
     )
 
@@ -315,21 +343,13 @@ def homeroom_student_profile(
         total_facts,
         key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id),
     ):
-        detail = (
-            cmp.resolve_year_rank_detail(
-                fact.xueji_rank, fact.grade_rank, person_xueji, total_type=fact.total_type
-            )
-            if fact.score is not None
-            else None
-        )
         totals_grouped.setdefault(fact.total_type, []).append(
-            # 总分行带名次与实际取值列/学籍回退说明；缺考不取残留名次
+            # 总分行带名次与实际取值列/学籍回退说明（A1 缺考/非法屏蔽残留名次）
             _exam_entry(
                 fact,
                 "homeroom",
                 db,
-                rank=detail["rank"] if detail is not None else None,
-                rank_detail=detail,
+                xueji=person_xueji,
                 grade=_fact_grade(db, fact, class_grade),
             )
         )

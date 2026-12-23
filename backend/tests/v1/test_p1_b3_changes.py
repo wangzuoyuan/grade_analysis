@@ -161,7 +161,7 @@ def b3_seed(v1_seed):
     fact("homeroom", h, xin_h.id, EXAM_FROM, from_date, "数学", None, 118.0, percentile=0.45)
     fact("homeroom", h, xin_h.id, EXAM_TO, to_date, "数学", None, 118.0, percentile=0.45)
     total("homeroom", h, ren_h.id, EXAM_FROM, from_date, 500.0, 0.45, grade_rank=200)
-    total("homeroom", h, ren_h.id, EXAM_TO, to_date, 510.0, 0.44, xueji=205)
+    total("homeroom", h, ren_h.id, EXAM_TO, to_date, 510.0, 0.44, grade_rank=205)
 
     # ── 未：可比但一模百分位/名次均未导入（分箱 ungrouped 样本）──
     total("homeroom", h, wei_h.id, EXAM_FROM, from_date, 460.0, None)

@@ -54,6 +54,7 @@ import {
   loadRememberedMetric,
   NO_GRADE_RANK_INFERENCE_NOTE,
   saveRememberedMetric,
+  stableExamKey,
   TIE_RULE_MIN_RANK,
   type ComparableDelta,
   type ComparableMetricOption,
@@ -206,11 +207,11 @@ export default function StudentPage() {
     setRanks(new Map())
     fetchStudent('teaching', personId, scopeQ)
       .then(async (p) => {
-        // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表（优先 exam_key）
+        // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表（使用稳定 exam_key）
         const examKeys = Array.from(
           new Set(
             (p.subjects ?? []).flatMap((s) =>
-              (s.exams ?? []).map((e) => e.exam_key ?? e.exam_name),
+              (s.exams ?? []).map((e) => stableExamKey(e)),
             ),
           ),
         )
@@ -267,7 +268,7 @@ export default function StudentPage() {
     const points: TeachingArchiveExamInput[] = []
     for (const group of profile?.subjects ?? []) {
       for (const e of group.exams ?? []) {
-        const key = e.exam_key ?? e.exam_name
+        const key = stableExamKey(e)
         const extra = ranks.get(key) ?? ranks.get(e.exam_name)
         points.push({
           examKey: key,

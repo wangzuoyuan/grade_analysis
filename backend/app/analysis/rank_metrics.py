@@ -120,8 +120,10 @@ def rank_range_filter(
                 profile = profiles.get((row.exam_id, row.student_id), {})
                 if class_num is not None and profile.get("class_num") != class_num:
                     continue
-                # 真实名次：学籍名次优先，其次年级名次；皆缺 → 名次不可得
-                year_rank = defs.resolve_year_rank(row.xueji_rank, row.grade_rank)
+                fv = defs.evaluate_fact_validity(row, total_type=meta["key"])
+                if not fv.is_valid:
+                    continue
+                year_rank = fv.year_rank
                 if year_rank is None or not (rank_min <= year_rank <= rank_max):
                     continue
                 rows.append(
@@ -129,7 +131,7 @@ def rank_range_filter(
                         "student_id": row.student_id,
                         "name": profile.get("name") or row.student_id,
                         "class_num": profile.get("class_num"),
-                        "score": row.total_score,
+                        "score": fv.score,
                         "class_rank": class_ranks.get((row.exam_id, row.student_id)),
                         "year_rank": year_rank,
                     }
@@ -145,11 +147,10 @@ def rank_range_filter(
                 profile = profiles.get((row.exam_id, row.student_id), {})
                 if class_num is not None and profile.get("class_num") != class_num:
                     continue
-                # 单科仅当来源提供真实年级名次时才可筛（旧库无该列，恒为 None）；
-                # 名次不可得的学生不进结果，百分位仍可在排名频次里查。
-                year_rank = defs.resolve_year_rank(
-                    getattr(row, "xueji_rank", None), getattr(row, "grade_rank", None)
-                )
+                fv = defs.evaluate_fact_validity(row, subject=meta["key"])
+                if not fv.is_valid:
+                    continue
+                year_rank = fv.year_rank
                 if year_rank is None or not (rank_min <= year_rank <= rank_max):
                     continue
                 rows.append(
@@ -157,7 +158,7 @@ def rank_range_filter(
                         "student_id": row.student_id,
                         "name": profile.get("name") or row.name or row.student_id,
                         "class_num": profile.get("class_num"),
-                        "score": row.raw_score,
+                        "score": fv.score,
                         "class_rank": class_ranks.get((row.exam_id, row.student_id)),
                         "year_rank": year_rank,
                     }
@@ -220,8 +221,10 @@ def rank_frequency_stats(
                 profile = profiles.get((row.exam_id, row.student_id), {})
                 if class_num is not None and profile.get("class_num") != class_num:
                     continue
-                rank = defs.resolve_year_rank(row.xueji_rank, row.grade_rank)
-                bin_key = defs.rank_bin(rank)
+                fv = defs.evaluate_fact_validity(row, total_type=meta["key"])
+                if not fv.is_valid:
+                    continue
+                bin_key = defs.rank_bin(fv.year_rank)
                 if not bin_key:
                     continue
                 rank_bin_keys.add(bin_key)
@@ -258,7 +261,10 @@ def rank_frequency_stats(
                 profile = profiles.get((row.exam_id, row.student_id), {})
                 if class_num is not None and profile.get("class_num") != class_num:
                     continue
-                bin_key = defs.grade_score_bin(row.grade_score)
+                fv = defs.evaluate_fact_validity(row, subject=meta["key"])
+                if not fv.is_valid:
+                    continue
+                bin_key = defs.grade_score_bin(fv.grade_score)
                 if not bin_key:
                     continue
                 entry = student_rows.setdefault(
@@ -283,8 +289,11 @@ def rank_frequency_stats(
                 profile = profiles.get((row.exam_id, row.student_id), {})
                 if class_num is not None and profile.get("class_num") != class_num:
                     continue
-                # 百分位缺失（含缺考行）不入任何箱，绝不残留上次百分位
-                bin_key = defs.percentile_bin(row.grade_percentile)
+                # A1：缺考/非法原始分残留百分位不入任何箱
+                fv = defs.evaluate_fact_validity(row, subject=meta["key"])
+                if not fv.is_valid:
+                    continue
+                bin_key = defs.percentile_bin(fv.grade_percentile)
                 if not bin_key:
                     continue
                 entry = student_rows.setdefault(

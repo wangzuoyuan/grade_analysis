@@ -95,6 +95,29 @@ export interface PlatformStudent {
   grade_score: number | null; grade_label: string | null; rank: number | null
   xueji_rank: number | null; grade_percentile: number | null; source_domain: string
 }
+export interface ScoreCoverage {
+  scope_kind?: 'exam' | 'metric' | 'multi_exam' | null
+  scope_label?: string | null
+  unit?: string
+  expected_count: number | null
+  expected_status: 'confirmed' | 'needs_check'
+  expected_note?: string | null
+  actual_count: number
+  real_zero_count: number
+  absent_count: number
+  partial_absent_count?: number
+  partial_unimported_count?: number
+  not_selected_count: number
+  unimported_count: number
+  stats_excluded_count: number
+  invalid_score_count: number
+  metric_missing_count: number
+  masked_residual_count: number
+  distinct_actual_count?: number | null
+  excluded_reasons: Record<string, number>
+  other_grade_excluded_count: number
+  taught_total_count?: number | null
+}
 export interface PlatformCompare {
   exam: PlatformExam; metadata: { data_revision: number }
   classes: Array<{id: string; class_kind: string; class_label: string; class_type: string | null
@@ -110,7 +133,7 @@ export const platformPreview = (form: FormData): Promise<PlatformPreview> => req
 export const platformConfirm = (body: {token: string; exam_choice?: number | string; revise: boolean; accept_roster_changes: boolean; identity_confirmations: Record<string, number>; identity_new_aliases: string[]}): Promise<{exam_id: number; imported: number; revised: number; skipped: number; students_created: number}> => request('/api/v1/teaching/platform/imports/confirm', {method:'POST', body:JSON.stringify(body)})
 export const platformExams = (year: number, grade: number, subject: string): Promise<{exams: PlatformExam[]}> => request(withQuery('/api/v1/teaching/platform/exams', {academic_year_id:year,grade,subject}))
 export const platformCompare = (id: number): Promise<PlatformCompare> => request(`/api/v1/teaching/platform/exams/${id}/compare`)
-export const platformStudents = (id: number, classId?: number): Promise<{students: PlatformStudent[]}> => request(withQuery(`/api/v1/teaching/platform/exams/${id}/students`, {teaching_class_id:classId}))
+export const platformStudents = (id: number, classId?: number): Promise<{students: PlatformStudent[]; coverage?: ScoreCoverage | null}> => request(withQuery(`/api/v1/teaching/platform/exams/${id}/students`, {teaching_class_id:classId}))
 
 /* ------------------------------------------------------------------ */
 /* §1.1 配置与范围                                                     */
@@ -505,6 +528,7 @@ export interface ImportPreviewItem {
   /** 历史学年命中候选（F06）：非空时确认前必须逐别名选择「接续」或「新建」。 */
   identity_candidates?: ImportIdentityCandidate[]
   warnings: string[]
+  contradictions?: Array<Record<string, unknown>>
 }
 
 /** POST /api/v1/imports/preview（multipart）的响应：零业务写入，仅 import_batch 台账。 */
@@ -576,6 +600,7 @@ export interface HomeroomSubjectStat {
   percentile_valid_count?: number
   /** valid_count < 5 时后端标注（契约 §2.3）；前端同时按 valid_count 本地兜底。 */
   small_sample?: boolean
+  coverage?: ScoreCoverage | null
 }
 
 export interface HomeroomTotalStat {
@@ -589,6 +614,7 @@ export interface HomeroomTotalStat {
   rank_count?: number
   rank_rule?: string | null
   small_sample?: boolean
+  coverage?: ScoreCoverage | null
 }
 
 export interface WeeklyFocusStudent {
@@ -615,6 +641,7 @@ export interface HomeroomStatsResponse {
   totals: HomeroomTotalStat[]
   cohort_size: number
   small_sample?: boolean
+  coverage?: ScoreCoverage | null
 }
 
 /** 班级均分行（2026-10-19 表头按学校导出重制）：totals 为口径→指标包
@@ -689,12 +716,14 @@ export interface HomeroomStudentRow {
   percentiles?: Record<string, number | null>
   totals: Record<string, number | null>
   ranks?: Record<string, number | null>
+  statuses?: Record<string, string>
 }
 
 /** GET /api/v1/homeroom/analysis/exams/{exam_name}/students 的响应。 */
 export interface HomeroomStudentsResponse {
   metadata: ResponseMetadata
   students: HomeroomStudentRow[]
+  coverage?: ScoreCoverage | null
 }
 
 export interface HomeroomFocusStudent {
@@ -726,6 +755,7 @@ export interface HomeroomFocusResponse {
     volatility_rank_threshold: number
   }
   students: HomeroomFocusStudent[]
+  coverage?: ScoreCoverage | null
 }
 
 export interface HomeroomRankMetric {
@@ -755,6 +785,7 @@ export interface HomeroomRankFrequencyResponse {
     total_count: number
   }>
   metric_note: string
+  coverage?: ScoreCoverage | null
 }
 
 export interface HomeroomRankRangeResponse {
@@ -777,6 +808,7 @@ export interface HomeroomRankRangeResponse {
     metric_value?: number | null
   }>
   metric_note: string
+  coverage?: ScoreCoverage | null
 }
 
 export interface HomeroomRankDistributionResponse {
@@ -786,6 +818,7 @@ export interface HomeroomRankDistributionResponse {
   bins: Array<{ key: string; label: string }>
   series: Array<{ total_type: string; counts: Record<string, number> }>
   metric_note: string
+  coverage_by_total?: Record<string, ScoreCoverage> | null
 }
 
 /** 段位查询（契约 §2.1 bands）：metric=score 时须带 subject（学科名）。 */
@@ -809,6 +842,7 @@ export interface HomeroomBand {
 export interface HomeroomBandsResponse {
   bands: HomeroomBand[]
   total_type?: string | null
+  coverage?: ScoreCoverage | null
 }
 
 /** 趋势单场数据点（契约 §2.1 trends；E03 等级分可选）。 */
@@ -862,6 +896,7 @@ export interface TeachingStatsResponse {
   score_basis: 'raw' | 'grade'
   cohort_size: number
   small_sample?: boolean
+  coverage?: ScoreCoverage | null
 }
 
 /** 教学学生行（契约 §2.2）；rank 为当前所选管理班范围名次，score 缺考为 null。 */
@@ -887,6 +922,7 @@ export interface TeachingStudentsResponse {
   rank_denominator?: number
   rank_rule?: string | null
   students: TeachingStudentRow[]
+  coverage?: ScoreCoverage | null
 }
 
 /** 班级对比条目（契约 §2.2：本班样本均分恒标 estimated，绝不冒充官方口径）。 */
@@ -928,6 +964,7 @@ export interface TeachingScoreBandClass {
   avg: number | null
   stddev: number | null
   bands: TeachingScoreBand[]
+  coverage?: ScoreCoverage | null
 }
 
 /** GET /api/v1/teaching/analysis/exams/{exam_name}/score-bands 的响应（本班口径）。 */
@@ -939,6 +976,7 @@ export interface TeachingScoreBandsResponse {
   classes: TeachingScoreBandClass[]
   merged: TeachingScoreBandClass
   small_sample?: boolean
+  coverage?: ScoreCoverage | null
 }
 
 /* ------------------------------------------------------------------ */

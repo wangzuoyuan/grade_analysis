@@ -930,6 +930,7 @@ class ImportsPreviewItem(BaseModel):
     exam_resolution: Optional[dict] = None
     identity_candidates: List[ImportIdentityCandidate] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    contradictions: List[dict] = Field(default_factory=list)
 
 
 class ImportsPreviewResponse(BaseModel):

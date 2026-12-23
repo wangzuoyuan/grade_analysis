@@ -28,6 +28,7 @@ import {
   compareComparableValues,
   gradeLabelOf,
   NO_GRADE_RANK_INFERENCE_NOTE,
+  stableExamKey,
   TIE_RULE_MIN_RANK,
   type TeachingArchiveExamInput,
 } from '@/lib/comparable-series'
@@ -101,7 +102,7 @@ export default function StudentReportPage() {
     fetchStudent('teaching', personId, scopeQ)
       .then(async (p) => {
         const examNames = Array.from(
-          new Set((p.subjects ?? []).flatMap((s) => (s.exams ?? []).map((e) => e.exam_key ?? e.exam_name))),
+          new Set((p.subjects ?? []).flatMap((s) => (s.exams ?? []).map((e) => stableExamKey(e)))),
         )
         const [rankRows, hw, ns] = await Promise.all([
           // R05：逐场教学班名次，与画像页同学年/班级/考试口径；单场失败按「—」不中断报告
@@ -154,7 +155,7 @@ export default function StudentReportPage() {
     const points: TrendPoint[] = []
     for (const group of profile?.subjects ?? []) {
       for (const e of group.exams ?? []) {
-        const key = e.exam_key ?? e.exam_name
+        const key = stableExamKey(e)
         const extra = rankMetaByExam.get(key) ?? rankMetaByExam.get(e.exam_name)
         points.push({
           exam_key: key,

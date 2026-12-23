@@ -47,7 +47,10 @@ def filter_exam(query, db, model, selector):
         name, day = selector[7:].rsplit("|", 1)
         query = query.filter(model.exam_name == name, model.exam_event_id.is_(None))
         if not day:
-            return query.filter(model.exam_date.is_(None))
+            query = query.filter(model.exam_date.is_(None))
+            if hasattr(model, "source_exam_date"):
+                query = query.filter(or_(model.source_exam_date.is_(None), model.source_exam_date == ""))
+            return query
         predicate = cast(model.exam_date, String) == day
         if hasattr(model, "source_exam_date"):
             predicate = or_(predicate, model.exam_date.is_(None) & (model.source_exam_date == day))
@@ -156,4 +159,78 @@ def exam_label(db, selector):
         return db.get(WorkspaceExamEvent, canonical_id(db, int(selector[6:]))).exam_name
     if selector and selector.startswith("legacy:"):
         return selector[7:].rsplit("|", 1)[0]
+    return selector
+
+
+def canonical_selector(db, selector):
+    """把事件选择器归一化到根事件 `event:<root_id>`，保证已归并子事件与根事件
+    比较、去重一致；legacy 与普通名称选择器原样返回。"""
+    if selector and selector.startswith("event:"):
+        try:
+            root = canonical_id(db, int(selector[6:]))
+        except (ValueError, TypeError):
+            raise InvalidScopeParam("无效考试标识")
+        return f"event:{root}"
+    return selector
+
+
+def resolve_stable_exam_key(db, ctx, selector, *, class_ids=None):
+    """在当前授权范围内把任意考试选择器（事件编号、旧名、当前名称、legacy 键）
+    解析为稳定的规范根键，用于多场去重与统一查询：
+
+    - `event:<id>` → `event:<canonical_root_id>`；
+    - `legacy:<name>|<date>` → 原样返回；
+    - 普通名称（含当前根事件名与已归并旧名）→ 仅在当前域、学年与授权班级可见的
+      ScoreFact 内查找全部稳定键（event:<root_id> 与 legacy:<name>|<date> 的并集）：
+      * 命中多个不同稳定键（同名异日，不论是否有 exam_event_id）→
+        抛 InvalidScopeParam 拒绝歧义并提示按日期与考试标识选择；
+      * 命中唯一稳定键 → 返回该稳定键（`event:<root_id>` 或 `legacy:<name>|<date>`）；
+      * 本班无行空态 → 原样返回，绝不泄露未授权班级事件。"""
+    if not selector:
+        return selector
+    if selector.startswith("event:"):
+        return canonical_selector(db, selector)
+    if selector.startswith("legacy:"):
+        return selector
+
+    scope_class_ids = list(class_ids) if class_ids is not None else list(ctx.class_ids)
+    if not scope_class_ids:
+        return selector
+
+    roots = canonical_map(db, ctx.academic_year_id)
+    named_eids = [
+        row[0]
+        for row in db.query(WorkspaceExamEvent.id)
+        .filter_by(academic_year_id=ctx.academic_year_id, exam_name=selector)
+        .all()
+    ]
+    named_roots = {roots[eid] for eid in named_eids if eid in roots}
+    expanded_eids = [eid for eid, root in roots.items() if root in named_roots]
+
+    query = db.query(ScoreFact).filter(
+        ScoreFact.data_domain == ctx.mode,
+        ScoreFact.academic_year_id == ctx.academic_year_id,
+        ScoreFact.class_ref_id.in_(scope_class_ids),
+    )
+    if ctx.mode == "teaching":
+        query = query.filter(
+            ScoreFact.subject == ctx.subject,
+            ScoreFact.total_type.is_(None),
+        )
+    if expanded_eids:
+        query = query.filter(
+            or_(ScoreFact.exam_name == selector, ScoreFact.exam_event_id.in_(expanded_eids))
+        )
+    else:
+        query = query.filter(ScoreFact.exam_name == selector)
+
+    facts = query.all()
+    if not facts:
+        return selector
+
+    all_keys = {fact_key(db, fact, roots) for fact in facts}
+    if len(all_keys) > 1:
+        raise InvalidScopeParam("同名考试对应多场记录，请按日期和考试标识选择")
+    if len(all_keys) == 1:
+        return next(iter(all_keys))
     return selector
