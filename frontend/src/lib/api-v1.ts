@@ -75,9 +75,77 @@ export interface PlatformMetrics {
   raw_avg?: number | null; grade_avg?: number | null; stddev?: number | null
   stddev_basis?: string; score_sum?: number | null; max_score?: number | null; min_score?: number | null
   chinese_avg?: number | null; math_avg?: number | null; english_avg?: number | null; main_three_avg?: number | null
+  paper_type?: string | null; full_score?: number | null
   bands?: PlatformBand[]
 }
-export interface PlatformExam { id: number; exam_name: string; exam_date: string; grade: number; subject: string }
+export interface PlatformExam {
+  id: number; exam_name: string; exam_date: string; grade: number; subject: string
+  full_score?: number | null; grade_full_score?: number | null; paper_types?: string[]
+}
+export interface PlatformOverallEntry {
+  value: number
+  source: string
+  method: string
+  label?: string
+  can_claim_grade?: boolean
+  denominator?: number | null
+  denominator_type?: 'examinees' | 'classes' | 'official_summary' | string
+  class_keys?: string[]
+  covered_class_count?: number
+  participating_class_count?: number
+  total_class_count?: number
+  coverage_complete?: boolean
+  small_sample?: boolean
+  aggregate_label?: string | null
+}
+export interface PlatformSampleStats {
+  valid_count: number
+  missing_count?: number
+  expected_count?: number | null
+  avg: number | null
+  median: number | null
+  q1: number | null
+  q3: number | null
+  max: number | null
+  min: number | null
+  stddev: number | null
+  small_sample?: boolean
+  quantile_method?: string | null
+}
+export interface PlatformAggregateRow {
+  label?: string | null
+  class_kind?: string | null
+  coverage?: string[]
+  coverage_verified?: boolean
+  metrics?: PlatformMetrics
+  source?: Record<string, unknown>
+}
+export interface PlatformCompareGroup {
+  class_kind: 'administrative' | 'teaching' | string
+  class_kind_label: string
+  class_types: string[]
+  paper_types: string[]
+  class_ids: string[]
+  official_count: number
+  estimated_count: number
+  unavailable_count: number
+  total_classes: number
+  total_actual_count: number | null
+  total_expected_count: number | null
+  small_sample_classes: string[]
+  coverage_complete: boolean
+  has_population_overlap: boolean
+  mixed_paper_types: boolean
+  overall: Record<'raw' | 'grade', PlatformOverallEntry | null>
+  by_class_type: Array<{
+    class_type: string
+    class_ids: string[]
+    total_actual_count: number | null
+    overall: Record<'raw' | 'grade', PlatformOverallEntry | null>
+  }>
+  aggregates: PlatformAggregateRow[]
+  warnings: string[]
+}
 export interface PlatformChange { entity?: string; alias?: string; class_label?: string; file?: string; field?: string; existing?: unknown; incoming?: unknown; message?: string }
 export interface PlatformPreview {
   exam_resolution?: ExamResolution
@@ -119,14 +187,32 @@ export interface ScoreCoverage {
   taught_total_count?: number | null
 }
 export interface PlatformCompare {
-  exam: PlatformExam; metadata: { data_revision: number }
-  classes: Array<{id: string; class_kind: string; class_label: string; class_type: string | null
+  exam: PlatformExam
+  metadata: {
+    data_revision: number
+    mode?: string
+    membership_basis?: string
+    quantile_method?: string
+    quantile_method_label?: string
+    cutline_source?: string
+    rank_source?: string
+  }
+  classes: Array<{
+    id: string; class_kind: string; class_label: string; class_type: string | null
     teacher_name: string | null; source: string; metrics: PlatformMetrics; raw_avg: number | null; grade_avg: number | null
-    raw_rank?: number; grade_rank?: number; raw_diff?: number | null; grade_diff?: number | null; sample_count: number
+    actual_count?: number | null; expected_count?: number | null
+    paper_type?: string | null; full_score?: number | null; small_sample?: boolean
+    sample_stats?: PlatformSampleStats | null
+    raw_rank?: number | null; grade_rank?: number | null
+    raw_rank_source?: string | null; grade_rank_source?: string | null
+    raw_diff?: number | null; grade_diff?: number | null; sample_count: number
     managed_class_id?: number | null
     /** 我教的班级（教学班 label 命中 或 行政班任课教师=当前教师；后端判定，柱状图高亮用）。 */
-    is_managed?: boolean}>
-  overall: Record<'raw' | 'grade', { value: number; source: string; method: string } | null>
+    is_managed?: boolean
+  }>
+  overall: Record<'raw' | 'grade', PlatformOverallEntry | null>
+  groups?: PlatformCompareGroup[]
+  aggregates?: PlatformAggregateRow[]
   warnings: string[]
 }
 export const platformPreview = (form: FormData): Promise<PlatformPreview> => requestMultipart('/api/v1/teaching/platform/imports/preview', form)
@@ -582,6 +668,12 @@ export interface HomeroomSubjectStat {
   avg: number | null
   max: number | null
   min: number | null
+  median?: number | null
+  q1?: number | null
+  q3?: number | null
+  stddev?: number | null
+  full_score?: number | null
+  quantile_method?: string | null
   valid_count: number
   missing_count: number
   score_basis: string
@@ -595,6 +687,12 @@ export interface HomeroomTotalStat {
   avg: number | null
   max: number | null
   min: number | null
+  median?: number | null
+  q1?: number | null
+  q3?: number | null
+  stddev?: number | null
+  full_score?: number | null
+  quantile_method?: string | null
   valid_count: number
   rank_min?: number | null
   rank_max?: number | null
@@ -646,6 +744,11 @@ export interface HomeroomClassAverageRow {
   subjects: Record<string, number | null>
   totals: Record<string, HomeroomClassAverageTotalEntry | null>
   total_ranks: Record<string, number | null>
+  official_total_ranks?: Record<string, number | null>
+  official_class_ranks?: Record<string, number | null>
+  subject_counts?: Record<string, number | null>
+  total_counts?: Record<string, number | null>
+  paper_type?: string | null
 }
 
 export interface HomeroomClassAveragesResponse {
@@ -654,6 +757,17 @@ export interface HomeroomClassAveragesResponse {
   grade: number
   subjects: string[]
   total_types: string[]
+  class_types?: string[]
+  full_scores?: Record<string, number | null>
+  source_metadata?: {
+    data_source?: string
+    class_kind?: string
+    has_headcounts?: boolean
+    has_official_ranks?: boolean
+    denominator_note?: string
+    rank_sources?: Record<string, string>
+    cutline_source?: string
+  }
   /** 当前班主任绑定行政班班号（班级对比页高亮本班；无绑定班为 null） */
   current_class_num?: number | null
   rows: HomeroomClassAverageRow[]
@@ -684,6 +798,9 @@ export interface HomeroomRankBandsResponse {
   current_class_num: number | null
   classes: HomeroomRankBandClass[]
   grade_bands: HomeroomRankBandItem[]
+  source_label?: string
+  cutline_source?: string
+  population_scope?: string
 }
 
 /** 班主任学生行（契约 §2.1）；scores/totals 值缺考为 null，绝不转 0。
@@ -864,6 +981,12 @@ export interface TeachingStatsResponse {
   avg: number | null
   max: number | null
   min: number | null
+  median?: number | null
+  q1?: number | null
+  q3?: number | null
+  stddev?: number | null
+  full_score?: number | null
+  quantile_method?: string | null
   valid_count: number
   missing_count: number
   /** 名次范围（本教学班内，min-rank）；不可计算时为 null（契约 §2.3 不编造）。 */
@@ -903,7 +1026,18 @@ export interface TeachingClassCompareItem {
   teaching_class_id: number
   class_label: string
   member_count: number
+  expected_count?: number | null
+  missing_count?: number
   subject_avg: number | null
+  median?: number | null
+  q1?: number | null
+  q3?: number | null
+  max?: number | null
+  min?: number | null
+  stddev?: number | null
+  small_sample?: boolean
+  full_score?: number | null
+  quantile_method?: string | null
   score_basis: 'raw' | 'grade'
   source: 'estimated'
 }
@@ -913,6 +1047,16 @@ export interface TeachingClassCompareResponse {
   classes: TeachingClassCompareItem[]
   /** 任一班有效样本 <5 时后端标注（契约 §2.3）。 */
   small_sample?: boolean
+  has_population_overlap?: boolean
+  sample_summary?: (PlatformOverallEntry & {
+    total_expected_count?: number | null
+    median?: number | null
+    q1?: number | null
+    q3?: number | null
+    quantile_method?: string | null
+    quantile_method_label?: string | null
+  }) | null
+  warnings?: string[]
 }
 
 /** 单个分数段（左闭右开，90 入顶段；顶段 high=null 表示 [low,+∞)）。 */
@@ -935,7 +1079,11 @@ export interface TeachingScoreBandClass {
   max: number | null
   min: number | null
   avg: number | null
+  median?: number | null
+  q1?: number | null
+  q3?: number | null
   stddev: number | null
+  quantile_method?: string | null
   bands: TeachingScoreBand[]
   coverage?: ScoreCoverage | null
 }

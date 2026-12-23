@@ -1,19 +1,18 @@
 'use client'
 
 /**
- * 班主任工作台「班级对比」页（契约 p3-imports-analysis.md §2.1 class-averages）。
+ * 班主任工作台「班级对比」页（Issue #5 / A3；契约 p3-imports-analysis.md §2.1）。
  *
- * 数据来自 /api/v1：shared/exams（考试清单）、homeroom/analysis/exams/{exam}/
- * class-averages（全年级官方班级均分表，ADR-025 官方事实）。与教学工作台的
- * 教学班样本对比是两回事：本页只读官方导入的班级均分表，绝不拿本班学生
- * 成绩反推年级数据。
- *
- * 计量红线（契约 §2.3）：均分缺值显示「—」不转 0；总分口径名次直接用后端
- * 官方排名（全零口径后端返回空 → 显示「—」不编造）；单科口径名次前端按
- * 各班均分降序、同分同名次计算；较年级均差 = 本班值 − 年级平均。学校均分表
- * 口径：选科列 0 = 该班无人选，不算成绩——年级平均、均差、单科名次都只
- * 统计非零班（2026-10-23 与学校汇总行对齐）。
- * 迟到回包按资源分离的序号丢弃（F11）。
+ * 口径与边界：
+ * 1. 数据只读官方导入的行政班班级均分表（homeroom 域），不与教学班混并，不用本班
+ *    明细反推全年级数据。
+ * 2. 基准均分优先同范围官方汇总，其次在覆盖充分且无重复人群时按同科实考人数加权；
+ *    只知班均值（缺人数）时明确标「各班均分的平均」，绝不标成「年级均分」。
+ * 3. 有效 0 分班不被丢弃：仅缺值（null）或实考人数为 0 的班不计入均分、均差与排名。
+ * 4. 分开同层次班型（平行班/实验班等）、官方校名次（原表）、班型内排名（系统计算）
+ *    与页面排序；表头列明来源、分母、覆盖、样本不足与筛选条件。
+ * 5. 按真实满分绘图，满分不明或超满分时退回纯数值展示（不按 100 分假设截顶）；
+ *    极值、班均标准差和原表总分细项默认折叠；CSV 导出与页面一致。
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -35,6 +34,7 @@ import {
   ChevronUp,
   ChevronsUpDown,
   ClipboardList,
+  Download,
   FileSpreadsheet,
 } from 'lucide-react'
 import { useSearchParams } from 'next/navigation'
@@ -49,9 +49,22 @@ import {
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace } from '@/lib/workspace'
 import { formatClassLabel } from '@/lib/labels'
+import {
+  buildCsvContent,
+  computeDistributionStats,
+  computeReferenceMean,
+  deriveGroupRanks,
+  diffColumnLabel,
+  fullScoreTicks,
+  isParticipatingClass,
+  resolveFullScorePlot,
+  SMALL_SAMPLE_THRESHOLD,
+  triggerCsvDownload,
+  type ReferenceMeanResult,
+} from '@/lib/class-compare'
 import { ExamSelect } from '@/components/scores/ExamSelect'
 import { ScoreYearPicker } from '@/components/scores/ScoreYearPicker'
-import { analysisScopeQuery, sortExamsDesc } from '@/components/scores/shared'
+import { analysisScopeQuery, formatScore, sortExamsDesc } from '@/components/scores/shared'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -79,12 +92,11 @@ import {
 } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
 
-// 本班主题色沿用教学版对比页柱色；其他班灰色半透明弱化
 const CURRENT_BAR_COLOR = '#8f7be0'
 const OTHER_BAR_COLOR = '#94a3b8'
-
-// 统计口径值前缀：区分总分口径与单科口径（单科名可能与总分口径撞名）
 const TOTAL_PREFIX = '__total__'
+const ALL_CLASS_TYPES = '__all_types__'
+const ALL_PAPER_TYPES = '__all_papers__'
 
 function isTotalMetric(value: string): boolean {
   return value.startsWith(TOTAL_PREFIX)
@@ -96,58 +108,172 @@ function metricKey(value: string): string {
 
 function metricValueOf(row: HomeroomClassAverageRow, value: string): number | null {
   const key = metricKey(value)
-  // 2026-10-19 均分表 totals 升级为指标包：对比页取「均分」键（旧数据由后端归一化）
   return isTotalMetric(value) ? (row.totals[key]?.均分 ?? null) : (row.subjects[key] ?? null)
+}
+
+function metricCountOf(row: HomeroomClassAverageRow, value: string): number | null {
+  const key = metricKey(value)
+  return isTotalMetric(value)
+    ? (row.total_counts?.[key] ?? null)
+    : (row.subject_counts?.[key] ?? null)
+}
+
+function resolveHomeroomFullScore(
+  averages: HomeroomClassAveragesResponse | null,
+  activeMetric: string | null,
+): number | null {
+  if (!averages || !activeMetric) return null
+  if (averages.full_scores && activeMetric in averages.full_scores) {
+    return averages.full_scores[activeMetric] ?? null
+  }
+  const key = metricKey(activeMetric)
+  if (!isTotalMetric(activeMetric) && key.endsWith('_等级')) return 70
+  if (isTotalMetric(activeMetric) && key === '+3') return 210
+  return null
+}
+
+/** 单科组内名次（按同班型分组计算，同分同名次 1,2,2,4）：
+ *  保留有效 0 分班；仅缺值（null）或显式实考 0 人班不参与排名。 */
+export function deriveSubjectRanks(
+  rows: HomeroomClassAverageRow[],
+  metric: string,
+): Map<number, number | null> {
+  const ranks = new Map<number, number | null>()
+  const byType = new Map<string, HomeroomClassAverageRow[]>()
+  for (const row of rows) {
+    const typeKey = row.class_type ?? '未分类'
+    const list = byType.get(typeKey) ?? []
+    list.push(row)
+    byType.set(typeKey, list)
+  }
+  for (const groupRows of byType.values()) {
+    const groupRanks = deriveGroupRanks(
+      groupRows.map((row) => ({
+        id: String(row.class_num),
+        value: row.subjects[metric] ?? null,
+        actualCount: row.subject_counts?.[metric] ?? null,
+      })),
+    )
+    for (const row of groupRows) {
+      ranks.set(row.class_num, groupRanks.get(String(row.class_num)) ?? null)
+    }
+  }
+  return ranks
 }
 
 interface CompareRow {
   row: HomeroomClassAverageRow
+  classType: string
   value: number | null
+  actualCount: number | null
   diff: number | null
-  rank: number | null
+  computedRank: number | null
+  officialRank: number | null
   isCurrent: boolean
+  smallSample: boolean
 }
 
-type SortKey = 'class_num' | 'value' | 'diff' | 'rank'
+interface ClassTypeCompareGroup {
+  classType: string
+  rows: CompareRow[]
+  reference: ReferenceMeanResult | null
+  warnings: string[]
+  blockedReason: string | null
+  dispersion: {
+    max: number | null
+    min: number | null
+    range: number | null
+    stddev: number | null
+    validCount: number
+  }
+}
+
+type SortKey = 'class_num' | 'value' | 'diff' | 'computedRank' | 'officialRank'
 type SortDir = 'asc' | 'desc'
 
-/** 单科口径名次：各班均分降序、同分同名次（min-rank）；缺值与 0（该班无人选，
- * 学校表口径不算成绩）都不参与名次（null）；无有效班时不制造并列第一。 */
-function deriveSubjectRanks(
-  rows: HomeroomClassAverageRow[],
-  metric: string,
-): Map<number, number | null> {
-  // 0 = 该班无人选此科：与缺值同等对待，不当作最低分参与排名
-  const valueOf = (row: HomeroomClassAverageRow) => {
-    const v = row.subjects[metric] ?? null
-    return v === 0 ? null : v
-  }
-  const nums = rows.map(valueOf).filter((v): v is number => v != null)
-  const unavailable = nums.length === 0
-  const sorted = [...rows].sort((a, b) => {
-    const av = valueOf(a)
-    const bv = valueOf(b)
-    if (av == null && bv == null) return a.class_num - b.class_num
-    if (av == null) return 1
-    if (bv == null) return -1
-    if (av !== bv) return bv - av
-    return a.class_num - b.class_num
-  })
-  const ranks = new Map<number, number | null>()
-  let lastValue: number | null = null
-  let lastRank = 0
-  sorted.forEach((row, index) => {
-    const v = valueOf(row)
-    if (unavailable || v == null) {
-      ranks.set(row.class_num, null)
-      return
+const SORT_LABELS: Record<SortKey, string> = {
+  class_num: '班级号',
+  value: '均分',
+  diff: '较基准差',
+  computedRank: '班型内排名',
+  officialRank: '官方校名次',
+}
+
+export function buildHomeroomCompareCsv(params: {
+  examName: string
+  gradeLabel: string
+  metricLabel: string
+  classTypeFilterLabel: string
+  paperFilterLabel: string
+  sortLabel: string
+  groups: ClassTypeCompareGroup[]
+  hasHeadcounts: boolean
+  hasOfficialRanks: boolean
+  sourceLabel: string
+}): string {
+  const {
+    examName,
+    gradeLabel,
+    metricLabel,
+    classTypeFilterLabel,
+    paperFilterLabel,
+    sortLabel,
+    groups,
+    hasHeadcounts,
+    hasOfficialRanks,
+    sourceLabel,
+  } = params
+  const metaRows: Array<Array<string | number | null>> = [
+    ['数据来源', sourceLabel],
+    ['考试', examName, '年级', gradeLabel, '统计口径', metricLabel],
+    ['筛选班型', classTypeFilterLabel, '筛选卷别', paperFilterLabel, '页面排序', `${sortLabel}（仅改变展示顺序，不改变排名值）`],
+    ['排名说明', '班型内排名=系统按同班型均分降序计算（同分同名次）；官方校名次=学校原表校名次'],
+  ]
+  const diffHeader =
+    groups.length === 1 ? diffColumnLabel(groups[0].reference) : '较同班型基准差'
+  const headers = [
+    '班级类型',
+    '班级',
+    '班主任',
+    ...(hasHeadcounts ? ['同科实考人数'] : []),
+    '均分',
+    diffHeader,
+    '班型内排名（系统计算）',
+    ...(hasOfficialRanks ? ['官方校名次（原表）'] : []),
+    '参考基准口径',
+    '参考基准值',
+    '分母',
+  ]
+  const dataRows: Array<Array<string | number | null>> = []
+  for (const group of groups) {
+    const ref = group.reference
+    const denomText =
+      ref == null
+        ? '—'
+        : ref.denominatorType === 'examinees'
+          ? `实考 ${String(ref.denominator ?? '—')} 人`
+          : ref.denominatorType === 'classes'
+            ? `${String(ref.denominator ?? '—')} 班`
+            : ref.denominator != null
+              ? `实考 ${String(ref.denominator)} 人`
+              : '官方汇总'
+    for (const entry of group.rows) {
+      dataRows.push([
+        entry.classType,
+        `${String(entry.row.class_num)}班`,
+        entry.row.teacher_name ?? '',
+        ...(hasHeadcounts ? [entry.actualCount ?? ''] : []),
+        entry.value != null ? entry.value.toFixed(1) : '',
+        entry.diff != null ? (entry.diff >= 0 ? `+${entry.diff.toFixed(1)}` : entry.diff.toFixed(1)) : '',
+        entry.computedRank ?? '',
+        ...(hasOfficialRanks ? [entry.officialRank ?? ''] : []),
+        ref?.label ?? group.blockedReason ?? '不可计算',
+        ref ? ref.value.toFixed(2) : '',
+        denomText,
+      ])
     }
-    const rank = lastValue !== null && v === lastValue ? lastRank : index + 1
-    lastValue = v
-    lastRank = rank
-    ranks.set(row.class_num, rank)
-  })
-  return ranks
+  }
+  return buildCsvContent(metaRows, headers, dataRows)
 }
 
 export function HomeroomCompare() {
@@ -155,29 +281,26 @@ export function HomeroomCompare() {
   const searchParams = useSearchParams()
   const requestedExam = searchParams.get('exam')
 
-  // 考试清单
   const [exams, setExams] = useState<ExamSummary[] | null>(null)
   const [examsError, setExamsError] = useState<string | null>(null)
   const [examNonce, setExamNonce] = useState(0)
   const [selectedExam, setSelectedExam] = useState<string | null>(null)
 
-  // 官方班级均分表
   const [averages, setAverages] = useState<HomeroomClassAveragesResponse | null>(null)
   const [dataError, setDataError] = useState<string | null>(null)
 
-  // 统计口径（下拉值；接口未返回的口径绝不出现）
   const [metric, setMetric] = useState<string | null>(null)
+  const [selectedClassType, setSelectedClassType] = useState<string | null>(null)
+  const [selectedPaperType, setSelectedPaperType] = useState<string>(ALL_PAPER_TYPES)
 
-  // 请求序号按资源分离（F11）：考试清单与均分表各自比对各自序号
+  const [sortKey, setSortKey] = useState<SortKey>('class_num')
+  const [sortDir, setSortDir] = useState<SortDir>('asc')
+
   const examsReqRef = useRef(0)
   const dataReqRef = useRef(0)
 
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
 
-  // 考试清单：跟随工作台筛选/世代变化整体重置；选中记忆沿用成绩分析页
-  // （?exam= 指定优先，否则取最新一场）。定位统一用 exam_key（"event:N" 稳定
-  // 编号，同名不同场可区分；legacy 数据回退 exam_name），后端 filter_exam
-  // 两种口径都认。
   useEffect(() => {
     const req = ++examsReqRef.current
     setExams(null)
@@ -202,12 +325,9 @@ export function HomeroomCompare() {
       })
   }, [scopeQ, generation, examNonce, requestedExam])
 
-  // 展示用考试名：selectedExam 是定位键（可能是 "event:N"），人类可读名称从
-  // 清单反查，绝不把内部编号直接显示给教师。
   const selectedExamLabel =
     exams?.find((exam) => (exam.exam_key ?? exam.exam_name) === selectedExam)?.exam_name ?? selectedExam
 
-  // 官方班级均分表（迟到回包按 dataReqRef 丢弃）
   useEffect(() => {
     if (selectedExam == null) return
     const req = ++dataReqRef.current
@@ -225,8 +345,6 @@ export function HomeroomCompare() {
       })
   }, [selectedExam, scopeQ])
 
-  // 统计口径由接口返回动态生成：total_types 在前（默认「主三门」，没有则取
-  // 第一个），subjects 其后显示为「X 均分」；接口没返回的口径绝不出现
   const metricOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = []
     for (const t of averages?.total_types ?? []) {
@@ -245,7 +363,6 @@ export function HomeroomCompare() {
     return averages?.subjects?.[0] ?? null
   }, [averages])
 
-  // 当前值失效时回退默认口径
   const activeMetric = metricOptions.some((o) => o.value === metric)
     ? (metric as string)
     : defaultMetric
@@ -254,80 +371,183 @@ export function HomeroomCompare() {
 
   const currentClassNum = averages?.current_class_num ?? null
 
-  const compareRows = useMemo<CompareRow[]>(() => {
+  // 同层次班型列表（默认聚焦本班所属班型，避免平行班与实验班混算）
+  const classTypes = useMemo(() => {
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const row of averages?.rows ?? []) {
+      const label = row.class_type ?? '未分类'
+      if (!seen.has(label)) {
+        seen.add(label)
+        list.push(label)
+      }
+    }
+    return list
+  }, [averages])
+
+  const defaultClassType = useMemo(() => {
+    if (classTypes.length <= 1) return classTypes[0] ?? ALL_CLASS_TYPES
+    const currentRow = averages?.rows.find((r) => r.class_num === currentClassNum)
+    if (currentRow) return currentRow.class_type ?? '未分类'
+    return ALL_CLASS_TYPES
+  }, [averages, classTypes, currentClassNum])
+
+  const activeClassType =
+    selectedClassType != null &&
+    (selectedClassType === ALL_CLASS_TYPES || classTypes.includes(selectedClassType))
+      ? selectedClassType
+      : defaultClassType
+
+  const paperTypes = useMemo(() => {
+    const set = new Set<string>()
+    for (const row of averages?.rows ?? []) {
+      const pt = (row.paper_type ?? '').trim()
+      if (pt) set.add(pt)
+    }
+    return Array.from(set).sort()
+  }, [averages])
+
+  const activePaperType =
+    selectedPaperType === ALL_PAPER_TYPES || paperTypes.includes(selectedPaperType)
+      ? selectedPaperType
+      : ALL_PAPER_TYPES
+
+  // 按筛选条件切分同层次班型组（绝不跨班型混算参考基准）
+  const compareGroups = useMemo<ClassTypeCompareGroup[]>(() => {
     if (averages == null || activeMetric == null) return []
     const key = metricKey(activeMetric)
-    const valueOf = (row: HomeroomClassAverageRow) => metricValueOf(row, activeMetric)
-    // 年级均分只统计有效班：0 = 该班无人选（学校表口径不算成绩），与缺值一样
-    // 不计入除数；全零口径即来源未提供 → 年级均分 null，不作差、不编造名次
-    const gradeNums = averages.rows
-      .map(valueOf)
-      .filter((v): v is number => v != null && v !== 0)
-    const gradeAvg =
-      gradeNums.length === 0 ? null : gradeNums.reduce((sum, v) => sum + v, 0) / gradeNums.length
-    const subjectRanks = isTotalMetric(activeMetric)
-      ? null
-      : deriveSubjectRanks(averages.rows, key)
-    return averages.rows.map((row) => {
-      const value = valueOf(row)
-      // 总分口径名次直接用后端官方排名（全零口径为 null → 「—」）
-      const rank = isTotalMetric(activeMetric)
-        ? (row.total_ranks[key] ?? null)
-        : (subjectRanks?.get(row.class_num) ?? null)
-      return {
-        row,
-        value,
-        diff: value != null && value !== 0 && gradeAvg != null ? value - gradeAvg : null,
-        rank,
-        isCurrent: currentClassNum != null && row.class_num === currentClassNum,
+    const isTotal = isTotalMetric(activeMetric)
+    const filteredRows = averages.rows.filter((row) => {
+      const ct = row.class_type ?? '未分类'
+      if (activeClassType !== ALL_CLASS_TYPES && ct !== activeClassType) return false
+      if (activePaperType !== ALL_PAPER_TYPES && (row.paper_type ?? '').trim() !== activePaperType) {
+        return false
       }
+      return true
     })
-  }, [averages, activeMetric, currentClassNum])
 
-  // 柱状图数据：每班一根柱，本班高亮
-  const chartData = useMemo(() => {
-    return compareRows.map((c) => ({
-      classLabel: `${String(c.row.class_num)}班`,
-      value: c.value,
-      isCurrent: c.isCurrent,
-    }))
-  }, [compareRows])
+    const subjectRanks = isTotal ? null : deriveSubjectRanks(filteredRows, key)
+    const grouped = new Map<string, HomeroomClassAverageRow[]>()
+    for (const row of filteredRows) {
+      const ct = row.class_type ?? '未分类'
+      const list = grouped.get(ct) ?? []
+      list.push(row)
+      grouped.set(ct, list)
+    }
 
-  // Y 轴上限取整到 10 的倍数，消除小数顶刻度
-  const dataMax = useMemo(() => {
-    const nums = compareRows.map((c) => c.value).filter((v): v is number => v != null)
-    return nums.length === 0 ? 0 : Math.max(...nums)
-  }, [compareRows])
-  const yMax = Math.ceil((dataMax + 20) / 10) * 10
+    const totalGroupsInExam = classTypes.length
+    const result: ClassTypeCompareGroup[] = []
+    for (const [classType, groupRows] of grouped.entries()) {
+      const evalRes = computeReferenceMean(
+        groupRows.map((row) => ({
+          id: `administrative:${String(row.class_num)}`,
+          label: `${String(row.class_num)}班`,
+          value: metricValueOf(row, activeMetric),
+          actualCount: metricCountOf(row, activeMetric),
+          source: 'official',
+          classKind: 'administrative',
+          classType,
+          paperType: row.paper_type ?? null,
+        })),
+        {
+          expectedTotalClasses: groupRows.length,
+          allowWeightedWithoutAggregate: true,
+          isFullGradeScope: totalGroupsInExam === 1 && activePaperType === ALL_PAPER_TYPES,
+          scopeLabel: totalGroupsInExam > 1 ? classType : null,
+        },
+      )
 
-  // 排名表排序（默认按班号升序；表头可点击切换）
-  const [sortKey, setSortKey] = useState<SortKey>('class_num')
-  const [sortDir, setSortDir] = useState<SortDir>('asc')
-  const sortValueOf = (c: CompareRow, key: SortKey): number | string | null => {
-    if (key === 'class_num') return c.row.class_num
-    return c[key]
-  }
-  const rankRows = useMemo(() => {
-    return [...compareRows].sort((a, b) => {
+      const refVal = evalRes.reference?.value ?? null
+      const rows: CompareRow[] = groupRows.map((row) => {
+        const value = metricValueOf(row, activeMetric)
+        const actualCount = metricCountOf(row, activeMetric)
+        const participating = isParticipatingClass(value, actualCount)
+        const computedRank = isTotal
+          ? (row.total_ranks[key] ?? null)
+          : (subjectRanks?.get(row.class_num) ?? null)
+        const officialRank = isTotal ? (row.official_total_ranks?.[key] ?? null) : null
+        return {
+          row,
+          classType,
+          value,
+          actualCount,
+          diff: participating && refVal != null ? (value as number) - refVal : null,
+          computedRank,
+          officialRank,
+          isCurrent: currentClassNum != null && row.class_num === currentClassNum,
+          smallSample: actualCount != null && actualCount > 0 && actualCount < SMALL_SAMPLE_THRESHOLD,
+        }
+      })
+
+      const dist = computeDistributionStats(
+        rows
+          .filter((r) => isParticipatingClass(r.value, r.actualCount))
+          .map((r) => r.value),
+      )
+
       const dir = sortDir === 'asc' ? 1 : -1
-      const va = sortValueOf(a, sortKey)
-      const vb = sortValueOf(b, sortKey)
-      if (typeof va === 'number' || typeof vb === 'number') {
-        if (va == null && vb == null) return 0
+      const sortedRows = [...rows].sort((a, b) => {
+        const va = sortKey === 'class_num' ? a.row.class_num : a[sortKey]
+        const vb = sortKey === 'class_num' ? b.row.class_num : b[sortKey]
+        if (va == null && vb == null) return a.row.class_num - b.row.class_num
         if (va == null) return 1
         if (vb == null) return -1
-        return ((va as number) - (vb as number)) * dir
-      }
-      return String(va).localeCompare(String(vb), 'zh-Hans-CN') * dir
-    })
-  }, [compareRows, sortKey, sortDir])
+        if (va !== vb) return (va - vb) * dir
+        return a.row.class_num - b.row.class_num
+      })
+
+      result.push({
+        classType,
+        rows: sortedRows,
+        reference: evalRes.reference,
+        warnings: evalRes.warnings,
+        blockedReason: evalRes.blockedReason,
+        dispersion: {
+          max: dist.max,
+          min: dist.min,
+          range: dist.max != null && dist.min != null ? Math.round((dist.max - dist.min) * 100) / 100 : null,
+          stddev: dist.stddev,
+          validCount: dist.validCount,
+        },
+      })
+    }
+    return result
+  }, [averages, activeMetric, activeClassType, activePaperType, classTypes.length, currentClassNum, sortKey, sortDir])
+
+  const allVisibleRows = useMemo(
+    () => compareGroups.flatMap((g) => g.rows),
+    [compareGroups],
+  )
+  const hasHeadcounts = useMemo(
+    () => allVisibleRows.some((r) => r.actualCount != null),
+    [allVisibleRows],
+  )
+  const hasOfficialRanks = useMemo(
+    () => allVisibleRows.some((r) => r.officialRank != null),
+    [allVisibleRows],
+  )
+  const hasSmallSample = useMemo(
+    () =>
+      allVisibleRows.some((r) => r.smallSample) ||
+      compareGroups.some((g) => g.reference?.smallSample),
+    [allVisibleRows, compareGroups],
+  )
+
+  const fullScore = useMemo(
+    () => resolveHomeroomFullScore(averages, activeMetric),
+    [averages, activeMetric],
+  )
+  const plotResolution = useMemo(
+    () => resolveFullScorePlot(allVisibleRows.map((r) => r.value), fullScore),
+    [allVisibleRows, fullScore],
+  )
 
   const onSort = (key: SortKey) => {
     if (sortKey === key) {
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
     } else {
       setSortKey(key)
-      setSortDir(key === 'class_num' ? 'asc' : 'desc')
+      setSortDir(key === 'class_num' || key === 'computedRank' || key === 'officialRank' ? 'asc' : 'desc')
     }
   }
 
@@ -340,8 +560,45 @@ export function HomeroomCompare() {
     )
   }
 
+  const sortDescription = `${SORT_LABELS[sortKey]}${sortDir === 'asc' ? '升序' : '降序'}`
+  const activeClassTypeLabel =
+    activeClassType === ALL_CLASS_TYPES ? '全部班型（分班型独立汇总）' : activeClassType
+  const activePaperTypeLabel =
+    activePaperType === ALL_PAPER_TYPES ? '全部卷别' : activePaperType
+  const gradeLabel =
+    averages?.grade === 1 ? '高一' : averages?.grade === 2 ? '高二' : averages?.grade === 3 ? '高三' : '—'
+
+  const handleExportCsv = () => {
+    if (!averages || compareGroups.length === 0) return
+    const csv = buildHomeroomCompareCsv({
+      examName: selectedExamLabel ?? averages.exam_name,
+      gradeLabel,
+      metricLabel: activeMetricLabel,
+      classTypeFilterLabel: activeClassTypeLabel,
+      paperFilterLabel: activePaperTypeLabel,
+      sortLabel: sortDescription,
+      groups: compareGroups,
+      hasHeadcounts,
+      hasOfficialRanks,
+      sourceLabel: averages.source_metadata?.data_source ?? '官方班级均分表（行政班）',
+    })
+    triggerCsvDownload(`${selectedExamLabel ?? averages.exam_name}-班级对比-${activeMetricLabel}.csv`, csv)
+  }
+
   const loadingExams = exams == null && examsError == null
   const isLoading = averages == null && dataError == null
+
+  const activeTotalKey = activeMetric && isTotalMetric(activeMetric) ? metricKey(activeMetric) : null
+  const hasRawTotalDetails = useMemo(() => {
+    if (!activeTotalKey) return false
+    return allVisibleRows.some((entry) => {
+      const pack = entry.row.totals[activeTotalKey]
+      return (
+        pack != null &&
+        (pack.及格率 != null || pack.高分率 != null || pack.低分率 != null || pack.标准差 != null)
+      )
+    })
+  }, [allVisibleRows, activeTotalKey])
 
   return (
     <div className="space-y-6">
@@ -350,11 +607,17 @@ export function HomeroomCompare() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">班级对比</h1>
           <p className="mt-1 text-sm text-slate-500">
-            同年级各行政班均分对比（官方班级均分表口径）
+            行政班官方班级均分对比（同层次班型分开统计，不与教学班混并）
             {switching ? ' · 正在切换…' : ''}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 print:hidden">
+          {averages && compareGroups.length > 0 ? (
+            <Button variant="outline" size="sm" onClick={handleExportCsv}>
+              <Download className="h-4 w-4" />
+              导出当前对比
+            </Button>
+          ) : null}
           <Button
             variant="outline"
             size="sm"
@@ -369,7 +632,7 @@ export function HomeroomCompare() {
 
       {/* ---------- 筛选栏（不参与打印，U01） ---------- */}
       <Card className="print:hidden">
-        <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-end sm:gap-4">
+        <CardContent className="flex flex-wrap items-end gap-3 py-4 sm:gap-4">
           <ScoreYearPicker />
           <div className="space-y-1">
             <label className="text-xs font-medium text-slate-500">考试</label>
@@ -383,7 +646,7 @@ export function HomeroomCompare() {
           {metricOptions.length > 0 ? (
             <div className="space-y-1">
               <label className="text-xs font-medium text-slate-500">统计口径</label>
-              <Select value={activeMetric ?? undefined} onValueChange={setMetric}>
+              <Select value={activeMetric ?? ''} onValueChange={setMetric}>
                 <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="统计口径">
                   <SelectValue placeholder="选择口径" />
                 </SelectTrigger>
@@ -391,6 +654,42 @@ export function HomeroomCompare() {
                   {metricOptions.map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {o.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+          {classTypes.length > 1 ? (
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-500">班型（同层次）</label>
+              <Select value={activeClassType} onValueChange={setSelectedClassType}>
+                <SelectTrigger className="h-8 w-[190px] text-xs" aria-label="班型筛选">
+                  <SelectValue placeholder="选择班型" />
+                </SelectTrigger>
+                <SelectContent>
+                  {classTypes.map((ct) => (
+                    <SelectItem key={ct} value={ct}>
+                      仅看 {ct}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={ALL_CLASS_TYPES}>全部班型（分班型独立汇总）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+          {paperTypes.length > 1 ? (
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-500">卷别</label>
+              <Select value={activePaperType} onValueChange={setSelectedPaperType}>
+                <SelectTrigger className="h-8 w-[150px] text-xs" aria-label="卷别筛选">
+                  <SelectValue placeholder="选择卷别" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL_PAPER_TYPES}>全部卷别</SelectItem>
+                  {paperTypes.map((pt) => (
+                    <SelectItem key={pt} value={pt}>
+                      {pt}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -428,7 +727,7 @@ export function HomeroomCompare() {
             <p className="text-sm text-slate-600">当前范围暂无已导入考试</p>
             <p className="text-xs text-slate-400">
               可切换上方学年查看历史考试，或到「数据上传」同时导入
-              「学生成绩明细表」和「班级均分表」后在此对比全年级各班。
+              「学生成绩明细表」和「班级均分表」后在此对比行政班。
             </p>
           </CardContent>
         </Card>
@@ -463,211 +762,446 @@ export function HomeroomCompare() {
             <FileSpreadsheet className="mx-auto h-9 w-9 text-slate-300" />
             <p className="mt-3 text-sm font-medium text-slate-700">该考试未导入班级均分表</p>
             <p className="mt-1 text-xs text-slate-400">
-              在数据上传中同时选择「学生成绩明细表」和「班级均分表」，确认后这里会显示全年级各班对比。
+              在数据上传中同时选择「学生成绩明细表」和「班级均分表」，确认后这里会显示行政班对比。
             </p>
           </CardContent>
         </Card>
       ) : (
-        /* ---------- 主体：柱状图 + 排名表 ---------- */
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
-          {/* 左：柱状图 */}
-          <Card className="lg:col-span-3">
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-              <div>
-                <CardTitle className="text-base font-semibold text-slate-800">
-                  各班{activeMetricLabel}
-                </CardTitle>
-                <CardDescription>
-                  {selectedExamLabel} · 来自官方班级均分表；主题色为本班，灰色为其他班。
-                </CardDescription>
+        <div className="space-y-5">
+          {/* ---------- 表头口径元数据条：来源 / 分母 / 覆盖 / 样本不足 / 筛选条件 ---------- */}
+          <Card className="border-slate-200/90 bg-slate-50/70">
+            <CardContent className="space-y-2 py-3.5 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="secondary">
+                  来源：{averages?.source_metadata?.data_source ?? '官方班级均分表（行政班）'}
+                </Badge>
+                <Badge variant="outline">
+                  覆盖：{String(allVisibleRows.filter((r) => isParticipatingClass(r.value, r.actualCount)).length)} / {String(allVisibleRows.length)} 班
+                </Badge>
+                <Badge variant="outline">
+                  绘图：{plotResolution.mode === 'bar' ? `真实满分 ${String(plotResolution.fullScore)} 分` : '满分不明 · 按数值展示'}
+                </Badge>
+                {hasSmallSample ? (
+                  <Badge variant="warning">样本不足</Badge>
+                ) : null}
+                <span className="ml-auto text-[11px] text-slate-500">
+                  页面排序：{sortDescription}（仅改展示顺序，不改变排名值）
+                </span>
               </div>
-              <Badge variant="secondary" className="shrink-0 text-[10px]">
-                官方班级均分表
-              </Badge>
-            </CardHeader>
-            <CardContent>
-              {chartData.length === 0 ? (
-                <p className="py-12 text-center text-sm text-slate-500">
-                  该考试暂无班级均分数据
-                </p>
-              ) : (
-                <ResponsiveContainer width="100%" height={380}>
-                  <BarChart data={chartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#dcecf8" vertical={false} />
-                    <XAxis
-                      dataKey="classLabel"
-                      tick={{ fill: '#58789b', fontSize: 12 }}
-                      tickLine={false}
-                      axisLine={{ stroke: '#cbe2f5' }}
-                    />
-                    <YAxis
-                      domain={[0, yMax]}
-                      tick={{ fill: '#58789b', fontSize: 12 }}
-                      tickLine={false}
-                      axisLine={{ stroke: '#cbe2f5' }}
-                    />
-                    <RTooltip
-                      cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }}
-                      contentStyle={{
-                        borderRadius: 8,
-                        border: '1px solid #dcecf8',
-                        fontSize: 12,
-                        boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
-                      }}
-                      formatter={(v: number | string) =>
-                        typeof v === 'number' ? v.toFixed(1) : v
-                      }
-                    />
-                    <Bar
-                      dataKey="value"
-                      name={activeMetricLabel}
-                      fill={CURRENT_BAR_COLOR}
-                      radius={[4, 4, 0, 0]}
-                      maxBarSize={28}
-                    >
-                      {chartData.map((entry, idx) => (
-                        <Cell
-                          key={idx}
-                          fill={entry.isCurrent ? CURRENT_BAR_COLOR : OTHER_BAR_COLOR}
-                          fillOpacity={entry.isCurrent ? 0.9 : 0.35}
-                        />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              )}
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
+                <span>
+                  筛选条件：{selectedExamLabel} · {gradeLabel}行政班 · 班型：{activeClassTypeLabel}
+                  {paperTypes.length > 1 ? ` · 卷别：${activePaperTypeLabel}` : ''} · 口径：{activeMetricLabel}
+                </span>
+                <span>
+                  排名来源：班型内排名由系统按同班型均分降序计算（同分同名次）
+                  {hasOfficialRanks ? '；官方校名次来自导入原表' : ''}。
+                </span>
+                <span>数值 0 按有效 0 分保留，仅空值或实考 0 人班不参与均分与排名。</span>
+              </div>
             </CardContent>
           </Card>
 
-          {/* 右：排名表 */}
-          <Card className="lg:col-span-2">
-            <CardHeader className="pb-2">
-              <CardTitle className="text-base font-semibold text-slate-800">
-                班级排名表
-              </CardTitle>
-              <CardDescription>
-                总分口径名次来自班级均分表官方排名；单科名次按各班均分降序、同分同名次计算；无人选（0）的班不参与均差与名次。
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {rankRows.length === 0 ? (
-                <p className="py-12 text-center text-sm text-slate-500">
-                  该考试暂无班级均分数据
-                </p>
-              ) : (
-                <div className="overflow-hidden rounded-lg border border-slate-200">
-                  <Table>
-                    <TableHeader>
-                      <TableRow className="bg-slate-50 hover:bg-slate-50">
-                        <SortableHead
-                          label="班级"
-                          active={sortKey === 'class_num'}
-                          dir={sortDir}
-                          onClick={() => onSort('class_num')}
-                          icon={sortIcon('class_num')}
-                        />
-                        <SortableHead
-                          label="均分"
-                          active={sortKey === 'value'}
-                          dir={sortDir}
-                          onClick={() => onSort('value')}
-                          icon={sortIcon('value')}
-                          align="right"
-                        />
-                        <SortableHead
-                          label="较年级均差"
-                          active={sortKey === 'diff'}
-                          dir={sortDir}
-                          onClick={() => onSort('diff')}
-                          icon={sortIcon('diff')}
-                          align="right"
-                        />
-                        <SortableHead
-                          label="名次"
-                          active={sortKey === 'rank'}
-                          dir={sortDir}
-                          onClick={() => onSort('rank')}
-                          icon={sortIcon('rank')}
-                          align="right"
-                        />
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {rankRows.map((entry) => {
-                        // 缺差值显示「—」；符号只对非空 diff 判定（缺值绝不折算成 0 参与显示）
-                        const positive = entry.diff != null && entry.diff >= 0
-                        const experimental = /实验/.test(entry.row.class_type ?? '')
-                        return (
-                          <TableRow
-                            key={String(entry.row.class_num)}
-                            className={cn(
-                              'transition-colors',
-                              entry.isCurrent && 'border-l-[3px] border-[#1f7fd6] bg-brand-50/60',
-                            )}
-                          >
-                            <TableCell className="font-medium text-slate-800">
-                              <div className="flex items-center gap-2">
-                                <span>{String(entry.row.class_num)}班</span>
-                                {experimental ? (
-                                  <Badge variant="secondary" className="text-[10px]">
-                                    {entry.row.class_type}
-                                  </Badge>
-                                ) : null}
-                                {entry.isCurrent ? (
-                                  <Badge
-                                    variant="secondary"
-                                    className="bg-brand-50 text-[10px] text-brand-700 hover:bg-brand-50"
-                                  >
-                                    本班
-                                  </Badge>
-                                ) : null}
-                              </div>
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums text-slate-800">
-                              {entry.value != null ? entry.value.toFixed(1) : '—'}
-                            </TableCell>
-                            <TableCell
-                              className={cn(
-                                'text-right tabular-nums font-medium',
-                                entry.diff == null
-                                  ? 'text-slate-400'
-                                  : positive
-                                    ? 'text-success-500'
-                                    : 'text-danger-500',
-                              )}
-                            >
-                              {entry.diff == null ? (
-                                '—'
-                              ) : (
-                                <span className="inline-flex items-center justify-end">
-                                  {positive ? (
-                                    <ArrowUp className="mr-0.5 h-3.5 w-3.5" />
-                                  ) : (
-                                    <ArrowDown className="mr-0.5 h-3.5 w-3.5" />
-                                  )}
-                                  {Math.abs(entry.diff).toFixed(1)}
-                                </span>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums text-slate-600">
-                              {entry.rank != null ? `#${String(entry.rank)}` : '—'}
-                            </TableCell>
-                          </TableRow>
-                        )
-                      })}
-                    </TableBody>
-                  </Table>
+          {/* ---------- 分班型独立对比区 ---------- */}
+          {compareGroups.map((group) => {
+            const ref = group.reference
+            const diffHeadLabel = diffColumnLabel(ref)
+            const chartData = group.rows.map((c) => ({
+              classLabel: `${String(c.row.class_num)}班`,
+              value: c.value,
+              isCurrent: c.isCurrent,
+            }))
+            return (
+              <div key={group.classType} className="space-y-4">
+                {/* 组级参考基准与警告 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-800">{group.classType}</span>
+                    {ref ? (
+                      <>
+                        <Badge variant={ref.canClaimGrade ? 'secondary' : 'outline'}>
+                          {ref.label}：{ref.value.toFixed(2)}
+                        </Badge>
+                        <span className="text-slate-500">
+                          分母：
+                          {ref.denominatorType === 'examinees'
+                            ? `实考 ${String(ref.denominator ?? '—')} 人`
+                            : ref.denominatorType === 'classes'
+                              ? `${String(ref.denominator ?? '—')} 个有效班（缺实考人数，非年级加权均分）`
+                              : ref.denominator != null
+                                ? `官方汇总 ${String(ref.denominator)} 人`
+                                : '官方汇总行'}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-amber-700">
+                        {group.blockedReason ?? '暂无可用参考基准均分'}
+                      </span>
+                    )}
+                  </div>
+                  {(() => {
+                    const extraWarnings = ref
+                      ? group.warnings
+                      : group.warnings.filter((w) => w !== group.blockedReason)
+                    return extraWarnings.length > 0 ? (
+                      <span className="text-[11px] text-amber-700">
+                        {extraWarnings.join('；')}
+                      </span>
+                    ) : null
+                  })()}
                 </div>
-              )}
-            </CardContent>
-          </Card>
+
+                <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+                  {/* 左：按真实满分绘图；满分不明用数值 */}
+                  <Card className={plotResolution.mode === 'bar' ? 'xl:col-span-6' : 'xl:col-span-5'}>
+                    <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+                      <div>
+                        <CardTitle className="text-base font-semibold text-slate-800">
+                          {group.classType} · 各班{activeMetricLabel}
+                        </CardTitle>
+                        <CardDescription>
+                          {selectedExamLabel} · {plotResolution.reason}
+                        </CardDescription>
+                      </div>
+                      <Badge variant="secondary" className="shrink-0 text-[10px]">
+                        {plotResolution.mode === 'bar'
+                          ? `满分 ${String(plotResolution.fullScore)}`
+                          : '按数值展示'}
+                      </Badge>
+                    </CardHeader>
+                    <CardContent>
+                      {group.rows.length === 0 ? (
+                        <p className="py-12 text-center text-sm text-slate-500">
+                          当前筛选下暂无班级均分数据
+                        </p>
+                      ) : plotResolution.mode === 'bar' && plotResolution.fullScore != null ? (
+                        <ResponsiveContainer width="100%" height={360}>
+                          <BarChart data={chartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="#dcecf8" vertical={false} />
+                            <XAxis
+                              dataKey="classLabel"
+                              tick={{ fill: '#58789b', fontSize: 12 }}
+                              tickLine={false}
+                              axisLine={{ stroke: '#cbe2f5' }}
+                            />
+                            <YAxis
+                              domain={[0, plotResolution.fullScore]}
+                              ticks={fullScoreTicks(plotResolution.fullScore)}
+                              tick={{ fill: '#58789b', fontSize: 12 }}
+                              tickLine={false}
+                              axisLine={{ stroke: '#cbe2f5' }}
+                            />
+                            <RTooltip
+                              cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }}
+                              contentStyle={{
+                                borderRadius: 8,
+                                border: '1px solid #dcecf8',
+                                fontSize: 12,
+                                boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
+                              }}
+                              formatter={(v: number | string) =>
+                                typeof v === 'number'
+                                  ? `${v.toFixed(1)} / ${String(plotResolution.fullScore)}`
+                                  : v
+                              }
+                            />
+                            <Bar
+                              dataKey="value"
+                              name={activeMetricLabel}
+                              fill={CURRENT_BAR_COLOR}
+                              radius={[4, 4, 0, 0]}
+                              maxBarSize={28}
+                            >
+                              {chartData.map((entry, idx) => (
+                                <Cell
+                                  key={idx}
+                                  fill={entry.isCurrent ? CURRENT_BAR_COLOR : OTHER_BAR_COLOR}
+                                  fillOpacity={entry.isCurrent ? 0.9 : 0.35}
+                                />
+                              ))}
+                            </Bar>
+                          </BarChart>
+                        </ResponsiveContainer>
+                      ) : (
+                        /* 满分不明或存在超满分值：退回纯数值展示，不按 100 分假设截顶 */
+                        <div className="space-y-2" aria-label="各班数值对比">
+                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                            {group.rows.map((entry) => (
+                              <div
+                                key={entry.row.class_num}
+                                className={cn(
+                                  'rounded-lg border px-3 py-2.5 text-xs',
+                                  entry.isCurrent
+                                    ? 'border-brand-300 bg-brand-50/70'
+                                    : 'border-slate-200 bg-slate-50/40',
+                                )}
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-medium text-slate-800">
+                                    {String(entry.row.class_num)}班
+                                    {entry.isCurrent ? '（本班）' : ''}
+                                  </span>
+                                  {entry.computedRank != null ? (
+                                    <span className="text-[11px] text-slate-500">
+                                      班型#{String(entry.computedRank)}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
+                                  {entry.value != null ? entry.value.toFixed(1) : '—'}
+                                </div>
+                                <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-500">
+                                  <span>
+                                    {entry.diff == null
+                                      ? '差值 —'
+                                      : `${entry.diff >= 0 ? '+' : ''}${entry.diff.toFixed(1)}`}
+                                  </span>
+                                  {entry.actualCount != null ? (
+                                    <span>实考 {String(entry.actualCount)} 人</span>
+                                  ) : null}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  {/* 右：排名与均差表 */}
+                  <Card className={plotResolution.mode === 'bar' ? 'xl:col-span-6' : 'xl:col-span-7'}>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-base font-semibold text-slate-800">
+                        {group.classType} · 排名与均差
+                      </CardTitle>
+                      <CardDescription>
+                        班型内排名由系统按同班型均分计算（同分同名次）
+                        {hasOfficialRanks ? '，官方校名次另列来自学校原表' : ''}；点击表头仅切换页面排序。
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      <div className="overflow-x-auto rounded-lg border border-slate-200">
+                        <Table className="text-xs">
+                          <TableHeader>
+                            <TableRow className="bg-slate-50 hover:bg-slate-50">
+                              <SortableHead
+                                label="班级"
+                                active={sortKey === 'class_num'}
+                                dir={sortDir}
+                                onClick={() => onSort('class_num')}
+                                icon={sortIcon('class_num')}
+                              />
+                              {hasHeadcounts ? (
+                                <TableHead className="whitespace-nowrap px-2.5 text-right text-slate-600">实考</TableHead>
+                              ) : null}
+                              <SortableHead
+                                label="均分"
+                                active={sortKey === 'value'}
+                                dir={sortDir}
+                                onClick={() => onSort('value')}
+                                icon={sortIcon('value')}
+                                align="right"
+                              />
+                              <SortableHead
+                                label={diffHeadLabel}
+                                active={sortKey === 'diff'}
+                                dir={sortDir}
+                                onClick={() => onSort('diff')}
+                                icon={sortIcon('diff')}
+                                align="right"
+                              />
+                              <SortableHead
+                                label="班型内排名"
+                                active={sortKey === 'computedRank'}
+                                dir={sortDir}
+                                onClick={() => onSort('computedRank')}
+                                icon={sortIcon('computedRank')}
+                                align="right"
+                              />
+                              {hasOfficialRanks ? (
+                                <SortableHead
+                                  label="官方校名次"
+                                  active={sortKey === 'officialRank'}
+                                  dir={sortDir}
+                                  onClick={() => onSort('officialRank')}
+                                  icon={sortIcon('officialRank')}
+                                  align="right"
+                                />
+                              ) : null}
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {group.rows.map((entry) => {
+                              const positive = entry.diff != null && entry.diff >= 0
+                              return (
+                                <TableRow
+                                  key={String(entry.row.class_num)}
+                                  className={cn(
+                                    'transition-colors',
+                                    entry.isCurrent &&
+                                      'border-l-[3px] border-[#1f7fd6] bg-brand-50/60',
+                                  )}
+                                >
+                                  <TableCell className="whitespace-nowrap px-2.5 font-medium text-slate-800">
+                                    <div className="flex items-center gap-1.5">
+                                      <span>{String(entry.row.class_num)}班</span>
+                                      {entry.isCurrent ? (
+                                        <Badge
+                                          variant="secondary"
+                                          className="bg-brand-50 text-[10px] text-brand-700 hover:bg-brand-50"
+                                        >
+                                          本班
+                                        </Badge>
+                                      ) : null}
+                                      {entry.smallSample ? (
+                                        <Badge variant="warning" className="text-[10px]">
+                                          样本&lt;5
+                                        </Badge>
+                                      ) : null}
+                                    </div>
+                                  </TableCell>
+                                  {hasHeadcounts ? (
+                                    <TableCell className="whitespace-nowrap px-2.5 text-right tabular-nums text-slate-600">
+                                      {entry.actualCount != null ? String(entry.actualCount) : '—'}
+                                    </TableCell>
+                                  ) : null}
+                                  <TableCell className="whitespace-nowrap px-2.5 text-right tabular-nums text-slate-800">
+                                    {entry.value != null ? entry.value.toFixed(1) : '—'}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cn(
+                                      'whitespace-nowrap px-2.5 text-right tabular-nums font-medium',
+                                      entry.diff == null
+                                        ? 'text-slate-400'
+                                        : positive
+                                          ? 'text-success-500'
+                                          : 'text-danger-500',
+                                    )}
+                                  >
+                                    {entry.diff == null ? (
+                                      '—'
+                                    ) : (
+                                      <span className="inline-flex items-center justify-end">
+                                        {positive ? (
+                                          <ArrowUp className="mr-0.5 h-3.5 w-3.5" />
+                                        ) : (
+                                          <ArrowDown className="mr-0.5 h-3.5 w-3.5" />
+                                        )}
+                                        {Math.abs(entry.diff).toFixed(1)}
+                                      </span>
+                                    )}
+                                  </TableCell>
+                                  <TableCell
+                                    className="whitespace-nowrap px-2.5 text-right tabular-nums text-slate-600"
+                                    title="系统按同班型均分计算（同分同名次）"
+                                  >
+                                    {entry.computedRank != null ? `#${String(entry.computedRank)}` : '—'}
+                                  </TableCell>
+                                  {hasOfficialRanks ? (
+                                    <TableCell
+                                      className="whitespace-nowrap px-2.5 text-right tabular-nums text-slate-600"
+                                      title="学校原表校名次"
+                                    >
+                                      {entry.officialRank != null ? `#${String(entry.officialRank)}` : '—'}
+                                    </TableCell>
+                                  ) : null}
+                                </TableRow>
+                              )
+                            })}
+                          </TableBody>
+                        </Table>
+                      </div>
+
+                      {/* 极值、标准差与原表细项默认折叠 */}
+                      <details className="rounded-lg border border-slate-200 bg-slate-50/50 px-3 py-2 text-xs text-slate-600">
+                        <summary className="cursor-pointer select-none font-medium text-slate-700">
+                          展开极值、班均标准差与原表细项
+                        </summary>
+                        <div className="mt-2.5 space-y-2.5">
+                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                            <div>
+                              <span className="text-slate-400">最高班均分：</span>
+                              <span className="font-medium tabular-nums">
+                                {formatScore(group.dispersion.max)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400">最低班均分：</span>
+                              <span className="font-medium tabular-nums">
+                                {formatScore(group.dispersion.min)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400">班均极差：</span>
+                              <span className="font-medium tabular-nums">
+                                {formatScore(group.dispersion.range)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400">班均标准差 σ：</span>
+                              <span className="font-medium tabular-nums">
+                                {formatScore(group.dispersion.stddev)}
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-400">
+                            以上极值与标准差基于当前班型内 {String(group.dispersion.validCount)} 个有效班的班级均分计算，非学生个体分布标准差。
+                          </p>
+                          {hasRawTotalDetails && activeTotalKey ? (
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-medium text-slate-600">
+                                学校原表细项（{averages?.source_metadata?.cutline_source ?? '原表及格率/高分率/低分率按学校切线定义'}）
+                              </p>
+                              <div className="overflow-x-auto rounded border border-slate-200 bg-white">
+                                <Table className="text-xs">
+                                  <TableHeader>
+                                    <TableRow className="bg-slate-50">
+                                      <TableHead>班级</TableHead>
+                                      <TableHead className="text-right">及格率</TableHead>
+                                      <TableHead className="text-right">高分率</TableHead>
+                                      <TableHead className="text-right">低分率</TableHead>
+                                      <TableHead className="text-right">原表标准差</TableHead>
+                                    </TableRow>
+                                  </TableHeader>
+                                  <TableBody>
+                                    {group.rows.map((entry) => {
+                                      const pack = entry.row.totals[activeTotalKey]
+                                      return (
+                                        <TableRow key={entry.row.class_num}>
+                                          <TableCell>{String(entry.row.class_num)}班</TableCell>
+                                          <TableCell className="text-right tabular-nums">
+                                            {pack?.及格率 != null ? `${String(pack.及格率)}%` : '—'}
+                                          </TableCell>
+                                          <TableCell className="text-right tabular-nums">
+                                            {pack?.高分率 != null ? `${String(pack.高分率)}%` : '—'}
+                                          </TableCell>
+                                          <TableCell className="text-right tabular-nums">
+                                            {pack?.低分率 != null ? `${String(pack.低分率)}%` : '—'}
+                                          </TableCell>
+                                          <TableCell className="text-right tabular-nums">
+                                            {formatScore(pack?.标准差)}
+                                          </TableCell>
+                                        </TableRow>
+                                      )
+                                    })}
+                                  </TableBody>
+                                </Table>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      </details>
+                    </CardContent>
+                  </Card>
+                </div>
+              </div>
+            )
+          })}
         </div>
       )}
     </div>
   )
 }
-
-// ---------- 子组件 ----------
 
 interface SortableHeadProps {
   label: string
@@ -682,7 +1216,7 @@ function SortableHead({ label, onClick, icon, align = 'left' }: SortableHeadProp
   return (
     <TableHead
       className={cn(
-        'cursor-pointer select-none text-slate-600 hover:text-slate-900',
+        'cursor-pointer select-none whitespace-nowrap px-2.5 text-slate-600 hover:text-slate-900',
         align === 'right' && 'text-right',
       )}
       onClick={onClick}

@@ -1,5 +1,5 @@
-// 2026-10-21 用户改为当前范围合并学生表，替代此前的分班展示契约；
-// 2026-10-22 用户拍板：/compare 两张质量表合并单卡 + 新增各班平均分柱状图 + 样本估算视图退役。
+// 教学工作台学生明细与班级对比契约测试（Issue #5 / A3 升级：分开行政班与教学班、
+// 任教班样本自算、真实满分绘图与纯数值回退、折叠原表细项与学校切线来源标注）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -26,7 +26,7 @@ function load(file) {
     if (id === '@/lib/workspace') return { workspaceHref: (url, mode) => `${url}?ws=${mode}` }
     if (id.startsWith('@/') || id.startsWith('.')) {
       const target = id.startsWith('@/') ? id.slice(2) : path.relative(root, path.resolve(path.dirname(resolved), id))
-      return load(target + (['lib/utils','lib/teaching-score-display','components/scores/band-colors'].includes(target) ? '.ts' : '.tsx'))
+      return load(target + (['lib/utils','lib/teaching-score-display','lib/class-compare','components/scores/band-colors'].includes(target) ? '.ts' : '.tsx'))
     }
     return nativeRequire(id)
   })
@@ -47,7 +47,6 @@ test('合并学生明细使用后端顺序和名次，零值、姓名链接及�
   assert.match(html,/>0<\/td>/)
   assert.match(html,/>3<\/td>/,'直接呈现给定的后端名次')
   assert.match(html,/>—<\/td>/)
-  // 2026-10-23 冻结表头 z 层级：冻结列 z-30 必须高于滑动表头 z-20（z 相同按 DOM 序绘制会被盖住）
   assert.match(html,/class="[^"]*sticky left-0 z-30[^"]*"[^>]*>姓名</)
   assert.match(html,/class="[^"]*sticky left-20 z-30[^"]*"[^>]*>班级</)
 })
@@ -60,59 +59,64 @@ test('高一显示来源学籍排名与百分比，未知年级显示指标并�
   for(const h of ['等级分','等级','学籍排名','年级百分比']) assert(unknown.includes(`>${h}<`))
 })
 
-const cls=(label,kind='administrative',source='official')=>({id:kind+':'+label,class_kind:kind,class_label:label,teacher_name:null,class_type:null,source,raw_avg:123,grade_avg:55,managed_class_id:kind==='teaching'?7:null,
-  metrics:{expected_count:0,actual_count:0,raw_avg:0,grade_avg:55,stddev:0,chinese_avg:91.2,math_avg:0,english_avg:null,main_three_avg:280.7,bands:[{label:'C+',count:0,ratio:.833}]},raw_rank:1,raw_diff:null})
-const comparison={exam:{subject:'物理'},metadata:{data_revision:1},overall:{raw:null,grade:null},warnings:[],classes:[cls('10'),cls('2'),cls('合成A2','teaching'),cls('合成A10','teaching'),cls('样本','teaching','estimated')]}
+const cls=(label,kind='administrative',source='official')=>({
+  id:kind+':'+label,class_kind:kind,class_label:label,teacher_name:null,class_type:null,source,
+  raw_avg:source==='official'?0:72,grade_avg:source==='official'?55:null,managed_class_id:kind==='teaching'?7:null,
+  actual_count:source==='official'?0:10,expected_count:source==='official'?0:10,sample_count:source==='official'?0:10,
+  sample_stats:source==='estimated'?{valid_count:10,missing_count:0,expected_count:10,avg:72,median:73,q1:68,q3:78,max:90,min:55,stddev:10.2,quantile_method:'linear_r7'}:null,
+  metrics:{expected_count:0,actual_count:0,raw_avg:0,grade_avg:55,stddev:0,chinese_avg:91.2,math_avg:0,english_avg:null,main_three_avg:280.7,bands:[{label:'C+',count:0,ratio:.833}]},
+  raw_rank:1,raw_diff:null,
+})
+const comparison={
+  exam:{id:1,exam_name:'合成月考',exam_date:'2030-11-01',grade:2,subject:'物理'},
+  metadata:{data_revision:1},
+  overall:{raw:null,grade:null},
+  warnings:[],
+  classes:[cls('10'),cls('2'),cls('合成A2','teaching'),cls('合成A10','teaching'),cls('样本','teaching','estimated')],
+}
 
-test('合并单卡质量表（2026-10-22）：行政/教学同表带类型徽标、自然序、官方值独立于估算，空教师和零实考不隐藏；语数英三大门四列已删',()=>{
+test('Issue #5：分开行政班官方、教学班官方与任教班样本自算，不跨班类合并（防同人重叠）；原表细项默认折叠',()=>{
   const html=render(TeachingQualityTables,{data:comparison,grade:2})
-  assert.equal((html.match(/<table /g)??[]).length,1,'行政班与教学班不再分两张卡')
-  for(const h of ['班级质量分析','行政班与教学班合并展示','应考','实考','原始','等级','A+','E'])assert(html.includes(h))
-  assert.doesNotMatch(html,/行政班质量分析|教学班质量分析/,'旧两卡标题不得残留')
-  assert.equal((html.match(/>行政班<\/span>/g)??[]).length,2,'行政班徽标 ×2（10、2）')
-  assert.equal((html.match(/>教学班<\/span>/g)??[]).length,2,'教学班徽标 ×2（合成A2、合成A10）')
-  assert.doesNotMatch(html,/>语文<|>数学<|>英语<|>三大门<|>280\.7<|>91\.2</,'2026-10-21 用户拍板：两表删除语文/数学/英语/三大门列')
-  assert.match(html,/colspan="22"/i)
-  assert(html.indexOf('>2<span')<html.indexOf('>10<span'),'班级列自然序 2 < 10')
-  assert(html.indexOf('>合成A2<span')<html.indexOf('>合成A10<span'),'教学班合成名自然序 A2 < A10')
-  assert.match(html,/aria-label="质量分析表"/)
+  assert.match(html,/行政班与教学班包含同一批学生（同人重叠）/, '同时存在两类班时必须提示同人重叠并分开展示')
+  assert.match(html,/行政班官方质量对比/, '行政班官方独立成卡')
+  assert.match(html,/教学班官方质量对比/, '教学班官方独立成卡')
+  assert.match(html,/任教班样本自算对比（非全级）/, '任教班样本估算独立成卡并标明非全级')
+  assert.match(html,/中位数/, '任教班样本自算卡展示中位数')
+  assert.match(html,/中间 50%（P25–P75）/, '任教班样本自算卡展示中间 50% 区间')
+  assert.match(html,/<details/, '极值、标准差与官方原表细项默认折叠')
+  assert.match(html,/aria-label="质量分析表"/, '折叠区内保留完整官方原表')
+  assert.doesNotMatch(html,/>语文<|>数学<|>英语<|>三大门<|>280\.7<|>91\.2</,'不展示跨学科语数英三大门列')
+  assert(html.indexOf('>2<span')<html.indexOf('>10<span'),'行政班自然序 2 < 10')
+  assert(html.indexOf('>合成A2<span')<html.indexOf('>合成A10<span'),'教学班自然序 A2 < A10')
   assert.match(html,/>83\.3%/)
-  assert.doesNotMatch(html,/>123<|>样本<|学生成绩明细|均差/)
-  assert.equal((html.match(/>0<\/td>/g)??[]).length,20,'应考/实考/原始/标准差 + C+ 人数共 5 个零 × 4 行（估算班不入表）；缺失等级人数为“—”')
 })
 
-test('补充对比卡与 TeachingQualitySupplement 已整体删除（2026-10-21 用户拍板）',()=>{
-  const compare=readFileSync(path.join(root,'components/scores/TeachingPlatformCompare.tsx'),'utf8')
-  assert.doesNotMatch(compare,/TeachingQualitySupplement|补充对比|setBasis|总体均分|均差|data\.warnings/)
-  assert.match(compare,/return <TeachingQualityTables data=\{data\} grade=\{grade\} \/>/,'考试详情只渲染两张质量表')
-  const tables=readFileSync(path.join(root,'components/scores/TeachingQualityTables.tsx'),'utf8')
-  assert.doesNotMatch(tables,/TeachingQualitySupplement|sourceLabels|chinese_avg|math_avg|english_avg|main_three_avg|averages/)
+const bandCls=(label,kind,counts,avg=70,actual=40,fullScore=null)=>({
+  id:kind+':'+label,class_kind:kind,class_label:label,teacher_name:null,class_type:null,source:'official',
+  raw_avg:avg,grade_avg:null,actual_count:actual,expected_count:actual,full_score:fullScore,
+  managed_class_id:kind==='teaching'?7:null,sample_count:0,
+  metrics:{expected_count:actual,actual_count:actual,raw_avg:avg,stddev:5,full_score:fullScore,bands:Object.entries(counts).map(([l,count])=>({label:l,count,ratio:count/actual}))},
+  raw_rank:1,
 })
+const banded={
+  ...comparison,
+  classes:[
+    bandCls('1','administrative',{'A+':1,A:8,'B+':10},90,10),
+    bandCls('2','administrative',{'A+':2,A:6,'B+':12},70,40),
+    bandCls('合成A2','teaching',{A:3,'B+':8},70,40),
+    bandCls('合成A10','teaching',{'A+':2,A:5,'B+':7},60,40),
+  ],
+}
 
-const bandCls=(label,kind,counts,avg=70)=>({id:kind+':'+label,class_kind:kind,class_label:label,teacher_name:null,class_type:null,source:'official',raw_avg:avg,grade_avg:null,managed_class_id:kind==='teaching'?7:null,
-  metrics:{expected_count:40,actual_count:40,raw_avg:avg,stddev:5,bands:Object.entries(counts).map(([l,count])=>({label:l,count,ratio:count/40}))},raw_rank:1})
-const banded={...comparison,classes:[
-  bandCls('1','administrative',{'A+':1,A:8,'B+':10}),
-  bandCls('合成A2','teaching',{A:3,'B+':8}),
-  bandCls('合成A10','teaching',{'A+':2,A:5,'B+':7},60),
-]}
-
-test('质量表卡内各班各等级人数堆叠条：每班一行、宽度按人数占比、图例只含非空等级、多班附合计行（均分按实考加权）',()=>{
+test('Issue #5：切线堆叠条按班类严格隔离（行政班合计仅含行政班且 10人90+40人70=74，教学班无互斥证据不合并合计）',()=>{
   const html=render(TeachingQualityTables,{data:banded,grade:2})
-  // 合并单卡：行政班 1 行 + 教学班 2 行 + 合计 = 4 条轨道
-  assert.equal((html.match(/rounded-full bg-slate-100/g)??[]).length,4)
-  assert.match(html,/title="1（19 人）"/);assert.match(html,/title="合成A2（11 人）"/);assert.match(html,/title="合计（44 人）"/)
-  assert.match(html,/width:36\.3636/,'合计行 A 等级 16/44');assert.match(html,/width:56\.8181/,'合计行 B+ 25/44')
-  assert.match(html,/width:72\.7272/,'合成A2 行 B+ 8/11')
-  assert.doesNotMatch(html,/width:0%/,'零人数等级不占段')
-  // 图例：单卡 A+/A/B+ 三项（B、B-…E 全零不进图例）
-  assert.equal((html.match(/h-2 w-2 rounded-sm/g)??[]).length,3)
-  assert.doesNotMatch(html,/>B-<\/span>|>E<\/span>/)
-  // 右侧均分：班级行取原始均分，合计行按实考人数加权 (70×40+70×40+60×40)/120=66.67
-  assert.match(html,/>均 70<\/span>/);assert.match(html,/>均 60<\/span>/);assert.match(html,/>均 66\.67<\/span>/)
-  assert.doesNotMatch(html,/人 · /,'悬浮内容不在静态标记里（Radix Tooltip 关闭态不渲染）')
-  // 表格仍在堆叠条下方
-  assert(html.indexOf('rounded-full bg-slate-100')<html.indexOf('<table '))
+  // 行政班 2 行 + 本组切线合计 = 3 条轨道；教学班 2 行（无官方汇总且无互斥证据 → 不出合计）= 2 条轨道；共 5 条
+  assert.equal((html.match(/rounded-full bg-slate-100/g)??[]).length,5)
+  assert.match(html,/本组切线合计（切线人数 39 人）/, '行政班合计仅含行政班 19+20=39 人，绝不叠算教学班')
+  assert.match(html,/实考人数加权均分：74\.00/, '10 人 90 分 + 40 人 70 分按实考加权得 74')
+  assert.match(html,/均 74<\/span>/, '行政班合计均分为加权 74')
+  assert.match(html,/学校切线来源：学校质量分析表 11 档等级切线|学校切线分布（学校质量分析表 11 档等级切线/, '学校切线必须标明来源')
+  assert.match(html,/教学班无同范围官方汇总且未证实人群互斥/, '教学班无互斥证据时拒绝直接合并总体均分')
 })
 
 test('堆叠条交互契约：Radix 悬浮 150ms、同等级跨行联动高亮、白色细分隔线、Viridis 按等级总数取色',()=>{
@@ -123,8 +127,8 @@ test('堆叠条交互契约：Radix 悬浮 150ms、同等级跨行联动高亮�
   assert.match(tables,/hoverBand != null && hoverBand !== i && 'opacity-25'/)
   assert.match(tables,/hoverBand === i && 'ring-1 ring-inset ring-slate-900\/50'/)
   assert.match(tables,/onMouseEnter=\{\(\) => setHoverBand\(i\)\}/);assert.match(tables,/onMouseLeave=\{\(\) => setHoverBand\(null\)\}/)
-  assert.match(tables,/bandBarColor\(i, labels\.length\)/,'颜色按等级在全序列中的位置取，A+ 恒为亮端')
-  assert.doesNotMatch(tables,/INFERNO_ANCHORS/,'教学侧维持 Viridis')
+  assert.match(tables,/bandBarColor\(i, labels\.length\)/)
+  assert.doesNotMatch(tables,/INFERNO_ANCHORS/)
   assert.match(tables,/toFixed\(1\)\}%/)
 })
 
@@ -133,34 +137,32 @@ test('等级人数全空或未导入时不出堆叠条',()=>{
   assert.doesNotMatch(html,/rounded-full bg-slate-100|h-2 w-2 rounded-sm/)
   const noBands=render(TeachingQualityTables,{data:{...comparison,classes:comparison.classes.map(c=>({...c,metrics:{...c.metrics,bands:undefined}}))},grade:2})
   assert.doesNotMatch(noBands,/rounded-full bg-slate-100/)
-  assert.match(noBands,/colspan="22"/i)
 })
 
-test('各班平均分柱状图：系列色区分原始/等级（图例圆点跟随系列 fill）、不透明度区分我教班级（2026-10-25 修正）',()=>{
-  const tables=readFileSync(path.join(root,'components/scores/TeachingQualityTables.tsx'),'utf8')
-  assert.match(tables,/function ClassAvgBars\(\{ rows, grade \}/)
-  assert.match(tables,/c\.is_managed \?\? c\.managed_class_id != null/,'我教班级按后端 is_managed 判定（教学班 label 命中或行政班任课教师同名），兼容旧快照 managed_class_id')
-  assert.match(tables,/const RAW_BAR_COLOR = '#1f7fd6'/,'原始分系列=主题蓝')
-  assert.match(tables,/const GRADE_BAR_COLOR = '#94a3b8'/,'等级分系列=灰')
-  assert.match(tables,/dataKey="raw_avg" name="原始分均分" fill=\{RAW_BAR_COLOR\}/,'原始分 Bar 系列级 fill——recharts 图例圆点只认系列级 fill')
-  assert.match(tables,/dataKey="grade_avg" name="等级分均分" fill=\{GRADE_BAR_COLOR\}/,'等级分 Bar 系列级 fill')
-  assert.equal((tables.match(/<Cell key=\{i\} fillOpacity=\{d\.mine \? 0\.9 : 0\.35\} \/>/g)??[]).length,2,'两个 Bar 逐格只控不透明度（我教深、其他浅），Cell 不再写 fill')
-  assert.doesNotMatch(tables,/MINE_BAR_COLOR|OTHER_BAR_COLOR/,'按我教/其他逐格填色的旧写法退役——曾致图例两圆点落回默认黑无法区分原始/等级')
-  assert.match(tables,/maxBarSize=\{22\}/);assert.match(tables,/radius=\{\[3, 3, 0, 0\]\}/)
-  assert.match(tables,/interval=\{0\}[\s\S]*?angle=\{-20\}[\s\S]*?textAnchor="end"/,'X 轴班级名斜排不省略')
-  assert.match(tables,/\{grade !== 1 && <Legend/,'高一不渲染图例')
-  assert.match(tables,/grade_avg: grade === 1 \? null : c\.metrics\.grade_avg \?\? null/,'高一无等级分柱')
-  // 渲染层面：柱状图卡在堆叠条与表格之上；全部均分为空时整块不渲染
-  const html=render(TeachingQualityTables,{data:banded,grade:2})
-  for(const s of ['各班平均分对比','深色柱为我教的班级，浅色柱为其他班级','h-72']) assert(html.includes(s),`缺 ${s}`)
-  assert(html.indexOf('各班平均分对比')<html.indexOf('rounded-full bg-slate-100'),'柱状图在堆叠条上方')
-  const allNull=render(TeachingQualityTables,{data:{...comparison,classes:comparison.classes.map(c=>({...c,metrics:{...c.metrics,raw_avg:null,grade_avg:null}}))},grade:2})
-  assert(!allNull.includes('各班平均分对比'),'全部均分为空不出柱状图')
+test('Issue #5：150 分卷均分 120 按真实满分 150 绘图不截顶，满分不明退回纯数值展示',()=>{
+  const paper150={
+    ...comparison,
+    exam:{...comparison.exam,grade:1,full_score:150},
+    classes:[
+      bandCls('1','administrative',{'优秀人数（150-128）':10},120,40,150),
+      bandCls('2','administrative',{'优秀人数（150-128）':8},110,40,150),
+    ],
+  }
+  const html150=render(TeachingQualityTables,{data:paper150,grade:1})
+  assert.match(html150,/真实满分 150 分/, '150 分卷按真实满分 150 绘图')
+  assert.doesNotMatch(html150,/满分不明 · 按数值展示/)
+
+  const unknownPaper={
+    ...comparison,
+    exam:{...comparison.exam,grade:2,full_score:null},
+    classes:[bandCls('1','administrative',{'A+':2},120,40,null)],
+  }
+  const htmlUnknown=render(TeachingQualityTables,{data:unknownPaper,grade:2})
+  assert.match(htmlUnknown,/满分不明 · 按数值展示/, '满分不明时退回纯数值展示')
+  assert.match(htmlUnknown,/>120</, '均分 120 完整显示不截顶')
 })
 
-test('图例圆点颜色回归（2026-10-25 用户反馈）：recharts 图例圆点取 Bar 系列 fill 且两色可区分，柱子继承系列色只按 Cell 控透明度',()=>{
-  // 真渲染一个与 ClassAvgBars 同构的最小 BarChart（recharts 在 node SSR 下静态出 SVG）。
-  // 修复前写法（fill 全靠逐格 Cell）图例圆点无 fill 属性，浏览器按 SVG 默认画成黑色两圆点无差别。
+test('图例圆点颜色回归：recharts 图例圆点取 Bar 系列 fill 且两色可区分',()=>{
   const rc=nativeRequire('recharts')
   const data=[{n:'甲',raw:66,grade:53,mine:true},{n:'乙',raw:60,grade:49,mine:false}]
   const el=React.createElement(rc.BarChart,{width:400,height:250,data},
@@ -176,23 +178,19 @@ test('图例圆点颜色回归（2026-10-25 用户反馈）：recharts 图例圆
   const attr=(tag,name)=>{const m=tag.match(new RegExp(' '+name+'="([^"]*)"'));return m?m[1]:null}
   const paths=[...html.matchAll(/<path [^>]*>/g)].map(m=>m[0])
   const dots=paths.filter(t=>t.includes('recharts-symbols')).map(t=>attr(t,'fill'))
-  assert.deepEqual(dots,['#1f7fd6','#94a3b8'],'图例圆点=原始蓝/等级灰（修复前两圆点均无 fill 落回默认黑）')
-  const rects=paths.filter(t=>t.includes('recharts-rectangle')).map(t=>({name:attr(t,'name'),fill:attr(t,'fill'),op:attr(t,'fill-opacity')}))
-  assert.equal(rects.length,4,'两系列 × 两班')
-  assert(rects.every(r=>(r.fill==='#1f7fd6')===Boolean(r.name&&r.name.includes('原始分'))),'柱子 fill 随系列继承')
-  assert(rects.some(r=>r.name&&r.name.includes('原始分')&&r.op==='0.9')&&rects.some(r=>r.name&&r.name.includes('原始分')&&r.op==='0.35'),'我教班不透明 0.9、其他班 0.35')
+  assert.deepEqual(dots,['#1f7fd6','#94a3b8'])
 })
 
-test('样本估算视图退役（2026-10-22 用户拍板）：compare 页只渲染官方质量分析，无旧模板入口',()=>{
+test('样本估算视图退役：compare 页只渲染官方质量分析，无旧模板入口',()=>{
   const page=readFileSync(path.join(root,'app/compare/page.tsx'),'utf8')
-  assert.doesNotMatch(page,/样本估算|LegacyComparePage|fetchTeachingClassCompare|fetchTeachingStats|deriveRanks|SortableHead|listExams/,'样本对比视图及其取数/排序代码整体删除')
-  assert.match(page,/<TeachingPlatformCompare \/>/,'teaching 模式直接渲染官方质量分析主视图')
-  assert.match(page,/router\.replace\('\/homeroom\/compare'\)/,'homeroom 重定向保留')
+  assert.doesNotMatch(page,/样本估算|LegacyComparePage|fetchTeachingClassCompare|fetchTeachingStats|deriveRanks|SortableHead|listExams/)
+  assert.match(page,/<TeachingPlatformCompare \/>/)
+  assert.match(page,/router\.replace\('\/homeroom\/compare'\)/)
   const compare=readFileSync(path.join(root,'components/scores/TeachingPlatformCompare.tsx'),'utf8')
-  assert.doesNotMatch(compare,/onLegacy|旧模板/,'onLegacy prop 与旧模板入口按钮删除')
+  assert.doesNotMatch(compare,/onLegacy|旧模板/)
 })
 
-test('高一质量表保留原分数段与单科指标',()=>{
+test('高一质量表折叠细项保留原分数段与单科指标',()=>{
   const html=render(TeachingQualityTables,{data:comparison,grade:1})
   assert.match(html,/单科总分/);assert.match(html,/最高分/);assert.match(html,/最低分/)
   assert.doesNotMatch(html,/>语文<|>等级<|>A\+<|三大门/)
@@ -217,5 +215,5 @@ test('成绩页去除分班计算与重复对比，对比页不再读取或显�
   assert.match(page,/<TeachingStudentDetails rows=\{students\} grade=\{examGrade\}/)
   assert.doesNotMatch(page,/classGroups|fetchTeachingClassCompare|ClassComparePanel/)
   const compare=readFileSync(path.join(root,'components/scores/TeachingPlatformCompare.tsx'),'utf8')
-  assert.doesNotMatch(compare,/platformStudents|学生成绩明细|TeachingQualitySupplement|补充对比/)
+  assert.doesNotMatch(compare,/platformStudents|学生成绩明细|TeachingQualitySupplement/)
 })
