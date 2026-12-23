@@ -230,16 +230,20 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.doesNotMatch(dashboard, /分母 \$\{cnt\} 人/, '班主任名次卡不得把本班有名次人数标为分母')
   assert.doesNotMatch(dashboard, /rank_count \?\? homeroomTotal\.valid_count/, '不得回退到 valid_count 冒充名次分母')
 
-  // 教学学生档案：显式指标切换 + 记忆 + 断线说明 + 排名溯源，不再使用 metricValue 混算等级分与原始分
+  // 教学学生档案：显式指标切换 + 记忆 + 断线说明 + 排名溯源 + population_key 传递，不再使用 metricValue 混算等级分与原始分
   assert.match(teachingArchive, /buildTeachingStudentMetricOptions/)
   assert.match(teachingArchive, /buildTeachingStudentSeries/)
   assert.match(teachingArchive, /buildTeachingStudentRankSeries/)
+  assert.match(teachingArchive, /population_key/)
+  assert.match(teachingArchive, /populationKey:/)
   assert.match(teachingArchive, /formatRankProvenance/)
   assert.match(teachingArchive, /缺指标 \/ 换口径断线说明/)
   assert.doesNotMatch(teachingArchive, /safeNum\(point\.grade_score\) \?\? safeNum\(point\.score\)/, '不得再混用等级分与原始分')
 
-  // 教学打印页：与档案页同源复用 buildTeachingStudentReportSummary，保留 population_label 且绝不裸比名次
+  // 教学打印页：与档案页同源复用 buildTeachingStudentReportSummary，保留 population_key 与 population_label 且绝不裸比名次
   assert.match(teachingReport, /buildTeachingStudentReportSummary/)
+  assert.match(teachingReport, /population_key/)
+  assert.match(teachingReport, /populationKey:/)
   assert.match(teachingReport, /population_label/)
   assert.doesNotMatch(teachingReport, /latest\.grade_score \?\? latest\.score/, '打印页不得混用等级分与原始分')
   assert.doesNotMatch(
@@ -593,4 +597,89 @@ test('复审补充 2：班主任首页年级名次卡标注「本班有名次 N 
   assert.doesNotMatch(noteNoRankCount, /42/)
   assert.doesNotMatch(noteNoRankCount, /分母/)
   assert.match(noteNoRankCount, /学籍=1取学籍排名/)
+})
+
+test('复审补充 3：档案与打印报告纳入稳定 population_key（同班数换班断线无进退；同集合仅实考人数变化正常比较）', () => {
+  const ctx = {
+    academicYearId: 1,
+    grade: 2,
+    subject: '物理',
+    referenceGroup: 'teaching_class:all',
+    populationLabel: '全部所教班',
+  }
+
+  // 复现用例：班 1 学生参加两场，第一场集合 teaching_classes:1,4（2 个班，第 2/2 名），
+  // 第二场集合 teaching_classes:1,5（同样 2 个班，第 1/2 名），标签均为「全部所教班（2 个班）」
+  const swappedInputs = [
+    {
+      examKey: 'event:401',
+      examName: '一模',
+      examDate: '2026-03-10',
+      academicYearId: 1,
+      grade: 2,
+      subject: '物理',
+      score: 80,
+      gradeScore: 58,
+      gradePercentile: null,
+      rank: 2,
+      rankDenominator: 2,
+      populationKey: 'teaching_classes:1,4',
+      applicableClassIds: [1, 4],
+      populationLabel: '全部所教班（2 个班）',
+      classLabel: '高二物理1班',
+      sourceDomain: 'teaching',
+    },
+    {
+      examKey: 'event:402',
+      examName: '二模',
+      examDate: '2026-04-10',
+      academicYearId: 1,
+      grade: 2,
+      subject: '物理',
+      score: 90,
+      gradeScore: 67,
+      gradePercentile: null,
+      rank: 1,
+      rankDenominator: 2,
+      populationKey: 'teaching_classes:1,5',
+      applicableClassIds: [1, 5],
+      populationLabel: '全部所教班（2 个班）',
+      classLabel: '高二物理1班',
+      sourceDomain: 'teaching',
+    },
+  ]
+
+  const archiveSwap = cmp.buildTeachingStudentRankSeries(swappedInputs, ctx)
+  const reportSwap = cmp.buildTeachingStudentReportSummary(swappedInputs, ctx)
+  // 档案物理断线并保留每场原始名次
+  assert.equal(archiveSwap.segmentKeys.length, 2)
+  assert.equal(archiveSwap.points[0].value, 2)
+  assert.equal(archiveSwap.points[1].value, 1)
+  assert.equal(archiveSwap.points[1].adjacentDelta.comparable, false)
+  assert.equal(archiveSwap.points[1].adjacentDelta.value, null)
+  assert.match(archiveSwap.points[1].adjacentDelta.reason, /参照群体|筛选范围/)
+  // 打印报告与档案同源判不可比，不输出进退并保留原值
+  assert.equal(reportSwap.rankSummary.delta.comparable, false)
+  assert.equal(reportSwap.rankSummary.delta.value, null)
+  assert.equal(reportSwap.rankSummary.delta.direction, null)
+  assert.equal(reportSwap.rankSummary.fromValue, 2)
+  assert.equal(reportSwap.rankSummary.toValue, 1)
+  assert.equal(reportSwap.rankSummary.fromComparableKey, archiveSwap.points[0].comparableKey)
+  assert.equal(reportSwap.rankSummary.toComparableKey, archiveSwap.points[1].comparableKey)
+  assert.match(reportSwap.rankSummary.delta.reason, /参照群体|筛选范围/)
+
+  // 同一班级集合（teaching_classes:1,4），仅实考人数从 78 变为 80：档案与报告均正常比较
+  const sameSetInputs = [
+    { ...swappedInputs[0], rank: 12, rankDenominator: 78, populationKey: 'teaching_classes:1,4', applicableClassIds: [1, 4] },
+    { ...swappedInputs[1], rank: 7, rankDenominator: 80, populationKey: 'teaching_classes:1,4', applicableClassIds: [1, 4] },
+  ]
+  const archiveSame = cmp.buildTeachingStudentRankSeries(sameSetInputs, ctx)
+  const reportSame = cmp.buildTeachingStudentReportSummary(sameSetInputs, ctx)
+  assert.equal(archiveSame.segmentKeys.length, 1)
+  assert.equal(archiveSame.points[1].adjacentDelta.comparable, true)
+  assert.equal(archiveSame.points[1].adjacentDelta.value, -5)
+  assert.equal(archiveSame.points[1].adjacentDelta.text, '前进 5 名')
+  assert.equal(reportSame.rankSummary.delta.comparable, true)
+  assert.equal(reportSame.rankSummary.delta.value, -5)
+  assert.equal(reportSame.rankSummary.delta.text, '前进 5 名')
 })

@@ -1178,9 +1178,31 @@ export interface TeachingArchiveExamInput {
   rank: number | null
   rankDenominator?: number | null
   rankRule?: string | null
+  populationKey?: string | null
+  applicableClassIds?: number[] | null
   populationLabel?: string | null
   classLabel: string | null
   sourceDomain: string
+}
+
+/** 统一构造教学域适用班级集合的可比参照群体键（优先稳定 population_key / 排序后的班级集合）。 */
+function resolveTeachingPopulationRef(
+  fallbackRef: string,
+  input: {
+    populationKey?: string | null
+    applicableClassIds?: ReadonlyArray<number> | null
+    populationLabel?: string | null
+    fallbackLabel?: string | null
+  },
+): string {
+  const explicitKey =
+    input.populationKey?.trim() ||
+    (input.applicableClassIds && input.applicableClassIds.length > 0
+      ? `teaching_classes:${[...input.applicableClassIds].sort((a, b) => a - b).join(',')}`
+      : null)
+  const baseRef = explicitKey ?? fallbackRef
+  const label = (input.populationLabel ?? input.fallbackLabel)?.trim()
+  return label ? `${baseRef}::pop=${label.replace(/\|/g, '/')}` : baseRef
 }
 
 export function buildTeachingStudentMetricOptions(
@@ -1371,7 +1393,12 @@ export function buildTeachingStudentRankSeries(
     const pointGrade = p.grade ?? ctx.grade ?? null
     const pointYear = p.academicYearId ?? ctx.academicYearId ?? null
     const pop = p.populationLabel ?? ctx.populationLabel
-    const refGroup = `${ctx.referenceGroup}::pop=${pop.replace(/\|/g, '/')}`
+    const refGroup = resolveTeachingPopulationRef(ctx.referenceGroup, {
+      populationKey: p.populationKey,
+      applicableClassIds: p.applicableClassIds,
+      populationLabel: p.populationLabel,
+      fallbackLabel: ctx.populationLabel,
+    })
     const comparableKey = buildComparableKey({
       academicYearId: pointYear,
       grade: pointGrade,
@@ -1869,15 +1896,12 @@ export function buildTeachingDashboardSeries(
     const stats = historyStats[index] ?? null
     const examYear = stats?.metadata?.scope?.academic_year_id ?? ctx.academicYearId ?? null
     const examClass = stats?.metadata?.scope?.teaching_class_id
-    const applicableClassIds = stats?.applicable_class_ids
-    const explicitPopKey =
-      stats?.population_key ??
-      (applicableClassIds && applicableClassIds.length > 0
-        ? `teaching_classes:${[...applicableClassIds].sort((a, b) => a - b).join(',')}`
-        : null)
-    const baseRef = explicitPopKey ?? (examClass != null ? `teaching_class:${examClass}` : refGroup)
-    const popLabel = stats?.population_label?.trim()
-    const pointRef = popLabel ? `${baseRef}::pop=${popLabel.replace(/\|/g, '/')}` : baseRef
+    const fallbackRef = examClass != null ? `teaching_class:${examClass}` : refGroup
+    const pointRef = resolveTeachingPopulationRef(fallbackRef, {
+      populationKey: stats?.population_key,
+      applicableClassIds: stats?.applicable_class_ids,
+      populationLabel: stats?.population_label,
+    })
     const examGrade = stats?.grade ?? ctx.grade ?? null
     const subject = stats?.subject ?? ctx.subject ?? selectedOption.subject ?? null
 

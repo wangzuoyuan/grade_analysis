@@ -52,6 +52,8 @@ interface TrendPoint {
   rank: number | null
   rank_denominator: number | null
   rank_rule: string | null
+  population_key: string | null
+  applicable_class_ids: number[] | null
   population_label: string | null
 }
 
@@ -81,6 +83,8 @@ export default function StudentReportPage() {
         grade: number | null
         denominator: number | null
         grade_label: string | null
+        population_key: string | null
+        applicable_class_ids: number[] | null
         population_label: string | null
         rank_rule: string | null
       }
@@ -129,9 +133,11 @@ export default function StudentReportPage() {
                       r.rank_denominator ?? null,
                       r.population_label ?? null,
                       r.rank_rule ?? null,
+                      r.population_key ?? null,
+                      r.applicable_class_ids ?? null,
                     ] as const,
                 )
-                .catch(() => [name, [], null, null, null, null] as const),
+                .catch(() => [name, [], null, null, null, null, null, null] as const),
             ),
           ),
           homeworkStudentEvents(personId, 'teaching', scopeQ).catch(() => null),
@@ -150,17 +156,30 @@ export default function StudentReportPage() {
             grade: number | null
             denominator: number | null
             grade_label: string | null
+            population_key: string | null
+            applicable_class_ids: number[] | null
             population_label: string | null
             rank_rule: string | null
           }
         >()
-        for (const [name, students, grade, denominator, populationLabel, rankRule] of rankRows) {
+        for (const [
+          name,
+          students,
+          grade,
+          denominator,
+          populationLabel,
+          rankRule,
+          populationKey,
+          applicableClassIds,
+        ] of rankRows) {
           rankMap.set(name, students.find((s) => s.person_id === personId)?.rank ?? null)
           const hit = students.find((s) => s.person_id === personId)
           extraMap.set(name, {
             grade,
             denominator: denominator ?? students.filter((s) => s.score != null).length,
             grade_label: hit?.grade_label ?? null,
+            population_key: populationKey,
+            applicable_class_ids: applicableClassIds,
             population_label: populationLabel,
             rank_rule: rankRule,
           })
@@ -203,6 +222,8 @@ export default function StudentReportPage() {
           rank: ranks.get(key) ?? ranks.get(e.exam_name) ?? null,
           rank_denominator: extra?.denominator ?? null,
           rank_rule: extra?.rank_rule ?? null,
+          population_key: extra?.population_key ?? null,
+          applicable_class_ids: extra?.applicable_class_ids ?? null,
           population_label: extra?.population_label ?? null,
         })
       }
@@ -237,6 +258,8 @@ export default function StudentReportPage() {
       rank: p.rank,
       rankDenominator: p.rank_denominator,
       rankRule: p.rank_rule,
+      populationKey: p.population_key,
+      applicableClassIds: p.applicable_class_ids,
       populationLabel: p.population_label,
       classLabel: null,
       sourceDomain: p.source_domain,

@@ -173,6 +173,8 @@ interface ExamRankLookup {
   grade_label: string | null
   rank_denominator: number | null
   rank_rule: string | null
+  population_key: string | null
+  applicable_class_ids: number[] | null
   population_label: string | null
 }
 
@@ -240,6 +242,8 @@ export default function StudentPage() {
             grade_label: row?.grade_label ?? null,
             rank_denominator: validCount > 0 ? validCount : null,
             rank_rule: res?.rank_rule ?? null,
+            population_key: res?.population_key ?? null,
+            applicable_class_ids: res?.applicable_class_ids ?? null,
             population_label: res?.population_label ?? null,
           })
         }
@@ -285,6 +289,8 @@ export default function StudentPage() {
           rank: extra?.rank ?? null,
           rankDenominator: extra?.rank_denominator ?? null,
           rankRule: extra?.rank_rule ?? null,
+          populationKey: extra?.population_key ?? null,
+          applicableClassIds: extra?.applicable_class_ids ?? null,
           populationLabel: extra?.population_label ?? null,
           classLabel: extra?.class_label ?? null,
           sourceDomain: e.source_domain,
