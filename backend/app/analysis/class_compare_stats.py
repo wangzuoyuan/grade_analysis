@@ -138,6 +138,29 @@ def min_ranks_for_classes(
     return rank_by_key
 
 
+def distinct_full_scores(classes: Sequence[Dict[str, Any]]) -> List[float]:
+    """Return sorted distinct positive known full_score values across classes."""
+    vals = set()
+    for c in classes:
+        fs = c.get("full_score")
+        if fs is None or isinstance(fs, bool):
+            continue
+        try:
+            f = float(fs)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f) and f > 0:
+            vals.add(f)
+    return sorted(vals)
+
+
+def format_full_score_conflict_warning(full_scores: Sequence[float]) -> str:
+    labels = " / ".join(
+        f"{int(v) if float(v).is_integer() else v:g} 分" for v in full_scores
+    )
+    return f"存在不同满分卷（{labels}），不可跨满分合并计算总体原始分均分、均差或排名"
+
+
 def compute_reference_mean(
     classes: Sequence[Dict[str, Any]],
     *,
@@ -150,6 +173,7 @@ def compute_reference_mean(
     require_band_sum_match: bool = False,
     is_full_grade_scope: bool = True,
     scope_label: Optional[str] = None,
+    check_full_score_conflict: bool = True,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Resolve the reference mean for a comparison group following Issue #5 rules.
 
@@ -181,6 +205,12 @@ def compute_reference_mean(
             f"包含不同卷别（{' / '.join(paper_types)}），不可合并冒充全级均分，请按卷别筛选后对比"
         )
         return None, warnings
+
+    if check_full_score_conflict:
+        known_full_scores = distinct_full_scores(classes)
+        if len(known_full_scores) > 1:
+            warnings.append(format_full_score_conflict_warning(known_full_scores))
+            return None, warnings
 
     if has_population_overlap:
         warnings.append("检测到同人重叠（同一学生跨多个班级），不可合并冒充全级均分")

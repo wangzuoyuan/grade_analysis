@@ -40,6 +40,7 @@ export interface ClassAverageItemInput {
   classKind?: 'administrative' | 'teaching' | string
   classType?: string | null
   paperType?: string | null
+  fullScore?: number | null
   unselected?: boolean
   bandCountsComplete?: boolean
 }
@@ -74,6 +75,25 @@ export interface ComputeReferenceOptions {
   requireBandSumMatch?: boolean
   isFullGradeScope?: boolean
   scopeLabel?: string | null
+  checkFullScoreConflict?: boolean
+}
+
+export function distinctFullScores(
+  classes: ReadonlyArray<{ fullScore?: number | null }>,
+): number[] {
+  const vals = new Set<number>()
+  for (const c of classes) {
+    const fs = c.fullScore
+    if (fs != null && Number.isFinite(fs) && fs > 0) {
+      vals.add(fs)
+    }
+  }
+  return Array.from(vals).sort((a, b) => a - b)
+}
+
+export function formatFullScoreConflictWarning(fullScores: ReadonlyArray<number>): string {
+  const labels = fullScores.map((v) => `${String(v)} 分`).join(' / ')
+  return `存在不同满分卷（${labels}），不可跨满分合并计算总体原始分均分、均差或排名`
 }
 
 function roundClean(value: number, digits = 4): number {
@@ -198,6 +218,14 @@ export function computeReferenceMean(
   if (paperTypes.length > 1) {
     const msg = `包含不同卷别（${paperTypes.join(' / ')}），不可合并冒充全级均分，请按卷别筛选后对比`
     return { reference: null, warnings: [msg], blockedReason: msg }
+  }
+
+  if (options.checkFullScoreConflict !== false) {
+    const knownFullScores = distinctFullScores(classes)
+    if (knownFullScores.length > 1) {
+      const msg = formatFullScoreConflictWarning(knownFullScores)
+      return { reference: null, warnings: [msg], blockedReason: msg }
+    }
   }
 
   if (options.hasPopulationOverlap) {

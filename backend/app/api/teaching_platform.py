@@ -601,34 +601,56 @@ def comparison(db,exam,ctx):
     from app.analysis import class_compare_stats as ccs
     from app.db.models import Teacher
     quality={r.class_kind+":"+r.class_label:r for r in db.query(TeachingClassQuality).filter_by(exam_id=exam.id)}
-    samples=student_rows(db,exam,ctx)
     # 「我教的班级」判定（2026-10-22 柱状图高亮）：教学班按导入时 label 命中
     # 我管理的教学班（managed_class_id）；行政班无教学班对应，改按官方质量表
     # 任课教师与当前教师同名判定（单人系统，同名风险可忽略）。
     _teacher=db.get(Teacher,ctx.teacher_id)
     _teacher_name=_teacher.name if _teacher else None
-    # 估算样本按班统计考试当日应考名册人数，并检测跨班同人重叠。
+    # 按班独立取数与覆盖统计（在跨班去重前检查同人重叠，并按 A1 validity 状态区分缺考与无效成绩）。
     managed_ids=sorted({c["managed_class_id"] for c in exam.class_snapshot if c.get("managed_class_id")})
-    expected_by_managed={
-        cid: len(q.members_at(db, "teaching", [cid], exam.exam_date))
-        for cid in managed_ids
-    }
+    per_class_rows={}
+    per_class_cov={}
+    expected_by_managed={}
     sample_persons_by_class={}
-    for r in samples:
-        if r["score"] is not None and r["class_id"] is not None:
-            sample_persons_by_class.setdefault(r["class_id"], set()).add(r["person_id"])
+    for cid in managed_ids:
+        cls_members=set(q.members_at(db, "teaching", [cid], exam.exam_date))
+        try:
+            cls_rows, cls_cov = student_rows(db, exam, ctx, target=cid, return_coverage=True)
+        except ResourceOutOfScope:
+            cls_rows, cls_cov = [], None
+        per_class_rows[cid]=cls_rows
+        per_class_cov[cid]=cls_cov
+        expected_by_managed[cid]=(
+            cls_cov.get("expected_count") if cls_cov is not None else len(cls_members)
+        )
+        # 在跨班去重前记录每个教学班的成员集合（考试当日名册 + 本班有效实考学生）以准确识别同人重叠
+        sample_persons_by_class[cid]=cls_members | {
+            r["person_id"] for r in cls_rows if r.get("score") is not None
+        }
     classes=[]
     for c in exam.class_snapshot:
         row=quality.get(class_key(c))
         metrics=row.metrics if row else {}
         managed_id=c.get("managed_class_id")
-        all_class_samples=[r for r in samples if managed_id is not None and r["class_id"]==managed_id]
+        all_class_samples=per_class_rows.get(managed_id, []) if managed_id is not None else []
+        cls_cov=per_class_cov.get(managed_id) if managed_id is not None else None
         sample=[r for r in all_class_samples if r["score"] is not None]
         sample_stats=None
         estimated=None
         if sample:
             sample_stats=ccs.compute_distribution_stats([r["score"] for r in sample])
-            sample_stats["missing_count"]=len(all_class_samples)-len(sample)
+            # 仅按 A1 明确缺考状态计数，绝不将 invalid_score / not_selected 算作缺考
+            absent_count=(
+                int(cls_cov["absent_count"])
+                if cls_cov is not None and cls_cov.get("absent_count") is not None
+                else sum(1 for r in all_class_samples if r.get("status") == val.STATUS_ABSENT)
+            )
+            sample_stats["missing_count"]=absent_count
+            sample_stats["invalid_count"]=(
+                int(cls_cov.get("invalid_score_count", 0))
+                if cls_cov is not None
+                else sum(1 for r in all_class_samples if r.get("status") == val.STATUS_INVALID_SCORE)
+            )
             sample_stats["expected_count"]=expected_by_managed.get(managed_id)
             estimated=sample_stats["avg"]
         source="official" if row else "estimated" if sample else "unavailable"
@@ -673,6 +695,7 @@ def comparison(db,exam,ctx):
             "class_kind":c["class_kind"],
             "class_type":c.get("class_type"),
             "paper_type":c.get("paper_type"),
+            "full_score":c.get("full_score") if basis=="raw" else None,
             "bands":(c.get("metrics") or {}).get("bands") or [],
         }
 
@@ -701,6 +724,9 @@ def comparison(db,exam,ctx):
             bucket_key=(c["class_kind"], c["source"], c.get("class_type") or "", c.get("paper_type") or "")
             rank_buckets.setdefault(bucket_key, []).append(c)
         for bucket in rank_buckets.values():
+            # 原始分口径下若同组存在不同已知满分（即使卷别为空），停用跨满分原始分排名
+            if basis=="raw" and len(ccs.distinct_full_scores(bucket))>1:
+                continue
             ranks=ccs.min_ranks_for_classes([(c["id"], c.get(field), c.get("actual_count")) for c in bucket])
             for c in bucket:
                 c[basis+"_rank"]=ranks.get(c["id"])
@@ -723,6 +749,7 @@ def comparison(db,exam,ctx):
         unavailable_classes=[c for c in kind_classes if c["source"]=="unavailable"]
         paper_types=sorted({str(c["paper_type"]).strip() for c in kind_classes if c.get("paper_type")})
         class_types=list(dict.fromkeys(c.get("class_type") for c in kind_classes if c.get("class_type")))
+        known_kind_full_scores=ccs.distinct_full_scores(kind_classes)
         est_overlap=_estimated_overlap(estimated_classes)
         # 官方教学班默认无互斥人群证据（除非有同范围官方汇总行）；行政班天然互斥。
         allow_kind_weighted=(
@@ -745,8 +772,14 @@ def comparison(db,exam,ctx):
                 has_population_overlap=est_overlap if not official_classes else False,
                 allow_weighted_without_aggregate=allow_kind_weighted,
                 require_band_sum_match=(basis=="grade"),
-                is_full_grade_scope=(bool(official_classes) and not estimated_classes and len(paper_types)<=1),
+                is_full_grade_scope=(
+                    bool(official_classes)
+                    and not estimated_classes
+                    and len(paper_types)<=1
+                    and (basis!="raw" or len(known_kind_full_scores)<=1)
+                ),
                 scope_label=kind_labels.get(kind, kind) if len(kind_order)>1 else None,
+                check_full_score_conflict=(basis=="raw"),
             )
             kind_overall[basis]=ref
             for msg in w:
@@ -774,6 +807,7 @@ def comparison(db,exam,ctx):
                     require_band_sum_match=(basis=="grade"),
                     is_full_grade_scope=False,
                     scope_label=ctype,
+                    check_full_score_conflict=(basis=="raw"),
                 )
                 sub_overall[basis]=sub_ref
             sub_actuals=[c["actual_count"] for c in sub if c.get("actual_count") is not None]
@@ -802,6 +836,7 @@ def comparison(db,exam,ctx):
             "coverage_complete":len(official_classes)==len(kind_classes) and len(kind_classes)>0,
             "has_population_overlap":est_overlap if estimated_classes else False,
             "mixed_paper_types":len(paper_types)>1,
+            "mixed_full_scores":len(known_kind_full_scores)>1,
             "overall":kind_overall,
             "by_class_type":by_class_type,
             "aggregates":kind_aggs,

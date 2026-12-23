@@ -539,3 +539,170 @@ def test_homeroom_official_ranks_and_self_computed_quantiles(client, v1_seed):
         c["expected_count"] is None or c["expected_count"] >= c["member_count"]
         for c in tcmp["classes"]
     )
+
+
+def test_full_score_conflict_without_paper_type_and_same_150_ok(platform_env):
+    """PR #31 P1 回归：
+    1) 卷别留空但甲班满分 100（10人均分90）、乙班满分 150（40人均分120）时，
+       严禁跨满分输出全级均分 114、原始分排名或均差，并提示原因；
+    2) 两班同为 150 分卷时，均分 120、加权 114 与排名/均差均正常展示。
+    """
+    client = platform_env["client"]
+
+    # 1) 卷别为空、满分冲突（100 vs 150）
+    wb_conflict = _make_quality_xlsx(
+        grade=2,
+        kind="administrative",
+        include_full_score=True,
+        class_rows=[
+            {"label": "甲班", "class_type": "平行班", "teacher": "合成甲师", "expected_count": 10, "actual_count": 10, "raw_avg": 90.0, "grade_avg": 64.0, "full_score": 100.0},
+            {"label": "乙班", "class_type": "平行班", "teacher": "合成乙师", "expected_count": 40, "actual_count": 40, "raw_avg": 120.0, "grade_avg": 67.0, "full_score": 150.0},
+        ],
+    )
+    eid_conflict = _platform_import(
+        platform_env, [("满分冲突.xlsx", wb_conflict)], grade=2, exam_name="PR31满分冲突考"
+    )
+    r_conflict = client.get(f"{PLATFORM_API}/exams/{eid_conflict}/compare")
+    assert r_conflict.status_code == 200, r_conflict.text
+    body = r_conflict.json()
+
+    assert body["exam"]["full_score"] is None
+    assert body["overall"]["raw"] is None
+    assert body["groups"][0]["overall"]["raw"] is None
+    assert body["groups"][0]["mixed_full_scores"] is True
+    by_label = {c["class_label"]: c for c in body["classes"]}
+    assert by_label["甲班"]["full_score"] == 100.0
+    assert by_label["乙班"]["full_score"] == 150.0
+    assert by_label["甲班"]["raw_rank"] is None
+    assert by_label["乙班"]["raw_rank"] is None
+    assert by_label["甲班"]["raw_diff"] is None
+    assert by_label["乙班"]["raw_diff"] is None
+    assert any("不同满分" in w and "100" in w and "150" in w for w in body["warnings"])
+    assert any("不同满分" in w for w in body["groups"][0]["warnings"])
+
+    # 2) 同为 150 分卷（卷别同样留空），均分 120 与加权 114、排名/均差正常展示
+    wb_same_150 = _make_quality_xlsx(
+        grade=2,
+        kind="administrative",
+        include_full_score=True,
+        class_rows=[
+            {"label": "甲班", "class_type": "平行班", "teacher": "合成甲师", "expected_count": 10, "actual_count": 10, "raw_avg": 90.0, "grade_avg": 64.0, "full_score": 150.0},
+            {"label": "乙班", "class_type": "平行班", "teacher": "合成乙师", "expected_count": 40, "actual_count": 40, "raw_avg": 120.0, "grade_avg": 67.0, "full_score": 150.0},
+        ],
+    )
+    eid_150 = _platform_import(
+        platform_env, [("同为150.xlsx", wb_same_150)], grade=2, exam_name="PR31同为150分考"
+    )
+    r_150 = client.get(f"{PLATFORM_API}/exams/{eid_150}/compare")
+    assert r_150.status_code == 200, r_150.text
+    ok = r_150.json()
+
+    assert ok["exam"]["full_score"] == 150.0
+    assert ok["overall"]["raw"]["value"] == 114.0
+    assert ok["overall"]["raw"]["can_claim_grade"] is True
+    assert ok["groups"][0]["mixed_full_scores"] is False
+    ok_by = {c["class_label"]: c for c in ok["classes"]}
+    assert ok_by["乙班"]["raw_avg"] == 120.0
+    assert ok_by["乙班"]["raw_rank"] == 1
+    assert ok_by["甲班"]["raw_rank"] == 2
+    assert ok_by["乙班"]["raw_diff"] == 6.0
+    assert ok_by["甲班"]["raw_diff"] == -24.0
+
+
+def test_estimated_overlap_before_dedup_and_invalid_score_not_absent(platform_env):
+    """PR #31 P2 回归：
+    1) 同一学生跨两个任教教学班时，须在跨班去重前检出同人重叠，阻断合并均分并置空合并人数；
+    2) 含无效成绩（负分，status=invalid_score）与明确缺考（score=None，status=absent）时，
+       sample_stats.missing_count 只计明确缺考，不把无效成绩虚增进缺考人数。
+    """
+    client = platform_env["client"]
+    ay_id = platform_env["year"]
+    tc1_id = platform_env["tc1"]
+    tc2_id = platform_env["tc2"]
+    db = SessionLocal()
+    try:
+        exam = TeachingExamScope(
+            academic_year_id=ay_id,
+            grade=1,
+            subject="物理",
+            exam_name="PR31样本重叠与无效分考",
+            exam_date=date(2030, 11, 20),
+            class_snapshot=[
+                {"class_kind": "teaching", "class_label": "物理1班", "class_type": None, "teacher_name": "合成教师", "managed_class_id": tc1_id},
+                {"class_kind": "teaching", "class_label": "物理2班", "class_type": None, "teacher_name": "合成教师", "managed_class_id": tc2_id},
+            ],
+            aggregates=[],
+        )
+        db.add(exam)
+        db.flush()
+        exam_id = exam.id
+
+        # S_shared 同时在 tc1 和 tc2 名册且两班均有成绩
+        s_shared = WsStudentIdentity(data_domain="teaching", display_name="合成重人")
+        s_valid_1 = WsStudentIdentity(data_domain="teaching", display_name="合成实考甲")
+        s_invalid_1 = WsStudentIdentity(data_domain="teaching", display_name="合成无效分")
+        s_absent_1 = WsStudentIdentity(data_domain="teaching", display_name="合成真缺考")
+        s_valid_2 = WsStudentIdentity(data_domain="teaching", display_name="合成实考乙")
+        db.add_all([s_shared, s_valid_1, s_invalid_1, s_absent_1, s_valid_2])
+        db.flush()
+
+        for tc_id, ident in (
+            (tc1_id, s_shared),
+            (tc1_id, s_valid_1),
+            (tc1_id, s_invalid_1),
+            (tc1_id, s_absent_1),
+            (tc2_id, s_shared),
+            (tc2_id, s_valid_2),
+        ):
+            db.add(
+                TeachingClassMember(
+                    teaching_class_id=tc_id,
+                    identity_id=ident.id,
+                    valid_from=date(2030, 9, 1),
+                )
+            )
+
+        for tc_id, ident, sc in (
+            (tc1_id, s_shared, 90.0),
+            (tc1_id, s_valid_1, 80.0),
+            (tc1_id, s_invalid_1, -5.0),  # invalid_score，不能算缺考
+            (tc1_id, s_absent_1, None),   # absent，算 1 人缺考
+            (tc2_id, s_valid_2, 70.0),
+        ):
+            db.add(
+                ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=ay_id,
+                    exam_name="PR31样本重叠与无效分考",
+                    exam_date=date(2030, 11, 20),
+                    teaching_exam_id=exam_id,
+                    class_ref_id=tc_id,
+                    identity_id=ident.id,
+                    subject="物理",
+                    score=sc,
+                    source="issue5-test",
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    r = client.get(f"{PLATFORM_API}/exams/{exam_id}/compare")
+    assert r.status_code == 200, r.text
+    body = r.json()
+
+    grp = body["groups"][0]
+    assert grp["has_population_overlap"] is True
+    assert grp["total_actual_count"] is None
+    assert grp["total_expected_count"] is None
+    assert grp["overall"]["raw"] is None
+    assert body["overall"]["raw"] is None
+    assert any("同人重叠" in w for w in body["warnings"])
+
+    by_label = {c["class_label"]: c for c in body["classes"]}
+    tc1_cls = by_label["物理1班"]
+    assert tc1_cls["source"] == "estimated"
+    assert tc1_cls["actual_count"] == 2
+    assert tc1_cls["raw_avg"] == 85.0
+    assert tc1_cls["sample_stats"]["missing_count"] == 1  # 仅 s_absent_1，不含 s_invalid_1
+    assert tc1_cls["sample_stats"]["invalid_count"] == 1

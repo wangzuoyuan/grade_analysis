@@ -56,7 +56,7 @@ function loadTs(file) {
 
 const compareLib = loadTs('lib/class-compare.ts')
 const { DashboardCompareCard } = loadTs('components/dashboard/DashboardCompareCard.tsx')
-const { buildTeachingCompareCsv } = loadTs('components/scores/TeachingQualityTables.tsx')
+const { TeachingQualityTables, buildTeachingCompareCsv } = loadTs('components/scores/TeachingQualityTables.tsx')
 
 test('验收 1：10 人均分 90 + 40 人均分 70 = 74；缺人数展示 80 且标「各班均分的平均」；有效 0 分班不被丢弃', () => {
   const weighted = compareLib.computeReferenceMean([
@@ -357,4 +357,59 @@ test('验收 3：导出 CSV 与页面一致（含来源、分母、口径、排�
   assert.match(csv, /学校质量分析表 11 档等级切线/)
   assert.match(csv, /"1班","行政班","平行班","合成甲师","10","10","90\.00","\+16\.00","1","官方质量表"/)
   assert.match(csv, /"2班","行政班","平行班","合成乙师","40","40","70\.00","-4\.00","2","官方质量表"/)
+})
+
+test('PR #31 P1 回归：卷别留空但满分冲突（100 vs 150）时停用跨满分原始分均分、均差与排名；同为 150 分正常展示', () => {
+  const conflictEval = compareLib.computeReferenceMean(
+    [
+      { id: 'administrative:甲班', label: '甲班', value: 90, actualCount: 10, source: 'official', classKind: 'administrative', classType: '平行班', fullScore: 100 },
+      { id: 'administrative:乙班', label: '乙班', value: 120, actualCount: 40, source: 'official', classKind: 'administrative', classType: '平行班', fullScore: 150 },
+    ],
+    { expectedTotalClasses: 2, allowWeightedWithoutAggregate: true, isFullGradeScope: true, checkFullScoreConflict: true },
+  )
+  assert.equal(conflictEval.reference, null)
+  assert.match(conflictEval.blockedReason ?? '', /不同满分/)
+  assert.match(conflictEval.blockedReason ?? '', /100 分 \/ 150 分/)
+
+  const conflictHtml = renderToStaticMarkup(
+    React.createElement(TeachingQualityTables, {
+      grade: 2,
+      data: {
+        exam: { id: 1, exam_name: '满分冲突考', grade: 2, subject: '物理', exam_date: '2026-11-20', full_score: null, grade_full_score: 70, paper_types: [] },
+        metadata: { mode: 'teaching', membership_basis: 'exam_snapshot', data_revision: 1 },
+        classes: [
+          { id: 'administrative:甲班', class_kind: 'administrative', class_label: '甲班', class_type: '平行班', teacher_name: '合成甲师', source: 'official', metrics: { actual_count: 10, expected_count: 10, raw_avg: 90, full_score: 100 }, raw_avg: 90, grade_avg: 64, actual_count: 10, expected_count: 10, full_score: 100, sample_count: 0 },
+          { id: 'administrative:乙班', class_kind: 'administrative', class_label: '乙班', class_type: '平行班', teacher_name: '合成乙师', source: 'official', metrics: { actual_count: 40, expected_count: 40, raw_avg: 120, full_score: 150 }, raw_avg: 120, grade_avg: 67, actual_count: 40, expected_count: 40, full_score: 150, sample_count: 0 },
+        ],
+        overall: { raw: null, grade: null },
+        groups: [],
+        aggregates: [],
+        warnings: [],
+      },
+    }),
+  )
+  assert.match(conflictHtml, /不同满分/)
+  assert.doesNotMatch(conflictHtml, /114\.00/, '满分冲突时不得展示 114.00 合并均分')
+  assert.doesNotMatch(conflictHtml, />#1</, '满分冲突时不得展示跨满分原始分排名')
+
+  const same150Html = renderToStaticMarkup(
+    React.createElement(TeachingQualityTables, {
+      grade: 2,
+      data: {
+        exam: { id: 2, exam_name: '同为150分考', grade: 2, subject: '物理', exam_date: '2026-11-20', full_score: 150, grade_full_score: 70, paper_types: [] },
+        metadata: { mode: 'teaching', membership_basis: 'exam_snapshot', data_revision: 1 },
+        classes: [
+          { id: 'administrative:甲班', class_kind: 'administrative', class_label: '甲班', class_type: '平行班', teacher_name: '合成甲师', source: 'official', metrics: { actual_count: 10, expected_count: 10, raw_avg: 90, full_score: 150 }, raw_avg: 90, grade_avg: 64, actual_count: 10, expected_count: 10, full_score: 150, sample_count: 0 },
+          { id: 'administrative:乙班', class_kind: 'administrative', class_label: '乙班', class_type: '平行班', teacher_name: '合成乙师', source: 'official', metrics: { actual_count: 40, expected_count: 40, raw_avg: 120, full_score: 150 }, raw_avg: 120, grade_avg: 67, actual_count: 40, expected_count: 40, full_score: 150, sample_count: 0 },
+        ],
+        overall: { raw: null, grade: null },
+        groups: [],
+        aggregates: [],
+        warnings: [],
+      },
+    }),
+  )
+  assert.match(same150Html, /真实满分 150 分/)
+  assert.match(same150Html, /114\.00/)
+  assert.match(same150Html, /#1/)
 })

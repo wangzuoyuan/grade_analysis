@@ -32,6 +32,7 @@ import {
   computeReferenceMean,
   deriveGroupRanks,
   diffColumnLabel,
+  distinctFullScores,
   fullScoreTicks,
   isParticipatingClass,
   QUANTILE_METHOD_LABEL,
@@ -520,7 +521,7 @@ function CompareSectionCard({
     [sectionRows, activeClassType, activePaperType],
   )
 
-  // 同班型分开计算组内排名（绝不因页面排序改变排名值，且不丢弃有效 0 分班）
+  // 同班型分开计算组内排名（绝不因页面排序改变排名值，且不丢弃有效 0 分班；原始分满分冲突时停用跨满分排名）
   const rankMap = useMemo(() => {
     const map = new Map<string, number | null>()
     const byBucket = new Map<string, ClassRow[]>()
@@ -531,6 +532,13 @@ function CompareSectionCard({
       byBucket.set(bucketKey, list)
     }
     for (const bucket of byBucket.values()) {
+      if (
+        activeBasis === 'raw' &&
+        distinctFullScores(bucket.map((c) => ({ fullScore: c.full_score }))).length > 1
+      ) {
+        for (const c of bucket) map.set(c.id, null)
+        continue
+      }
       const groupRanks = deriveGroupRanks(
         bucket.map((c) => ({
           id: c.id,
@@ -542,6 +550,13 @@ function CompareSectionCard({
     }
     return map
   }, [filteredRows, activeBasis])
+
+  const hasFullScoreConflict = useMemo(
+    () =>
+      activeBasis === 'raw' &&
+      distinctFullScores(filteredRows.map((c) => ({ fullScore: c.full_score }))).length > 1,
+    [filteredRows, activeBasis],
+  )
 
   // 当同一班类存在多个班型且选「全部」时，仅当班型单一或有同范围官方汇总时计算统一基准，否则按班型提示
   const hasMultipleClassTypesSelected =
@@ -581,6 +596,7 @@ function CompareSectionCard({
           classKind: c.class_kind,
           classType: c.class_type,
           paperType: paperTypeOf(c),
+          fullScore: activeBasis === 'raw' ? c.full_score : null,
           bandCountsComplete: bandSumOk,
         }
       }),
@@ -590,8 +606,10 @@ function CompareSectionCard({
         hasPopulationOverlap,
         allowWeightedWithoutAggregate: allowWeighted,
         requireBandSumMatch: activeBasis === 'grade',
+        checkFullScoreConflict: activeBasis === 'raw',
         isFullGradeScope:
           !isEstimated &&
+          !hasFullScoreConflict &&
           activeClassType === ALL_FILTER &&
           activePaperType === ALL_FILTER &&
           filteredRows.length === allKindRows.length,
@@ -613,6 +631,7 @@ function CompareSectionCard({
     classKind,
     isEstimated,
     hasPopulationOverlap,
+    hasFullScoreConflict,
   ])
 
   const reference = referenceEval.reference
@@ -870,7 +889,8 @@ function CompareSectionCard({
             reference={activeBasis === 'raw' ? reference : null}
             allowTotalRow={
               (classKind === 'administrative' || reference?.method === 'matching_aggregate') &&
-              paperTypes.length <= 1
+              paperTypes.length <= 1 &&
+              !hasFullScoreConflict
             }
             cutlineSource={cutlineSource}
           />
