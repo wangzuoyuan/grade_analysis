@@ -862,6 +862,8 @@ export interface HomeroomFocusResponse {
   exam_name: string
   total_type: string
   basis: string
+  /** A5 / #7：事实规则版本（与 calc_version 分开：口径形状不变，规则变则版本变） */
+  rules_version?: string
   config: {
     high_score_max: number
     critical_min: number
@@ -870,6 +872,12 @@ export interface HomeroomFocusResponse {
     subject_weakness_diff: number
     progress_rank_threshold: number
     volatility_rank_threshold: number
+    /** 判「波动」所需的相邻变化幅度（名次）：极差只描述跨度，须有方向反转 */
+    volatility_min_swing?: number
+    /** 稳定优秀所需的有效名次点数 */
+    stable_min_points?: number
+    /** 严重偏科所需的同科连续场数 */
+    imbalance_min_consecutive?: number
   }
   students: HomeroomFocusStudent[]
   coverage?: ScoreCoverage | null

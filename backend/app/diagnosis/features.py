@@ -45,7 +45,7 @@ key 与唯一考试名（``resolve_exam_key`` 唯一归一），同名多场必�
 
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -244,9 +244,13 @@ def class_features_at_anchors(
                     "valid_exam_count": features["data_quality"]["valid_exam_count"],
                     "bands": ind["current_level"]["bands"],
                     "stability_label": ind["stability"]["label"],
+                    "stability_reversal_count": ind["stability"]["reversal_count"],
+                    "stability_valid_points": ind["stability"]["valid_points"],
                     "direction_recent": ind["trend"]["direction_recent"],
                     "streak_kind": ind["trend"]["streak"]["kind"],
                     "streak_count": ind["trend"]["streak"]["count"],
+                    "consecutive_streak_kind": ind["trend"]["consecutive_streak"]["kind"],
+                    "consecutive_streak_count": ind["trend"]["consecutive_streak"]["count"],
                     "imbalance_severe": ind["imbalance"]["severe"],
                     "homework_missing_30d": ind["homework_behavior"]["missing_30d"],
                     "homework_current_streak_days": ind["homework_behavior"]["current_streak_days"],
@@ -357,12 +361,58 @@ def _truncate_at_anchor(
     ]
 
 
+def _scope_axis(entries, db) -> Tuple[Dict[int, set], Dict[str, Optional[str]]]:
+    """范围考试轴（A5 / #7 连续性判断的依据）：全部可读事实按班级归并的
+    考试 key 集合，以及各考试的展示日期（取最大）。
+
+    只用于回答「两次相邻有效比较之间，同一班级是否还考过别的试」：中间
+    还有考试（该生缺考、未导入或名次无效）就不算「连续考试」。键空间与
+    ``_group_exams`` 完全一致（事件 ``event:<id>``，无事件 = 考试名）。"""
+    by_class: Dict[int, set] = defaultdict(set)
+    dates: Dict[str, Optional[str]] = {}
+    for entry in entries:
+        fact = entry.fact
+        key = q.fact_key(db, fact) if fact.exam_event_id else fact.exam_name
+        by_class[entry.class_ref_id].add(key)
+        shown = q.display_exam_date(fact)
+        if shown is not None and (dates.get(key) is None or shown > dates[key]):
+            dates[key] = shown
+    return by_class, dates
+
+
+def _student_axis(own_classes, axis_by_class, axis_dates) -> List[str]:
+    """该生考试轴：其所在班级的全部考试 key，按与 ``_ordered_exam_names``
+    相同的比较口径排序（有日期在前按日期升序，无日期视为更早，key 兜底）。"""
+    keys: set = set()
+    for class_ref_id in own_classes:
+        keys |= axis_by_class.get(class_ref_id, set())
+    return sorted(
+        keys,
+        key=lambda key: (
+            axis_dates.get(key) is not None, axis_dates.get(key) or "", key
+        ),
+    )
+
+
+def _exams_between(axis: List[str], from_key: str, to_key: str) -> List[str]:
+    """考试轴上严格位于两场之间的考试 key（时间线序）。任一端不在轴上
+    （理论上不发生：学生自身行必在其班级考试轴内）→ 视为无证据，返回空。"""
+    try:
+        start, end = axis.index(from_key), axis.index(to_key)
+    except ValueError:
+        return []
+    return axis[start + 1 : end]
+
+
 def _fetch_student_base(db: Session, scope: WorkspaceContext, person_id: int):
-    """单生基础数据（成绩分组 + 作业事件轴 + 档案行）。
+    """单生基础数据（成绩分组 + 考试轴 + 作业事件轴 + 档案行）。
 
     锚点间完全共用、只在截断/窗口过滤上分叉——多锚点重算（P3 队列清单）
-    一次取数多次装配，避免「每生 × 每场」重复查询。"""
-    entries = q.readable_facts(db, scope, member_ids=[person_id])
+    一次取数多次装配，避免「每生 × 每场」重复查询。范围全部可读事实
+    只读一次：本人行用于装配，全部行用于构建班级考试轴（与整班路径
+    ``_fetch_class_bases`` 同一轴，保证单生与整班结果逐字段一致）。"""
+    entries_all = q.readable_facts(db, scope)
+    entries = [entry for entry in entries_all if entry.person_id == person_id]
     exams = _group_exams(entries, db)
     ordered = _ordered_exam_names(exams)
     events, line_axis_map = _person_events(
@@ -382,7 +432,10 @@ def _fetch_student_base(db: Session, scope: WorkspaceContext, person_id: int):
         )
         .all()
     )
-    return exams, ordered, events, line_axis_map, note_rows
+    axis = _student_axis(
+        {entry.class_ref_id for entry in entries}, *_scope_axis(entries_all, db)
+    )
+    return exams, ordered, events, line_axis_map, note_rows, axis
 
 
 def _fetch_class_bases(db: Session, scope: WorkspaceContext, members: List[int]):
@@ -390,9 +443,11 @@ def _fetch_class_bases(db: Session, scope: WorkspaceContext, members: List[int])
     if not members:
         return {}
     facts_by_person = defaultdict(list)
-    for entry in q.readable_facts(db, scope, member_ids=members):
+    entries_all = q.readable_facts(db, scope, member_ids=members)
+    for entry in entries_all:
         facts_by_person[entry.person_id].append(entry)
     events_by_person = _person_events_for_members(db, scope, members, scope.academic_year_id)
+    axis_by_class, axis_dates = _scope_axis(entries_all, db)
 
     from sqlalchemy.orm import selectinload
 
@@ -415,9 +470,13 @@ def _fetch_class_bases(db: Session, scope: WorkspaceContext, members: List[int])
 
     bases = {}
     for pid in members:
-        exams = _group_exams(facts_by_person[pid], db)
+        own = facts_by_person[pid]
+        exams = _group_exams(own, db)
         events, line_axis = events_by_person[pid]
-        bases[pid] = (exams, _ordered_exam_names(exams), events, line_axis, notes_by_person[pid])
+        axis = _student_axis({entry.class_ref_id for entry in own}, axis_by_class, axis_dates)
+        bases[pid] = (
+            exams, _ordered_exam_names(exams), events, line_axis, notes_by_person[pid], axis
+        )
     return bases
 
 
@@ -454,7 +513,7 @@ def _compute_student(
     as_of = anchor_date if anchor_date is not None else scope.as_of
     if base is None:
         base = _fetch_student_base(db, scope, person_id)
-    exams, full_ordered, events, line_axis_map, note_rows = base
+    exams, full_ordered, events, line_axis_map, note_rows, axis = base
     ordered = full_ordered
     if anchor_exam is not None:
         ordered = _truncate_at_anchor(exams, full_ordered, anchor_exam, anchor_key)
@@ -465,7 +524,9 @@ def _compute_student(
     identity = db.get(WsStudentIdentity, person_id)
     person_xueji = identity.xueji if identity is not None else None
     current_level, notes = _current_level_indicator(exams, ordered, band_config, teaching, person_xueji)
-    trend = _trend_indicator(exams, ordered, trend_thresholds, teaching, person_xueji)
+    trend = _trend_indicator(
+        exams, ordered, trend_thresholds, teaching, person_xueji, axis=axis
+    )
     stability = _stability_indicator(exams, ordered, teaching)
     imbalance = _imbalance_indicator(exams, ordered, teaching)
     homework = _homework_from(scope.mode, events, line_axis_map, as_of)
@@ -547,6 +608,11 @@ def _current_level_indicator(
     xueji: Optional[int] = None,
 ):
     notes: List[str] = []
+    # 段位阈值随指标输出（A5 / #7）：事实引擎据此解释位置事实，三处消费端同源
+    band_thresholds = {
+        key: band_config.get(key)
+        for key in ("high_score_max", "critical_min", "critical_max", "weak_min")
+    }
     if not ordered:
         return (
             {
@@ -563,6 +629,7 @@ def _current_level_indicator(
                 },
                 "subjects": [],
                 "bands": defs.band_flags(None, band_config),
+                "band_thresholds": band_thresholds,
             },
             notes,
         )
@@ -629,6 +696,7 @@ def _current_level_indicator(
             },
             "subjects": subjects,
             "bands": defs.band_flags(rank, band_config),
+            "band_thresholds": band_thresholds,
         },
         notes,
     )
@@ -653,13 +721,97 @@ def _main3_rank_points(
     return points
 
 
+def _comparison_evidence(
+    exams: Dict[str, dict],
+    points: List[Tuple[str, int]],
+    axis: List[str],
+    streak_min: int,
+) -> List[dict]:
+    """统一比较窗口内逐次「相邻有效比较」的证据（A5 / #7）。
+
+    每次比较记录起止考试（展示名 + 稳定 key）、名次、变化量（导出口径
+    本次 − 上次，负 = 名次数值变小 = 进步）、方向，以及是否「连续考试」：
+    ``consecutive=False`` 表示两次有效成绩之间，班级考试轴上还考过别的试
+    （该生缺考、未导入或名次无效）——它是相邻有效比较，但不是连续考试，
+    缺考据此断开连续性。"""
+    evidence = []
+    for (from_key, from_rank), (to_key, to_rank) in zip(points, points[1:]):
+        gap = _exams_between(axis, from_key, to_key)
+        progress = from_rank - to_rank  # 正 = 进步（共享口径）
+        evidence.append(
+            {
+                "from": exams[from_key].get("exam_name", from_key),
+                "to": exams[to_key].get("exam_name", to_key),
+                "from_exam_key": from_key,
+                "to_exam_key": to_key,
+                "from_rank": from_rank,
+                "to_rank": to_rank,
+                "rank_change": -progress,
+                "direction": defs.change_direction(progress, streak_min),
+                "consecutive": not gap,
+                "gap_exams": gap,
+            }
+        )
+    return evidence
+
+
+def _run_of(comparisons: List[dict], kind: Optional[str], consecutive_only: bool) -> int:
+    """尾部连续同向比较的次数。``consecutive_only`` 时，跨缺考（非连续
+    考试）的比较既不计入、也打断连续性：300→缺考→200→140 的相邻有效
+    比较连击为 2，连续考试连击只有 1。"""
+    if kind is None:
+        return 0
+    count = 0
+    for item in reversed(comparisons):
+        if item["direction"] != kind:
+            break
+        if consecutive_only and not item["consecutive"]:
+            break
+        count += 1
+    return count
+
+
+def _trend_empty_payload(reason: str, direction_min: int, streak_min: int) -> dict:
+    return {
+        "status": "not_computable",
+        "missing_reason": reason,
+        "last_change": None,
+        "direction_recent": "数据不足",
+        "streak": {"kind": None, "count": 0},
+        "consecutive_streak": {"kind": None, "count": 0},
+        "adjacent_changes": [],
+        "long_term": "数据不足",
+        "valid_exam_count": 0,
+        "valid_points": 0,
+        "comparison_count": 0,
+        "gap_comparisons": 0,
+        "direction_spans_gap": False,
+        "window_n": th.EVIDENCE_WINDOW_N,
+        "direction_threshold": direction_min,
+        "streak_threshold": streak_min,
+    }
+
+
 def _trend_indicator(
     exams: Dict[str, dict],
     ordered: List[str],
     thresholds: Optional[dict] = None,
     teaching: bool = False,
     xueji: Optional[int] = None,
+    axis: Optional[List[str]] = None,
 ) -> dict:
+    """趋势指标（学年内，主三门名次序列）。
+
+    A5 / #7 统一口径：比较窗口 = 最近 ``EVIDENCE_WINDOW_N`` 个有效名次点
+    （至多 4 次相邻有效比较）；方向统一为「名次数值变小 = 进步」。
+
+    - ``streak``：相邻有效比较的尾部连击（兼容字段，语义不变——缺考场不进
+      名次序列，跨缺考的两次进步仍计 2 次）；
+    - ``consecutive_streak``：连续考试的尾部连击——只数班级考试轴上相邻、
+      中间没有缺考/未导入/名次无效的比较。300→缺考→200→140 的相邻有效
+      比较连击是 2，连续考试连击只有 1，不构成「连续场次进步」；
+    - ``adjacent_changes``：窗口内逐次比较的证据（含是否连续考试）。
+    ``axis`` 缺省时以该生自身考试时间线为轴（只识别有缺考登记行的断点）。"""
     thresholds = thresholds or {
         "direction_rank_change": th.TREND_DIRECTION_MIN_CHANGE,
         "streak_rank_change": th.TREND_STREAK_MIN_CHANGE,
@@ -670,40 +822,41 @@ def _trend_indicator(
         exams[name]["totals"].get(DEFAULT_TOTAL_TYPE) is not None for name in ordered
     )
     if not has_main3_rows:
-        return {
-            "status": "not_computable",
-            # 教学域（12.2）：无总分行是口径不适用，不是数据缺失
-            "missing_reason": th.TEACHING_NO_TOTAL if teaching else NO_MAIN3_ROW,
-            "last_change": None,
-            "direction_recent": "数据不足",
-            "streak": {"kind": None, "count": 0},
-            "long_term": "数据不足",
-            "valid_exam_count": 0,
-            "direction_threshold": direction_min,
-            "streak_threshold": streak_min,
-        }
+        # 教学域（12.2）：无总分行是口径不适用，不是数据缺失
+        return _trend_empty_payload(
+            th.TEACHING_NO_TOTAL if teaching else NO_MAIN3_ROW, direction_min, streak_min
+        )
+    if axis is None:
+        axis = list(ordered)
     points = _main3_rank_points(exams, ordered, xueji)
-    # 名次差 = 上一次名次 − 本次名次（共享口径：正数 = 进步）——仅供下方
-    # 方向/连击/长期计算；导出字段 rank_change 按路线图全局规则取反
-    # （本次−上次，负值 = 名次数值变小 = 相对位置上升）。
-    changes = [
-        points[i - 1][1] - points[i][1] for i in range(1, len(points))
+    window = points[-th.EVIDENCE_WINDOW_N :]
+    comparisons = _comparison_evidence(exams, window, axis, streak_min)
+    # 名次差 = 上一次名次 − 本次名次（共享口径：正数 = 进步）——仅供方向/
+    # 连击/长期计算；导出字段 rank_change 按路线图全局规则取反（本次−上次，
+    # 负值 = 名次数值变小 = 相对位置上升）。
+    # 方向与连击历来按「相邻有效比较」计算（缺考场不进名次序列，不残留）
+    window_changes = [
+        item["from_rank"] - item["to_rank"] for item in comparisons
     ]
+    streak_kind, streak_count = _streak_of(window_changes, streak_min)
+    consecutive_count = _run_of(comparisons, streak_kind, consecutive_only=True)
     last_change = None
-    if len(points) >= 2:
+    if comparisons:
         # 展示字段一律人类可读考试名（2026-10-18 审查修复 3：ordered 的
         # 元素是分组 key（如 event:123），绝不外泄）；稳定 key 另附字段。
-        from_key, to_key = points[-2][0], points[-1][0]
+        # 形状保持不变（是否连续考试、隔着哪些考试见 adjacent_changes 末项）。
+        latest = comparisons[-1]
         last_change = {
-            "from": exams[from_key].get("exam_name", from_key),
-            "to": exams[to_key].get("exam_name", to_key),
-            "from_exam_key": from_key,
-            "to_exam_key": to_key,
-            "rank_change": -changes[-1] if changes else None,
+            "from": latest["from"],
+            "to": latest["to"],
+            "from_exam_key": latest["from_exam_key"],
+            "to_exam_key": latest["to_exam_key"],
+            "rank_change": latest["rank_change"],
         }
-    if changes:
-        window = changes[-th.TREND_DIRECTION_RECENT_N :]
-        net = sum(window)
+    direction_changes = window_changes[-th.TREND_DIRECTION_RECENT_N :]
+    direction_used = comparisons[-th.TREND_DIRECTION_RECENT_N :]
+    if direction_changes:
+        net = sum(direction_changes)
         if net >= direction_min:
             direction = "进步"
         elif net <= -direction_min:
@@ -712,7 +865,6 @@ def _trend_indicator(
             direction = "持平"
     else:
         direction = "数据不足"
-    streak_kind, streak_count = _streak_of(changes, streak_min)
     if len(points) >= 2:
         span = points[-1][1] - points[0][1]  # 末 − 首；负 = 名次变小 = 上升
         if span <= -direction_min:
@@ -729,8 +881,18 @@ def _trend_indicator(
         "last_change": last_change,
         "direction_recent": direction,
         "streak": {"kind": streak_kind, "count": streak_count},
+        "consecutive_streak": {
+            "kind": streak_kind if consecutive_count else None,
+            "count": consecutive_count,
+        },
+        "adjacent_changes": comparisons,
         "long_term": long_term,
         "valid_exam_count": len(points),
+        "valid_points": len(window),
+        "comparison_count": len(comparisons),
+        "gap_comparisons": sum(1 for item in comparisons if not item["consecutive"]),
+        "direction_spans_gap": any(not item["consecutive"] for item in direction_used),
+        "window_n": th.EVIDENCE_WINDOW_N,
         "direction_threshold": direction_min,
         "streak_threshold": streak_min,
     }
@@ -762,10 +924,12 @@ def _streak_of(changes: List[int], min_change: Optional[int] = None) -> Tuple[Op
     return kind, count
 
 
-# ── 指标 3：稳定性（主三门百分位极差） ──
+# ── 指标 3：稳定性（主三门百分位极差 = 跨度；波动须有方向反转证据） ──
 
 
-def _main3_percentile_points(exams: Dict[str, dict], ordered: List[str]) -> List[float]:
+def _main3_percentile_points(exams: Dict[str, dict], ordered: List[str]) -> List[Tuple[str, int]]:
+    """有效主三门百分位点（定点整数，单位 0.01 个百分点）；缺考/非法原始分
+    （残留百分位不取）/无百分位的那一场不进序列。"""
     points = []
     for name in ordered:
         row = exams[name]["totals"].get(DEFAULT_TOTAL_TYPE)
@@ -773,13 +937,19 @@ def _main3_percentile_points(exams: Dict[str, dict], ordered: List[str]) -> List
             continue
         fv = val.evaluate_fact_validity(row, total_type=DEFAULT_TOTAL_TYPE)
         if fv.is_valid and fv.grade_percentile is not None:
-            points.append(fv.grade_percentile)
+            points.append((name, defs.percentile_fixed(fv.grade_percentile)))
     return points
 
 
 def _stability_indicator(
     exams: Dict[str, dict], ordered: List[str], teaching: bool = False
 ) -> dict:
+    """稳定性（A5 / #7）：极差只描述跨度，不再单凭极差判「波动」。
+
+    窗口 = 最近 ``STABILITY_WINDOW_N`` 个有效百分位点；有效点不足
+    ``STABILITY_MIN_POINTS`` → 数据不足。跨度 >0.10 时只有出现方向反转
+    （相邻两段各 ≥ ``VOLATILITY_MIN_SWING_PCT``）才判「中等波动/高波动」，
+    否则是「单向变化」——340→260→180 这类单调改善只判改善，不判波动。"""
     has_main3_rows = any(
         exams[name]["totals"].get(DEFAULT_TOTAL_TYPE) is not None for name in ordered
     )
@@ -787,20 +957,34 @@ def _stability_indicator(
         status, reason = _not_computable(
             th.TEACHING_NO_TOTAL if teaching else NO_MAIN3_ROW
         )
-        return _stability_payload(status, reason, None, "数据不足")
+        return _stability_payload(status, reason, None, "数据不足", exams)
     points = _main3_percentile_points(exams, ordered)
     if not points:
         status, reason = _not_computable(PERCENTILE_MISSING)
-        return _stability_payload(status, reason, None, "数据不足")
+        return _stability_payload(status, reason, None, "数据不足", exams)
     window = points[-th.STABILITY_WINDOW_N :]
     if len(window) < th.STABILITY_MIN_POINTS:
         # 有效样本 < min_points：波动结论不稳定，如实输出「数据不足」
-        return _stability_payload("ok", None, None, "数据不足")
-    value = round(max(window) - min(window), 4)
-    return _stability_payload("ok", None, value, th.stability_label(value))
+        return _stability_payload("ok", None, None, "数据不足", exams, window)
+    values = [value for _key, value in window]
+    unit = 10 ** defs.PERCENTILE_FIXED_DECIMALS
+    value = (max(values) - min(values)) / unit
+    reversals = th.percentile_reversals(values)
+    return _stability_payload(
+        "ok", None, value, th.stability_label(value, reversals), exams, window, reversals
+    )
 
 
-def _stability_payload(status: str, reason: Optional[str], value: Optional[float], label: str) -> dict:
+def _stability_payload(
+    status: str,
+    reason: Optional[str],
+    value: Optional[float],
+    label: str,
+    exams: Optional[Dict[str, dict]] = None,
+    points: Sequence[Tuple[str, int]] = (),
+    reversal_count: int = 0,
+) -> dict:
+    unit = 10 ** defs.PERCENTILE_FIXED_DECIMALS
     return {
         "status": status,
         "missing_reason": reason,
@@ -809,6 +993,19 @@ def _stability_payload(status: str, reason: Optional[str], value: Optional[float
         "value": value,
         "label": label,
         "min_points": th.STABILITY_MIN_POINTS,
+        # A5 / #7：跨度（百分点）与方向反转证据随输出，供回看与反馈
+        "span_pct_point": (round(value * unit) / (unit // 100)) if value is not None else None,
+        "reversal_count": reversal_count,
+        "valid_points": len(points),
+        "min_swing_pct": th.VOLATILITY_MIN_SWING_PCT,
+        "points": [
+            {
+                "exam_key": key,
+                "exam_name": (exams or {}).get(key, {}).get("exam_name", key),
+                "percentile": fixed / unit,
+            }
+            for key, fixed in points
+        ],
     }
 
 
@@ -844,10 +1041,11 @@ def _imbalance_indicator(
         sfv = val.evaluate_fact_validity(fact, subject=subject)
         if not sfv.is_valid or sfv.grade_percentile is None:
             continue  # 缺考/非法原始分/无有效百分位：该科本场不可比，不判不残留
-        percentile = sfv.grade_percentile
-        diff_pct_point = round((percentile - base) * 100, 2)
+        # 相对弱科只在「年级百分位 − 年级百分位」之间计算：选考等级分
+        # （grade_score）绝不与百分位相减——只有等级分的科目本场不可比。
+        diff_pct_point = defs.pct_point_diff(sfv.grade_percentile, base)
         consecutive = _consecutive_weak_exams(
-            exams, ordered, subject, percentile, base
+            exams, ordered, subject, sfv.grade_percentile, base
         )
         subjects.append(
             {
@@ -864,6 +1062,34 @@ def _imbalance_indicator(
     return _imbalance_payload("ok", None, subjects, severe)
 
 
+def _weak_pairs(
+    exams: Dict[str, dict], ordered: List[str], subject: str
+) -> List[Tuple[Optional[float], Optional[float]]]:
+    """该科逐场的 (单科年级百分位, 主三门年级百分位)，时间升序；任一侧
+    缺失（缺考/非法原始分/未导入）该场记 (None, None)。两侧只取年级百分位。"""
+    pairs: List[Tuple[Optional[float], Optional[float]]] = []
+    for name in ordered:
+        main_row = exams[name]["totals"].get(DEFAULT_TOTAL_TYPE)
+        subject_row = exams[name]["subjects"].get(subject)
+        main_fv = (
+            val.evaluate_fact_validity(main_row, total_type=DEFAULT_TOTAL_TYPE)
+            if main_row is not None
+            else None
+        )
+        subj_fv = (
+            val.evaluate_fact_validity(subject_row, subject=subject)
+            if subject_row is not None
+            else None
+        )
+        pairs.append(
+            (
+                subj_fv.grade_percentile if subj_fv is not None and subj_fv.is_valid else None,
+                main_fv.grade_percentile if main_fv is not None and main_fv.is_valid else None,
+            )
+        )
+    return pairs
+
+
 def _consecutive_weak_exams(
     exams: Dict[str, dict],
     ordered: List[str],
@@ -871,33 +1097,16 @@ def _consecutive_weak_exams(
     latest_subject_pct: float,
     latest_main_pct: float,
 ) -> int:
-    """从最近一场向前数的连续偏科场数：偏科判定复用共享
-    subject_weakness_subjects（≥ SUBJECT_WEAKNESS_PCT_DIFF）；任一侧百分位
-    缺失（缺考/未导入）即断——绝不伪造连续。"""
-    consecutive = 0
-    subject_pct: Optional[float] = latest_subject_pct
-    main_pct: Optional[float] = latest_main_pct
-    idx = len(ordered) - 1
-    while idx >= 0 and subject_pct is not None and main_pct is not None:
-        # 偏科判定复用共享定义（≥ SUBJECT_WEAKNESS_PCT_DIFF）
-        if not defs.subject_weakness_subjects([(subject, subject_pct)], main_pct):
-            break
-        consecutive += 1
-        idx -= 1
-        if idx < 0:
-            break
-        bucket = exams[ordered[idx]]
-        earlier_main = bucket["totals"].get(DEFAULT_TOTAL_TYPE)
-        earlier_subject = bucket["subjects"].get(subject)
-        if earlier_main is None or earlier_subject is None:
-            break
-        main_fv = val.evaluate_fact_validity(earlier_main, total_type=DEFAULT_TOTAL_TYPE)
-        subj_fv = val.evaluate_fact_validity(earlier_subject, subject=subject)
-        if not main_fv.is_valid or not subj_fv.is_valid:
-            break  # 任一侧缺失/缺考/非法即断：缺考不伪造连续
-        main_pct = main_fv.grade_percentile
-        subject_pct = subj_fv.grade_percentile
-    return consecutive
+    """从最近一场向前数的连续偏科场数——相对弱科的多场可比证据（A5 / #7）。
+
+    判定复用共享定义 ``trailing_weak_count``（定点比较，≥ SUBJECT_WEAKNESS_PCT_DIFF）；
+    任一侧百分位缺失（缺考/未导入/非法原始分）即断——绝不伪造连续。单场
+    恒为 1，不足 IMBALANCE_MIN_CONSECUTIVE 场不构成明显偏科。"""
+    pairs = _weak_pairs(exams, ordered, subject)
+    if not pairs:
+        return 0
+    pairs[-1] = (latest_subject_pct, latest_main_pct)  # 锚定场以入参为准
+    return defs.trailing_weak_count(pairs)
 
 
 def _imbalance_payload(status: str, reason: Optional[str], subjects: list, severe: list) -> dict:
@@ -906,6 +1115,10 @@ def _imbalance_payload(status: str, reason: Optional[str], subjects: list, sever
         "missing_reason": reason,
         "subjects": subjects,
         "severe": severe,
+        # A5 / #7：口径与阈值随输出——两侧同为年级百分位，多场可比才判
+        "basis": "grade_percentile",
+        "diff_threshold_pct": round(defs.SUBJECT_WEAKNESS_PCT_DIFF * 100, 2),
+        "min_consecutive": th.IMBALANCE_MIN_CONSECUTIVE,
     }
 
 

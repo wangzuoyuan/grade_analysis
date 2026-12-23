@@ -1,11 +1,19 @@
 """Teaching attention: evidence-based selection, scoped configuration and follow-up.
 
 No raw-score ranking, invented denominators, cross-grade comparison or causal claim.
+
+A5（#7）：学习信号按定点整数比较（不再用 1e-8 浮点容差），每条信号带
+``rules_version`` / ``source`` / ``metric`` / ``window`` / ``threshold`` /
+``evidence_count`` 供回看与反馈。信号 ``key`` 的公式保持不变——已存跟进
+快照（ws_student_note.baseline_value.signals[].key）靠它识别「已处理证据」，
+改动会让旧提醒重新出现。
 """
+
 import hashlib
 import json
 from collections import Counter
 from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_
@@ -16,7 +24,11 @@ from app.api.students_mgmt import _human_notes_filter, _note_or_404
 from app.core.errors import InvalidScopeParam, LinkVersionConflict, ResourceOutOfScope
 from app.db.models import HomeworkSetting
 from app.db.workspace_models import AcademicYear, WsStudentNote
+from app.diagnosis import thresholds as th
 from app.diagnosis.student_homework import _catalog, _observation
+
+# 学习信号的比较窗口：最近 3 场（连续两次下降且累计达门槛 = 持续下滑）
+LEARNING_WINDOW_N = 3
 
 
 class AttentionSettings(BaseModel):
@@ -59,10 +71,25 @@ def _key(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
-def _signal(code, category, title, detail, evidence, observed, severity):
+FIXED_SCALE = 100  # 成就值定点到 0.01：整数 = 原值 × 100
+
+
+def _fixed(value):
+    """定点化到 0.01（整数 = 原值 × FIXED_SCALE），用于成就值的比较与相减；
+    None 透传。与成绩侧「百分点定点比较」同一纪律：门槛边界不受浮点误差影响。
+    展示与 severity 须先除以 FIXED_SCALE 还原原值单位。"""
+    if value is None:
+        return None
+    return int(
+        Decimal(repr(float(value))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        * FIXED_SCALE
+    )
+
+
+def _signal(code, category, title, detail, evidence, observed, severity, **rule):
     return dict(code=code, category=category, title=title, detail=detail,
                 evidence=evidence, observed_on=observed, severity=severity,
-                key=_key([code, evidence]))
+                key=_key([code, evidence]), **rule)
 
 
 def _display(point):
@@ -73,7 +100,7 @@ def _display(point):
     return f"{point['achievement']:g} 等级分"
 
 
-def _learning_signals(points, settings):
+def _learning_signals(points, settings, person_id=None, subject=None):
     """Consecutive means adjacent exams; a missing point prevents bridging."""
     if not points or any(p["reason"] == "exact_date_missing" for p in points):
         return []
@@ -87,30 +114,42 @@ def _learning_signals(points, settings):
         if p["reason"] or p["achievement"] is None or p["grade"] != grade:
             break
         tail.insert(0, p)
-        if len(tail) == 3:
+        if len(tail) == LEARNING_WINDOW_N:
             break
     evidence = [dict(exam_key=p["exam_key"], exam_name=p["exam_name"],
                      date=p["exam_date"], value=_display(p)) for p in tail]
-    result = []
-    drop = tail[-2]["achievement"] - latest["achievement"] if len(tail) >= 2 else 0
-    net = tail[0]["achievement"] - latest["achievement"]
-    continuous = (len(tail) == 3 and all(a["achievement"] > b["achievement"]
-                  for a, b in zip(tail, tail[1:])) and net + 1e-8 >= threshold)
     unit = "个百分点" if grade == 1 else "个等级分"
+    # 定点整数比较：下降幅度 = 上次 − 本次（成就值越大越好）
+    values = [_fixed(p["achievement"]) for p in tail]
+    threshold_fixed = _fixed(threshold)
+    rule = dict(
+        rules_version=th.RULES_VERSION, source="score_fact",
+        metric=f"subject:{subject}" if subject else None,
+        window=f"recent_{LEARNING_WINDOW_N}_exams", unit=unit,
+        threshold=threshold, evidence_count=len(tail), person_id=person_id,
+    )
+    result = []
+    drop = values[-2] - values[-1] if len(values) >= 2 else 0
+    net = values[0] - values[-1]
+    continuous = (len(tail) == LEARNING_WINDOW_N and all(a > b for a, b in zip(values, values[1:]))
+                  and net >= threshold_fixed)
     if continuous:
         result.append(_signal("continuous_decline", "learning", "持续下滑",
-            f"连续两次下降，三场累计下降{net:g}{unit}",
-            evidence, latest["exam_date"], net / threshold))
-    elif drop + 1e-8 >= threshold:
+            f"连续两次下降，三场累计下降{net / FIXED_SCALE:g}{unit}",
+            evidence, latest["exam_date"], net / FIXED_SCALE / threshold, **rule))
+    elif drop >= threshold_fixed:
         result.append(_signal("recent_decline", "learning", "明显下滑",
-            f"较上次下降{drop:g}{unit}（提醒门槛{threshold:g}）",
-            evidence[-2:], latest["exam_date"], drop / threshold))
+            f"较上次下降{drop / FIXED_SCALE:g}{unit}（提醒门槛{threshold:g}）",
+            evidence[-2:], latest["exam_date"], drop / FIXED_SCALE / threshold,
+            **{**rule, "evidence_count": min(len(tail), 2)}))
     target = (100 - settings.target_top_percent if settings.target_top_percent is not None else None) if grade == 1 else (
         settings.target_grade2 if grade == 2 else settings.target_grade3)
-    if target is not None and len(tail) == 3 and all(p["achievement"] < target for p in tail):
+    # 未设定学科目标时不判「持续需要支持」；目标只是提醒门槛，不是达标评价
+    if target is not None and len(tail) == LEARNING_WINDOW_N and all(value < _fixed(target) for value in values):
         label = f"年级前{settings.target_top_percent:g}%" if grade == 1 else f"{target:g}等级分"
         result.append(_signal("support", "support", "持续需要支持",
-            f"连续三场低于设定的学科目标：{label}", evidence, latest["exam_date"], 1))
+            f"连续三场低于设定的学科目标：{label}", evidence, latest["exam_date"], 1,
+            **{**rule, "threshold": target}))
     return result
 
 
@@ -152,6 +191,12 @@ def attention_summary(db, ctx):
             subject=ctx.subject, min_missing=1, min_streak=2,
             date_from=start.isoformat(), date_to=end.isoformat(), db=db).model_dump()
     homework = {}
+    homework_rule = dict(
+        rules_version=th.RULES_VERSION, source="homework_fact", metric="homework",
+        window=f"{end - start + timedelta(days=1)}d" if start <= end else "30d",
+        # 与 homework_warnings 同一门槛（连续缺交 ≥2 天；负面/忘带按既有口径）
+        threshold={"min_missing": 1, "min_streak": 2},
+    )
     for kind, code, title in (("students", "missing", "连续缺交"),
                                ("quality", "quality", "连续负面评价"),
                                ("forgot", "attendance", "忘带或出勤反复异常")):
@@ -176,7 +221,9 @@ def attention_summary(db, ctx):
                 evidence = [dict(date=d, detail=t) for d, t in zip(warning["dates"], warning["details"])]
                 observed = max(warning["dates"], default=None)
                 detail = f"{title}{count}次"
-            homework.setdefault(pid, []).append(_signal(code, "homework", title, detail, evidence, observed, count))
+            homework.setdefault(pid, []).append(_signal(
+                code, "homework", title, detail, evidence, observed, count,
+                **{**homework_rule, "person_id": pid}))
     by_person = {}
     for n in _notes(db, ctx, ay):
         by_person.setdefault(n.person_id, []).append(n)
@@ -203,7 +250,7 @@ def attention_summary(db, ctx):
             gaps.append({**identity, "reason": points[-1]["reason"]})
         elif len(points) < 2:
             gaps.append({**identity, "reason": "one_exam"})
-        signals = _learning_signals(points, settings) + homework.get(pid, [])
+        signals = _learning_signals(points, settings, person_id=pid, subject=ctx.subject) + homework.get(pid, [])
         all_signals = list(signals)
         notes = by_person.get(pid, [])
         # New dashboard notes alone carry a captured evidence key. Other notes never silence alerts.
@@ -233,8 +280,10 @@ def attention_summary(db, ctx):
             if due:
                 signals.append(_signal(f"review:{n.id}", "review", "到期复查",
                     n.problem or n.follow_up or "请回看跟进措施", [
-                        dict(review_date=n.review_date.isoformat(), measures=n.measures or n.follow_up)],
-                    n.review_date.isoformat(), (ctx.as_of - n.review_date).days))
+                    dict(review_date=n.review_date.isoformat(), measures=n.measures or n.follow_up)],
+                    n.review_date.isoformat(), (ctx.as_of - n.review_date).days,
+                    **{**homework_rule, "source": "follow_up_note", "metric": "follow_up",
+                       "window": None, "threshold": None, "person_id": pid}))
         if not signals and not followups:
             continue
         categories = sorted(set(s["category"] for s in signals))
@@ -260,6 +309,14 @@ def attention_summary(db, ctx):
         q.roster_sid_sort_key(s["alias"], None, s["name"], s["person_id"])))
     return dict(calc_version="teaching-attention-v1", as_of=ctx.as_of.isoformat(),
         academic_year_id=ctx.academic_year_id, subject=ctx.subject,
+        # A5 / #7：规则版本与规则说明随输出（每条信号另带自己的阈值与证据数）
+        rules_version=th.RULES_VERSION,
+        rules=dict(
+            learning_window_n=LEARNING_WINDOW_N,
+            learning_note="最近三场连续两次下降且累计达到门槛为持续下滑；较上次下降达到门槛为明显下滑；缺考/缺指标/未知年级/同日多场不补连；只有一场单列数据积累状态",
+            support_note="仅在设定学科目标后提示持续支持，不是达标评价",
+            dedupe="按学生、事件、指标、窗口与事实来源去重；同一证据的处理状态沿信号 key 保留",
+        ),
         window_start=start.isoformat(), window_end=end.isoformat(), settings=settings.model_dump(),
         students=students, gaps=gaps, counts=dict(
             all=sum(s["active"] for s in students),

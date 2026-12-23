@@ -4,6 +4,7 @@
 与 g2_201 链为同一人）下的行为，以及单年级班级工具不被影响。
 
 数据布局（自建自验，隔离库，镜像 test_student_union.py）：
+  - Exam 1000 = 高一入学前测（grade=1，班号 6；为 1001 的偏科提供同科多场证据）
   - Exam 1001 = 高一（grade=1），班号 6
   - Exam 2001 = 高二（grade=2），班号 3
   - 陈一 同一人两个学号：g1_101（高一班 6）/ g2_201（高二班 3）—— 用
@@ -24,9 +25,10 @@
      含 g1_101 与 g1_102 两个高一学号（不会把高二的 g2_201 算进来）。
   8. P1-B5 旧判定收编（契约 docs/diagnosis-roadmap/p1-contracts.md §7）：
      focus_list / band_trend / custom_rank_band_trend / classify_trend 的判定
-     改为委托 app/analysis/definitions 共享实现后，「旧工具判定 = definitions
+     改为委托 app.analysis.definitions 共享实现后，「旧工具判定 = definitions
      直算」逐字段等价；并钉住缺名次学生不再按 999999 哨兵误入薄弱段的收编
-     语义（xueji_rank=null、排序置末）。
+     语义（xueji_rank=null、排序置末）。A5 / #7 起「严重偏科」另需同科多场
+     可比（legacy_evidence.confirmed_weak_subjects），单场差距不判。
 """
 
 import os
@@ -168,16 +170,19 @@ def seed():
     s.commit()
     s.close()
 
+    _seed_exam(1000, "高一入学前测", 1, "2024-08")
     _seed_exam(1001, "高一入学测", 1, "2024-09")
     _seed_exam(2001, "高二开学测", 2, "2025-09")
 
     # ── 高一（grade=1）班 6 ──
     # total.grade_percentile=0.10，subject.grade_percentile=0.90 -> 差 0.80 >= 0.20，
-    # 触发 focus_list 的「严重偏科」，使学生稳定进入关注名单（与段位阈值无关）。
-    _seed_subject(1001, "g1_101", "陈一", 6, raw=85.0, grade_percentile=0.90)
-    _seed_subject(1001, "g1_102", "李四", 6, raw=70.0, grade_percentile=0.90)  # 同班同学
-    _seed_total(1001, "g1_101", "主三门", 250.0, 8, grade_percentile=0.10)
-    _seed_total(1001, "g1_102", "主三门", 220.0, 15, grade_percentile=0.10)
+    # 且前测、入学测两场连续（A5 / #7：相对弱科需同科多场可比），触发 focus_list
+    # 的「严重偏科」，使学生稳定进入关注名单（与段位阈值无关）。
+    for exam_id in (1000, 1001):
+        _seed_subject(exam_id, "g1_101", "陈一", 6, raw=85.0, grade_percentile=0.90)
+        _seed_subject(exam_id, "g1_102", "李四", 6, raw=70.0, grade_percentile=0.90)  # 同班同学
+        _seed_total(exam_id, "g1_101", "主三门", 250.0, 8, grade_percentile=0.10)
+        _seed_total(exam_id, "g1_102", "主三门", 220.0, 15, grade_percentile=0.10)
 
     # ── 高二（grade=2）班 3 ──
     _seed_subject(2001, "g2_201", "陈一", 3, raw=88.0, grade_percentile=0.50)
@@ -360,7 +365,7 @@ def test_student_identity_lookup_registered_in_all_three_sites():
 
 def test_focus_list_unaffected_keys_off_exam_id():
     """单年级班级工具 focus_list 仍按 exam_id 收口：高一 1001 含 g1_101/g1_102，
-    不会把高二的 g2_201 算进来（两个高一学号主三门排名都落在薄弱段口径内）。。
+    不会把高二的 g2_201 算进来（两个高一学号靠连续两场语文偏科入列）。
     focus_list 本身不按 class_num 过滤，但它按 exam_id 限定单场考试，因此
     天然按当年行政班收口。"""
     rows = chat_tools.focus_list(exam_id=1001)
@@ -398,6 +403,7 @@ def test_subject_weakness_unaffected_keys_off_class_num():
 # 共享实现，对外行为与返回结构不变。以下用例用同一批合成数据把旧工具的判定
 # 与 definitions 直算逐字段对表（合成姓名秦北甲—秦北庚，绝不使用真实学生数据）。
 
+B5_FOCUS_EARLIER = 3000
 B5_FOCUS_EXAM = 3001
 B5_BAND_EXAM = 3002
 B5_CUSTOM_EXAM = 3003
@@ -440,10 +446,25 @@ def _b5_seed_subject(exam_id, student_id, name, subject, grade_percentile=None):
 
 
 def test_focus_list_judgment_equals_definitions_direct(db):
-    """旧工具 focus_list 判定 = definitions 直算：段位走
-    band_issues(resolve_year_rank(...), cfg)、偏科走 subject_weakness_subjects；
-    覆盖学籍名次回退年级名次、同分、缺科（单科百分位缺失）、主三门百分位缺失、
-    缺名次（缺考未导入名次 → 不落段，绝不按 999999 哨兵误入薄弱段）。"""
+    """旧工具 focus_list 判定 = 共享口径直算：段位走
+    band_issues(resolve_year_rank(...), cfg)、偏科走 subject_weakness_subjects
+    （同场差距）+ legacy_evidence.confirmed_weak_subjects（同科多场可比，
+    A5 / #7：单场只有本场差距，不判「严重偏科」）；覆盖学籍名次回退年级名次、
+    同分、缺科（单科百分位缺失）、主三门百分位缺失、缺名次（缺考未导入名次
+    → 不落段，绝不按 999999 哨兵误入薄弱段）。"""
+    # 同年级更早一场「前测」：甲/丙/己在同科上同样偏科 → 连续 2 场，严重偏科成立
+    _seed_exam(B5_FOCUS_EARLIER, "P1B5合成前测", 1, "2026-03-01")
+    _b5_seed_total(B5_FOCUS_EARLIER, "b5_focus_a")
+    _b5_seed_subject(B5_FOCUS_EARLIER, "b5_focus_a", "秦北甲", "物理", 0.55)
+    _b5_seed_total(B5_FOCUS_EARLIER, "b5_focus_c", xueji_rank=None, grade_rank=None)
+    _b5_seed_subject(B5_FOCUS_EARLIER, "b5_focus_c", "秦北丙", "语文", 0.80)
+    _b5_seed_total(B5_FOCUS_EARLIER, "b5_focus_f", xueji_rank=430)
+    _b5_seed_subject(B5_FOCUS_EARLIER, "b5_focus_f", "秦北己", "政治", 0.55)
+    _b5_seed_subject(B5_FOCUS_EARLIER, "b5_focus_f", "秦北己", "历史", 0.60)
+    # 辛：前测偏的是语文，本场偏的是物理——换科不算同科连续
+    _b5_seed_total(B5_FOCUS_EARLIER, "b5_focus_h", xueji_rank=430)
+    _b5_seed_subject(B5_FOCUS_EARLIER, "b5_focus_h", "秦北辛", "语文", 0.80)
+
     _seed_exam(B5_FOCUS_EXAM, "P1B5合成关注考", 1, "2026-04-01")
     # 甲：学籍名次 450 → 临界段；物理百分位差 0.25 → 严重偏科
     _b5_seed_total(B5_FOCUS_EXAM, "b5_focus_a", xueji_rank=450)
@@ -468,10 +489,15 @@ def test_focus_list_judgment_equals_definitions_direct(db):
     # 庚：与戊/己同分（430）→ 同入临界段
     _b5_seed_total(B5_FOCUS_EXAM, "b5_focus_g", xueji_rank=430)
     _b5_seed_subject(B5_FOCUS_EXAM, "b5_focus_g", "秦北庚", "语文", 0.35)
+    # 辛：名次 430 → 临界段；本场物理差 0.25 但仅此一场 → 不判严重偏科
+    _b5_seed_total(B5_FOCUS_EXAM, "b5_focus_h", xueji_rank=430)
+    _b5_seed_subject(B5_FOCUS_EXAM, "b5_focus_h", "秦北辛", "物理", 0.55)
 
     rows = chat_tools.focus_list(exam_id=B5_FOCUS_EXAM)
 
-    # definitions 直算（同一批库内数据的共享口径重算）
+    # 共享口径直算（同一批库内数据重算：同场差距 + 从本场向前数连续偏科场数）
+    from app.analysis.legacy_evidence import confirmed_weak_subjects
+
     cfg = get_band_config(db)
     expected = []
     for total in (
@@ -489,11 +515,14 @@ def test_focus_list_judgment_equals_definitions_direct(db):
             .all()
         )
         issues = defs.band_issues(rank, cfg)
+        weak_subjects = defs.subject_weakness_subjects(
+            [(s.subject, s.grade_percentile) for s in subjects],
+            total.grade_percentile,
+        )
         issues += [
             f"严重偏科({subject})"
-            for subject in defs.subject_weakness_subjects(
-                [(s.subject, s.grade_percentile) for s in subjects],
-                total.grade_percentile,
+            for subject in confirmed_weak_subjects(
+                db, B5_FOCUS_EXAM, total.student_id, weak_subjects
             )
         ]
         if issues:
@@ -507,7 +536,7 @@ def test_focus_list_judgment_equals_definitions_direct(db):
             )
     expected.sort(key=lambda row: (row["xueji_rank"] is None, row["xueji_rank"] or 0))
 
-    assert rows == expected, "focus_list 判定应与 definitions 直算逐字段等价"
+    assert rows == expected, "focus_list 判定应与共享口径直算逐字段等价"
 
     # 关键收编回归：缺名次的丙不再按 999999 哨兵误入薄弱段，xueji_rank=null、排序置末
     by_sid = {row["student_id"]: row for row in rows}
@@ -521,6 +550,8 @@ def test_focus_list_judgment_equals_definitions_direct(db):
     assert by_sid["b5_focus_e"]["issues"] == ["临界段"]  # 主三门百分位缺失只影响偏科
     assert by_sid["b5_focus_f"]["issues"] == ["临界段", "严重偏科(历史)", "严重偏科(政治)"]
     assert "b5_focus_d" not in by_sid  # 高分段且不偏科 → 不入列
+    # A5 / #7：本场差距 0.25 只有本场一场（前测偏的是别的学科）→ 不判严重偏科
+    assert by_sid["b5_focus_h"]["issues"] == ["临界段"]
     # 类别过滤仍按既有语义
     weak_only = chat_tools.focus_list(exam_id=B5_FOCUS_EXAM, category="薄弱")
     assert [row["student_id"] for row in weak_only] == ["b5_focus_b"]

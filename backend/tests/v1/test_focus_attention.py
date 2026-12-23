@@ -11,6 +11,8 @@ API = "/api/v1"
 
 
 def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
+    """旧班主任版全部关注维度在新口径下并存：进退步、波动（须方向反转）、
+    段位、严重偏科（须同科连续多场）、稳定优秀（须 ≥3 场）。"""
     from app.db import workspace_models as wm
 
     totals = {
@@ -66,7 +68,7 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
         fact.grade_percentile = percentile
         fact.grade_score = grade_score
 
-    def add_history(identity_id, exam_name, exam_date, score, rank):
+    def add_history(identity_id, exam_name, exam_date, score, rank, percentile=None):
         db_session.add(
             wm.ScoreFact(
                 data_domain="homeroom",
@@ -79,19 +81,40 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
                 total_type=TOTAL_TYPE_MAIN3,
                 score=score,
                 xueji_rank=rank,
+                grade_percentile=percentile,
                 source="synthetic-test",
             )
         )
 
-    # 甲：最近一次前进 80 名且三场极差 160；乙：最近退步 170 名且波动；
-    # 丙：连续位于高分段且波动很小，用于覆盖旧版全部关注维度。
-    for person_id, ranks in (
-        (v1_seed.jia_h_id, (610, 530)),
-        (v1_seed.yi_h_id, (250, 350)),
-        (v1_seed.bing_h_id, (60, 55)),
+    def add_history_subject(identity_id, exam_name, exam_date, score, percentile):
+        db_session.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=v1_seed.ay_id,
+                exam_name=exam_name,
+                exam_date=exam_date,
+                class_ref_id=v1_seed.h6_id,
+                identity_id=identity_id,
+                subject=SUBJECT,
+                total_type=None,
+                score=score,
+                grade_percentile=percentile,
+                source="synthetic-test",
+            )
+        )
+
+    # 甲：先退 160 名再进 240 名（方向反转、极差 240）且本场落临界段；上一场物理
+    #   同样比主三门弱 25 个百分点（连续 2 场）→ 严重偏科。
+    # 乙：连续退步（最近一次退 170 名；250→350→520 单调下滑，极差 270 不判波动）
+    #   且落薄弱段。丙：连续位于高分段且波动很小，用于覆盖旧版全部关注维度。
+    for person_id, ranks, percentile in (
+        (v1_seed.jia_h_id, (530, 690), 0.30),
+        (v1_seed.yi_h_id, (250, 350), None),
+        (v1_seed.bing_h_id, (60, 55), None),
     ):
-        add_history(person_id, "2025九月考", date(2025, 9, 10), 200.0, ranks[0])
-        add_history(person_id, "2025十月考", date(2025, 10, 10), 220.0, ranks[1])
+        add_history(person_id, "2025九月考", date(2025, 9, 10), 200.0, ranks[0], percentile)
+        add_history(person_id, "2025十月考", date(2025, 10, 10), 220.0, ranks[1], percentile)
+    add_history_subject(v1_seed.jia_h_id, "2025十月考", date(2025, 10, 10), 66, 0.55)
     db_session.commit()
 
     params = {"academic_year_id": v1_seed.ay_id, "class_id": v1_seed.h6_id}
@@ -100,6 +123,7 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
     )
     assert response.status_code == 200, response.text
     body = response.json()
+    assert body["rules_version"] == "facts-v1"
     assert body["basis"] == "school_rank_and_grade_percentile"
     assert body["metadata"]["membership_basis"] == "exam"
     assert [row["person_id"] for row in body["students"]] == [
@@ -116,12 +140,15 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
         f"严重偏科（{SUBJECT}）",
     ]
     assert by_person[v1_seed.jia_h_id]["weak_subjects"] == [SUBJECT]
-    assert by_person[v1_seed.jia_h_id]["rank_change"] == 80
-    assert by_person[v1_seed.jia_h_id]["rank_range"] == 160
-    assert by_person[v1_seed.yi_h_id]["issues"] == ["明显退步", "波动风险", "薄弱段"]
+    assert by_person[v1_seed.jia_h_id]["rank_change"] == 240
+    assert by_person[v1_seed.jia_h_id]["rank_range"] == 240
+    assert by_person[v1_seed.yi_h_id]["issues"] == ["明显退步", "薄弱段"]
     assert by_person[v1_seed.yi_h_id]["rank_change"] == -170
+    assert by_person[v1_seed.yi_h_id]["rank_range"] == 270
     assert body["config"]["progress_rank_threshold"] == 80
     assert body["config"]["volatility_rank_threshold"] == 120
+    assert body["config"]["volatility_min_swing"] == 50
+    assert body["config"]["imbalance_min_consecutive"] == 2
 
     bands = client.get(
         f"{API}/homeroom/analysis/bands",

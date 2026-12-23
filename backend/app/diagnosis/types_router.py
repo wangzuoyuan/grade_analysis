@@ -16,7 +16,7 @@
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api import _queries as q
@@ -46,13 +46,40 @@ class DiagnosisEvidence(BaseModel):
     basis: str
 
 
+class DiagnosisFact(BaseModel):
+    """A5（#7）可查证事实：位置 / 变化 / 跨度 / 相对弱科 / 作业，可并列。"""
+
+    code: str
+    kind: str
+    label: str
+    detail: str
+    direction: Optional[str] = None
+    metric: str
+    event: Optional[str] = None
+    window: str
+    source: str
+    rules_version: str
+    evidence: dict = Field(default_factory=dict)
+    thresholds: dict = Field(default_factory=dict)
+    legacy_types: List[str] = Field(default_factory=list)
+    key: str
+
+
 class StudentTypesResponse(BaseModel):
     person_id: int
     calc_version: str
+    rules_version: str
+    # 唯一判定输出：可并列的事实列表
+    facts: List[DiagnosisFact] = Field(default_factory=list)
+    # 历史类型名（旧筛选兼容口径，含综合风险型）
+    legacy_types: List[str] = Field(default_factory=list)
+    # 兼容投影：给旧客户端的类型名（综合风险型不再出现，派生重复类型不重复成标签）
     main_type: Optional[str] = None
     secondary_tags: List[str] = []
     evidence: List[DiagnosisEvidence] = []
     classification_status: str
+    thresholds: dict = Field(default_factory=dict)
+    evidence_counts: dict = Field(default_factory=dict)
 
 
 # ────────────────────────── 作用域解析（与既有 v1 路由同源） ──────────────────────────
@@ -86,6 +113,8 @@ def _types_payload(db: Session, ctx: WorkspaceContext, person_id: int) -> dict:
             "person not in current workspace scope", details={"person_id": person_id}
         )
     features = student_features(db, ctx, person_id, ctx.academic_year_id)
+    # 事实引擎是单参纯函数（与班级汇总、AI 工具同参同果）；段位阈值由
+    # B1 current_level.band_thresholds 带入，随位置事实输出
     result = classify_student(features)
     result["person_id"] = person_id
     return result

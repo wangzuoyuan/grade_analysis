@@ -706,6 +706,10 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
             valid_subj_pcts,
             tfv.grade_percentile,
         )
+        # A5 / #7：相对弱科需同科多场可比——单场只有本场差距，不判「严重偏科」
+        from app.analysis.legacy_evidence import confirmed_weak_subjects
+
+        weak_subjects = confirmed_weak_subjects(db, exam_id, student_id, weak_subjects)
         issues.extend(f"严重偏科({subject})" for subject in weak_subjects)
 
         if issues:
@@ -1447,7 +1451,11 @@ async def compare_classes(exam_id: Optional[int] = None):
 async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
     """单科薄弱名单 - Step 5"""
     from app.db.models import SessionLocal, SubjectScore, TotalScore
-    from app.analysis.definitions import evaluate_fact_validity, subject_weakness_subjects
+    from app.analysis.definitions import (
+        evaluate_fact_validity,
+        pct_point_diff,
+        subject_weakness_subjects,
+    )
 
     db = SessionLocal()
 
@@ -1510,7 +1518,8 @@ async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
                     "subject": s.subject,
                     "raw_score": sfv.score,
                     "grade_percentile": sfv.grade_percentile,
-                    "diff": round(sfv.grade_percentile - main_pct, 3),
+                    # 本场差距（百分点定点值）：这是事实层，不是「严重偏科」判定
+                    "diff": pct_point_diff(sfv.grade_percentile, main_pct),
                 })
 
     weakness_list.sort(key=lambda x: x["grade_percentile"])

@@ -87,3 +87,9 @@ def exam_homework_correlation(db, scope, exam_name, window_days=14, metric="tota
 
 ## 2026-10-29 C4 多指标扩展
 notes 新增 targets=[{metric, baseline_value, status, closed_at}]；写入按 metric 唯一，targets 与旧 target_metric/baseline_value 不得混用。PATCH targets 以完整集合编辑，省略已存项保留为 dismissed；未传 baseline_value 保留原值，新项自动取开始日前基线。整条 open=存在 open 项，否则任一 done→done，全 dismissed→dismissed。旧关闭入口结束全部未结束项。复查 results 逐项独立返回，顶层保留兼容投影；整条 ready 以未关闭项中任一 ready 判定（全结束则看历史项）。旧无指标记录继续保留。
+
+## 2026-12-24 A5（#7）优先关注事实化
+
+- `priority_persons[].reasons` 由类型标签改为**事实句逐条并列**（一条下降事实 + 作业事实，不带类型名），并追加 `fact_codes`（与 `reasons` 同序）；顶层追加 `rules_version`（`facts-v1`）与 `thresholds`（当前生效阈值快照）。既有字段与 `class_types` 形状不变。
+- §3 的类型优先级排序取消：入选 = 有下降事实（`sustained_decline` / `short_term_decline`）或作业事实（`homework_missing_30d` / `homework_streak`）的学生；排序仅按事实条数、最近一次名次变化幅度、`person_id`。位置、跨度、相对弱科只是事实，不单独构成优先关注。
+- C3 报告 `learning_state` 追加 `rules_version` / `facts` / `legacy_types` / `thresholds`；`main_type` / `secondary_tags` / `evidence` 保留为兼容投影。建议由事实生成：下降只出一条、作业事实合并一条、相对弱科一条，另有位置与「数据不足」说明。类型口径见 P1 §10。

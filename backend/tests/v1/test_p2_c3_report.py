@@ -179,12 +179,19 @@ def test_report_full_shape_homeroom(client, p2c3_seed):
     ls = body["learning_state"]
     assert ls["summary_source"].startswith("B1")
     assert ls["main_type"] == "明显偏科型"
-    assert ls["secondary_tags"] == ["综合风险型", "作业风险型"]
+    # A5 / #7：事实并列（位置/变化/跨度/相对弱科/作业），不再自动升级「综合风险型」
+    assert ls["rules_version"] == "facts-v1"
+    assert "relative_weakness" in [f["code"] for f in ls["facts"]]
+    assert "综合风险型" not in [f["code"] for f in ls["facts"]]
+    assert "综合风险型" not in ls["secondary_tags"]
+    assert ls["secondary_tags"] == ["作业风险型"]
+    assert "综合风险型" in ls["legacy_types"]  # 历史筛选口径仍保留
     assert ls["classification_status"] == "classified"
     assert ls["latest_exam_name"] == EXAM_YIMO
     assert ls["main3"]["rank"] == 96
     assert ls["trend"]["direction_recent"] == "进步"
-    assert ls["stability"]["label"] == "中等波动"
+    # A5 / #7：百分位 30%→24%→18% 单调改善，极差只描述跨度 → 不判波动
+    assert ls["stability"]["label"] == "单向变化"
     assert ls["evidence"] and all(e["basis"] for e in ls["evidence"])
 
     # 节 2：各科表现（最近一场，逐字段与 B1 current_level 同源）
@@ -244,20 +251,27 @@ def test_report_layers_legend_human_readable(client, p2c3_seed):
 
 
 def test_suggestions_decline_cap_three(client, p2c3_seed):
-    """秦癸：持续下滑+临界段+作业风险 → 恰好 3 条（封顶），首条=退步方向。"""
+    """秦癸：持续下滑+临界段+作业风险 → 恰好 3 条（封顶），首条=退步方向。
+
+    A5 / #7：临界 + 持续下滑只有一条下降事实建议；作业事实合并一条；位置一条。"""
     s = p2c3_seed.seed
     body = _get(client, "/homeroom/diagnosis/report", person_id=p2c3_seed.gui_h_id,
                 academic_year_id=s.ay_id).json()
     assert body["learning_state"]["main_type"] == "持续下滑型"
-    assert "综合风险型" in body["learning_state"]["secondary_tags"]
+    assert "综合风险型" not in body["learning_state"]["secondary_tags"]
+    assert [f["code"] for f in body["learning_state"]["facts"] if f["kind"] == "change"] == [
+        "sustained_decline",
+    ]
     sug = body["suggestions"]
     assert len(sug["items"]) == 3
     first = sug["items"][0]
     assert "退步" in first["text"]
     assert "+30" in first["text"]  # 名次变化 +30（负值=名次提升的方向解释在场）
     assert first["based_on"] == ["持续下滑型"]
+    assert sum("退步方向" in item["text"] for item in sug["items"]) == 1
     assert any("缺交 4 次" in item["text"] for item in sug["items"])
     assert any("临界段" in item["text"] for item in sug["items"])
+    assert all("综合风险" not in item["text"] for item in sug["items"])
 
 
 def test_suggestions_fallback_when_no_risk(client, p2c3_seed):
@@ -270,7 +284,7 @@ def test_suggestions_fallback_when_no_risk(client, p2c3_seed):
     assert len(sug["items"]) == 1
     item = sug["items"][0]
     assert item["text"].startswith("值得关注：")
-    assert "暂无触发风险类规则的项目" in item["text"]
+    assert "暂无退步、作业异常或波动类事实" in item["text"]
     assert "持续进步型" in item["text"]
     assert item["based_on"] == ["持续进步型"]
 
@@ -380,9 +394,9 @@ def test_teaching_domain_scope_isolation(client, p2c3_seed):
     assert all("近期状态波动" not in item["content"] for item in obs["items"])
 
     texts = [item["text"] for item in body["suggestions"]["items"]]
-    # 2026-10 两域成绩不互通：作业风险 + 数据不足提示共 2 条
+    # 2026-10 两域成绩不互通：作业事实（合并一条）+ 数据不足提示共 2 条
     assert len(texts) == 2
-    assert "连缺 2 天" in texts[0]
+    assert "当前连续缺交 2 天" in texts[0]
     assert "数据不足" in texts[1]
 
 

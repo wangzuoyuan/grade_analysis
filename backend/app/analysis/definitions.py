@@ -17,12 +17,17 @@ AnalysisConfig）：
 - 进退步 progress_issue：名次差 = 上一次名次 − 本次名次（名次数值变小
   = 正数 = 进步）；≥ PROGRESS_RANK_THRESHOLD(80) 判「明显进步」，
   ≤ −PROGRESS_RANK_THRESHOLD 判「明显退步」。任一场名次缺失不判。
-- 波动 volatility_issue：最近 ≥ min_points(3) 场有效名次的极差
-  （max − min）≥ VOLATILITY_RANK_THRESHOLD(120) 判「波动风险」。
-  不足 3 场不判（样本过少，波动结论不稳定）。
+- 波动 volatility_issue：极差只描述跨度（A5 / #7）。最近 ≥ min_points(3) 场有效
+  名次的极差（max − min）≥ VOLATILITY_RANK_THRESHOLD(120)，**且**相邻变化出现
+  方向反转（一进一退，两段各 ≥ VOLATILITY_MIN_SWING_RANK(50) 名）才判
+  「波动风险」。单调改善或单调下滑只判方向，不判波动；不足 3 场不判。
 - 偏科 subject_weakness_subjects：单科年级百分位 − 主三门年级百分位
-  ≥ SUBJECT_WEAKNESS_PCT_DIFF(0.20)。任一侧百分位缺失不判（缺考不残留
-  上次百分位——每行百分位只来自该场考试自身的数据）。
+  ≥ SUBJECT_WEAKNESS_PCT_DIFF(0.20)。百分点一律先定点化（percentile_fixed）
+  再比较，70/50、60/40、50/30 三组恰差 20 个百分点判定一致。任一侧百分位
+  缺失不判（缺考不残留上次百分位）；两侧必须同为年级百分位，等级分不得
+  与百分位相减。
+- 稳定优秀 stable_high_issue：高分段 且 有效名次点 ≥ 3 场 且极差 < 120。
+  单场或不足 3 场只显示本场位置，不判稳定。
 - 段位 band_flags / band_issues：AnalysisConfig 的年级名次阈值
   （高分 1–high_score_max、临界 critical_min–critical_max、薄弱
   ≥ weak_min）。名次不可得时不落任何段——绝不把缺名次学生按哨兵名次
@@ -43,11 +48,13 @@ AnalysisConfig）：
 """
 
 import math
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.analysis.config import (
     PROGRESS_RANK_THRESHOLD,
     SUBJECT_WEAKNESS_PCT_DIFF,
+    VOLATILITY_MIN_SWING_RANK,
     VOLATILITY_RANK_THRESHOLD,
 )
 
@@ -139,6 +146,68 @@ def normalized_percentile(value: Optional[float]) -> Optional[float]:
     return number
 
 
+# ── A5（#7）定点精度、方向与多场证据：新旧两条路径共用的唯一实现 ──
+
+# 百分位定点精度：0–1 口径保留 4 位小数，即精确到 0.01 个百分点。
+PERCENTILE_FIXED_DECIMALS = 4
+_PERCENTILE_FIXED_UNIT = Decimal(1).scaleb(-PERCENTILE_FIXED_DECIMALS)
+
+DIRECTION_PROGRESS = "进步"
+DIRECTION_DECLINE = "退步"
+
+
+def percentile_fixed(value: Optional[float]) -> Optional[int]:
+    """百分位定点化（唯一口径）：归一化到 0–1 后按 PERCENTILE_FIXED_DECIMALS
+    四舍五入成整数，单位 = 0.01 个百分点（7000 = 年级前 70%）。百分位的
+    比较与相减一律先用本函数，杜绝 0.7−0.5=0.1999… 这类浮点误差。
+    缺失/非法 → None（不转 0）。"""
+    percentile = normalized_percentile(value)
+    if percentile is None:
+        return None
+    quantized = Decimal(repr(float(percentile))).quantize(
+        _PERCENTILE_FIXED_UNIT, rounding=ROUND_HALF_UP
+    )
+    return int(quantized.scaleb(PERCENTILE_FIXED_DECIMALS))
+
+
+def pct_point_diff(subject_percentile, base_percentile) -> Optional[float]:
+    """单科百分位 − 基准百分位的百分点定点值（保留 2 位小数，正值 = 该科更弱）。
+
+    两侧必须同为年级百分位——等级分不得与百分位相减，调用方只传
+    grade_percentile。任一侧缺失 → None（缺考不残留）。"""
+    subject_fixed = percentile_fixed(subject_percentile)
+    base_fixed = percentile_fixed(base_percentile)
+    if subject_fixed is None or base_fixed is None:
+        return None
+    return (subject_fixed - base_fixed) / 100
+
+
+def change_direction(change: Optional[int], min_change: int) -> Optional[str]:
+    """相邻变化的方向（唯一口径）：change = 上一次值 − 本次值（名次数值
+    变小 = 正 = 进步）。|change| ≥ min_change 才构成「进步/退步」，否则
+    None（未达阈值，不构成方向）。"""
+    if change is None:
+        return None
+    if change >= min_change:
+        return DIRECTION_PROGRESS
+    if change <= -min_change:
+        return DIRECTION_DECLINE
+    return None
+
+
+def reversal_count(changes: Sequence[Optional[int]], min_swing: int) -> int:
+    """方向反转次数（唯一口径）：相邻两个变化一进一退，且两段幅度均
+    ≥ min_swing，计 1 次。极差只描述跨度，是否「反复」由本函数给证据；
+    单调改善或单调下滑恒为 0。"""
+    count = 0
+    for previous, current in zip(changes, changes[1:]):
+        if not previous or not current:
+            continue
+        if previous * current < 0 and min(abs(previous), abs(current)) >= min_swing:
+            count += 1
+    return count
+
+
 def resolve_year_rank(
     xueji_rank: Optional[int],
     grade_rank: Optional[int],
@@ -192,16 +261,44 @@ def volatility_issue(
     ranks: Sequence[Optional[int]],
     threshold: int = VOLATILITY_RANK_THRESHOLD,
     min_points: int = 3,
+    min_swing: int = VOLATILITY_MIN_SWING_RANK,
 ) -> Optional[str]:
-    """波动判定（唯一口径）：有效名次极差（max − min）≥ threshold 且
-    有效名次数 ≥ min_points → 波动风险；否则 None。None 名次不参与极差
-    （缺考那一场不残留上次名次、不按 0 处理）。"""
+    """波动判定（唯一口径，A5 / #7）：有效名次 ≥ min_points 且极差 ≥ threshold，
+    且相邻变化出现方向反转（一进一退，两段各 ≥ min_swing）→ 波动风险。
+
+    极差只描述跨度：340→260→180 这类单调改善、100→100→220 这类单调下滑
+    只判方向，不判波动。None 名次不参与极差（缺考那一场不残留上次名次、
+    不按 0 处理）；反转的相邻两段之间若有缺考场，仍是两次相邻有效比较的
+    方向反转，证据如实保留。"""
     values = [int(rank) for rank in ranks if rank is not None]
     if len(values) < min_points:
         return None
+    if max(values) - min(values) < threshold:
+        return None
+    changes = [values[i - 1] - values[i] for i in range(1, len(values))]
+    if reversal_count(changes, min_swing) < 1:
+        return None
+    return ISSUE_VOLATILE
+
+
+def stable_high_issue(
+    ranks: Sequence[Optional[int]],
+    config: Dict[str, int],
+    threshold: int = VOLATILITY_RANK_THRESHOLD,
+    min_points: int = 3,
+) -> Optional[str]:
+    """稳定优秀（唯一口径，A5 / #7）：最近一场在高分段、有效名次点 ≥ min_points
+    且极差 < threshold 才判。单场或不足 3 场只显示本场位置，不判稳定——
+    改动前单场极差恒为 0 会被误判「稳定优秀」。ranks 按时间升序、末位是
+    最近一场；None（缺考/未导入名次）不参与。"""
+    values = [int(rank) for rank in ranks if rank is not None]
+    if not values or not band_flags(values[-1], config)["high_score"]:
+        return None
+    if len(values) < min_points:
+        return None
     if max(values) - min(values) >= threshold:
-        return ISSUE_VOLATILE
-    return None
+        return None
+    return ISSUE_STABLE_EXCELLENT
 
 
 def subject_weakness_subjects(
@@ -209,21 +306,45 @@ def subject_weakness_subjects(
     main_percentile: Optional[float],
     diff: float = SUBJECT_WEAKNESS_PCT_DIFF,
 ) -> List[str]:
-    """严重偏科判定（唯一口径）：单科年级百分位 − 主三门年级百分位
-    ≥ diff 的学科，按学科名排序。主三门百分位或该科百分位缺失不判。"""
-    if main_percentile is None:
-        return []
-    base = normalized_percentile(main_percentile)
+    """同场偏科判定（唯一口径）：单科年级百分位 − 主三门年级百分位
+    ≥ diff 的学科，按学科名排序。比较用定点整数：70/50、60/40、50/30
+    三组恰差 20 个百分点判定一致（19.99 不判、20.00 判、20.01 判）。
+    主三门百分位或该科百分位缺失不判；入参只允许年级百分位，等级分不得
+    与百分位相减。"""
+    base = percentile_fixed(main_percentile)
     if base is None:
         return []
+    diff_fixed = percentile_fixed(diff)
     weak = []
     for subject, percentile in subject_percentiles:
-        subject_pct = normalized_percentile(percentile)
+        subject_pct = percentile_fixed(percentile)
         if subject_pct is None:
             continue
-        if subject_pct - base >= diff:
+        if subject_pct - base >= diff_fixed:
             weak.append(subject)
     return sorted(set(weak))
+
+
+def trailing_weak_count(
+    pairs: Sequence[Tuple[Optional[float], Optional[float]]],
+    diff: float = SUBJECT_WEAKNESS_PCT_DIFF,
+) -> int:
+    """从最后一场向前数的连续偏科场数（唯一口径，相对弱科的多场证据）。
+    pairs 按时间升序，每项为同一场的 (单科年级百分位, 主三门年级百分位)；
+    每场都用 subject_weakness_subjects 的定点比较，任一场任一侧缺失即断，
+    绝不伪造连续。单场恒为 0 或 1，不足 IMBALANCE_MIN_CONSECUTIVE 场不判
+    明显偏科。"""
+    diff_fixed = percentile_fixed(diff)
+    count = 0
+    for subject_pct, main_pct in reversed(pairs):
+        subject_fixed = percentile_fixed(subject_pct)
+        main_fixed = percentile_fixed(main_pct)
+        if subject_fixed is None or main_fixed is None:
+            break
+        if subject_fixed - main_fixed < diff_fixed:
+            break
+        count += 1
+    return count
 
 
 def band_flags(rank: Optional[int], config: Dict[str, int]) -> Dict[str, bool]:

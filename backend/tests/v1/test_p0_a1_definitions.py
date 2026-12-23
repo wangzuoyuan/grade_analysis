@@ -141,7 +141,8 @@ def test_metric_options_identical_between_paths():
 
 def test_compute_student_trend_unified_criteria(db_session):
     """旧 chat 工具底层 compute_student_trend 与新路径 focus 同口径：
-    相邻两场进退步（±80）、极差波动（≥120 且 ≥3 场）、缺考场不入序列。"""
+    相邻两场进退步（±80）、波动须有方向反转（极差 ≥120 且 ≥3 场，
+    A5 / #7：单调下滑不再误报波动）、缺考场不入序列。"""
     from app.analysis.trends import compute_student_trend
     from app.db.models import Exam, TotalScore
 
@@ -156,10 +157,15 @@ def test_compute_student_trend_unified_criteria(db_session):
         db_session.add(TotalScore(exam_id=exam_id, student_id="syn-trend-g",
                                   total_type=TOTAL_TYPE_MAIN3, total_score=240.0,
                                   xueji_rank=rank))
-    # 秦辛：相邻退 120、极差 120 → 波动优先于进退步
+    # 秦辛：持平面后退 120、极差 120 —— 单调下滑只判退步，不判波动
     for exam_id, rank in zip(exam_ids, (100, 100, 220)):
         db_session.add(TotalScore(exam_id=exam_id, student_id="syn-trend-x",
                                   total_type=TOTAL_TYPE_MAIN3, total_score=200.0,
+                                  xueji_rank=rank))
+    # 秦癸：先退 120 再进 120 —— 真正的方向反转才是波动（波动优先于进退步）
+    for exam_id, rank in zip(exam_ids, (100, 220, 100)):
+        db_session.add(TotalScore(exam_id=exam_id, student_id="syn-trend-k",
+                                  total_type=TOTAL_TYPE_MAIN3, total_score=210.0,
                                   xueji_rank=rank))
     # 秦壬：中间场缺考（无名次行）→ 不入序列，相邻两场 100→20 差 80 判进步
     for exam_id, rank in ((exam_ids[0], 100), (exam_ids[2], 20)):
@@ -174,9 +180,12 @@ def test_compute_student_trend_unified_criteria(db_session):
     assert g["volatility"] == 80
 
     x = compute_student_trend("syn-trend-x", TOTAL_TYPE_MAIN3, exam_ids, db_session)
-    assert x["trend_label"] == "波动较大"  # 波动优先，不因退步 120 双重报退步
+    assert x["trend_label"] == "明显退步"  # 单调下滑：极差只描述跨度，不判波动
     assert x["rank_change"] == -120
     assert x["volatility"] == 120
+
+    k = compute_student_trend("syn-trend-k", TOTAL_TYPE_MAIN3, exam_ids, db_session)
+    assert k["trend_label"] == "波动较大"  # 方向反转 → 波动优先，不因进步 120 双重报进步
 
     r = compute_student_trend("syn-trend-r", TOTAL_TYPE_MAIN3, exam_ids, db_session)
     assert r["trend_label"] == "明显进步"
@@ -471,34 +480,45 @@ def test_rank_frequency_skips_missing_percentile(client, v1_seed, db_session):
 
 @pytest.fixture()
 def old_exam(db_session):
-    """旧库合成考试：秦戊（学籍名次 450，临界段）、秦丁（缺名次、偏科）。"""
+    """旧库合成考试：秦戊（学籍名次 450，临界段）、秦丁（缺名次、偏科）。
+
+    A5 / #7：相对弱科需同科多场可比——两人在更早一场「合成前测」有同样的
+    物理偏科（连续 2 场），「严重偏科」才成立；秦单只在月考偏科（单场），
+    不判严重偏科。"""
     from app.db.models import Exam, SubjectScore, TotalScore
 
     exam = Exam(name="2026合成月考", grade=1, semester="上", exam_date="2026-03-10", exam_type="月考")
     db_session.add(exam)
+    earlier = Exam(name="2026合成前测", grade=1, semester="上", exam_date="2026-02-10", exam_type="月考")
+    db_session.add(earlier)
     db_session.flush()
 
-    # 秦戊：名次 450 → 临界段；物理百分位差 0.25 → 严重偏科
-    db_session.add(
-        TotalScore(exam_id=exam.id, student_id="syn-oldd-1", total_type=TOTAL_TYPE_MAIN3,
-                   total_score=250.0, grade_percentile=0.30, xueji_rank=450)
-    )
-    db_session.add(SubjectScore(exam_id=exam.id, student_id="syn-oldd-1", class_num=6,
-                                name="秦戊", subject=SUBJECT, raw_score=88.0, grade_percentile=0.55))
+    def rows(exam_id, student_id, name, xueji_rank, grade_rank, weak):
+        db_session.add(
+            TotalScore(exam_id=exam_id, student_id=student_id, total_type=TOTAL_TYPE_MAIN3,
+                       total_score=250.0 if xueji_rank else 180.0, grade_percentile=0.30,
+                       xueji_rank=xueji_rank, grade_rank=grade_rank)
+        )
+        db_session.add(SubjectScore(exam_id=exam_id, student_id=student_id, class_num=6,
+                                    name=name, subject=SUBJECT, raw_score=88.0 if weak else 81.0,
+                                    grade_percentile=0.55 if weak else 0.35))
+
+    # 秦戊：名次 450 → 临界段；物理百分位差 0.25 → 严重偏科（两场连续）
+    rows(earlier.id, "syn-oldd-1", "秦戊", 460, None, True)
+    rows(exam.id, "syn-oldd-1", "秦戊", 450, None, True)
     # 秦丁：完全无学籍/年级名次（缺考或未导入名次）；有百分位 → 只应报偏科
-    db_session.add(
-        TotalScore(exam_id=exam.id, student_id="syn-oldd-2", total_type=TOTAL_TYPE_MAIN3,
-                   total_score=180.0, grade_percentile=0.30, xueji_rank=None, grade_rank=None)
-    )
-    db_session.add(SubjectScore(exam_id=exam.id, student_id="syn-oldd-2", class_num=6,
-                                name="秦丁", subject=SUBJECT, raw_score=82.0, grade_percentile=0.55))
+    rows(earlier.id, "syn-oldd-2", "秦丁", None, None, True)
+    rows(exam.id, "syn-oldd-2", "秦丁", None, None, True)
+    # 秦单：名次 200（不落段）；只有月考物理偏科（单场）→ 不入列
+    rows(earlier.id, "syn-oldd-3", "秦单", 210, None, False)
+    rows(exam.id, "syn-oldd-3", "秦单", 200, None, True)
     db_session.commit()
     return exam.id
 
 
 def test_old_focus_list_missing_rank_never_weak_band(client, old_exam):
     """旧 /api/focus-list：缺名次学生不再按 9999 哨兵落入薄弱段；
-    名次不可得 → xueji_rank=null，仅按偏科入列。"""
+    名次不可得 → xueji_rank=null，仅按偏科入列。单场偏科（秦单）不判严重偏科。"""
     response = client.get(f"/api/focus-list/{old_exam}")
     assert response.status_code == 200, response.text
     rows = {row["student_id"]: row for row in response.json()["focus_list"]}
@@ -507,6 +527,8 @@ def test_old_focus_list_missing_rank_never_weak_band(client, old_exam):
     # 关键回归：改动前 rank or 9999 → 薄弱段；现在名次不可得 → 不落段
     assert rows["syn-oldd-2"]["issues"] == [f"严重偏科({SUBJECT})"]
     assert rows["syn-oldd-2"]["xueji_rank"] is None
+    # A5 / #7：单场差距 0.25 不构成「严重偏科」→ 无其他关注理由，不入列
+    assert "syn-oldd-3" not in rows
     # 名次不可得者排在有名次者之后
     ids = [row["student_id"] for row in response.json()["focus_list"]]
     assert ids.index("syn-oldd-1") < ids.index("syn-oldd-2")
