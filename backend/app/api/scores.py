@@ -13,6 +13,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.analysis import validity as val
 from app.api import _queries as q
 from app.api import current_teacher_id, domain_endpoint
 from app.api.schemas import ScoresResponse, ScoreRow, TeachingScoreRow, TeachingScoresResponse
@@ -66,12 +67,13 @@ def query_scores(
                 x.fact.total_type or "",
             ),
         ):
+            fv = val.evaluate_fact_validity(e.fact, subject=e.fact.subject, total_type=e.fact.total_type)
             row = ScoreRow(
                 person_id=e.person_id,
                 name=None,  # 统一在下方补名
                 subject=e.fact.subject,
-                score=e.fact.score,  # 缺考保持 null，绝不转 0
-                grade_score=e.fact.grade_score,
+                score=fv.score,  # 缺考/非法原始分保持 null，绝不转 0
+                grade_score=fv.grade_score,  # 缺考/非法行残留等级分自动屏蔽
                 total_type=e.fact.total_type,
                 source_domain=e.source_domain,
             )
@@ -94,18 +96,18 @@ def query_scores(
     ctx = resolve_workspace_context(db, teacher_id, "teaching", params)
     entries = q.readable_facts(db, ctx, exam_name)
 
-    rows = [
-        TeachingScoreRow(
-            person_id=e.person_id,
-            name=None,
-            subject=e.fact.subject,
-            score=e.fact.score,  # 缺考保持 null
-            source_domain=e.source_domain,
+    rows = []
+    for e in sorted(entries, key=lambda x: (x.person_id, x.fact.subject or "")):
+        fv = val.evaluate_fact_validity(e.fact, subject=e.fact.subject)
+        rows.append(
+            TeachingScoreRow(
+                person_id=e.person_id,
+                name=None,
+                subject=e.fact.subject,
+                score=fv.score,  # 缺考/非法保持 null
+                source_domain=e.source_domain,
+            )
         )
-        for e in sorted(
-            entries, key=lambda x: (x.person_id, x.fact.subject or "")
-        )
-    ]
     all_ids = sorted({r.person_id for r in rows})
     name_map = q.names_for(db, all_ids)
     for r in rows:

@@ -727,7 +727,12 @@ def test_analysis_details_and_profile_keep_source_percentile_and_scope_rank(env,
     data=response.json();rows=data['students']
     assert data['grade']==2 and len(rows)==4
     assert [r['rank'] for r in rows]==[1,1,3,None]
-    assert {r['name']:r['grade_percentile'] for r in rows}=={'合成甲':.125,'合成乙':.5,'合成丙':1,'合成丁':0}
+    # A1 口径：实考学生（含真实 0 分）保留来源百分比；缺考行（合成乙 score=None）
+    # 数据库保留原始来源值（grade_score=55, grade_percentile=0.5），读取明细时自动屏蔽残留指标。
+    assert {r['name']:r['grade_percentile'] for r in rows}=={'合成甲':.125,'合成乙':None,'合成丙':1,'合成丁':0}
+    assert {r['name']:r['grade_score'] for r in rows}['合成乙'] is None
+    raw_yi=e.db.query(ScoreFact).filter(ScoreFact.teaching_exam_id==exam.id, ScoreFact.score.is_(None)).one()
+    assert raw_yi.grade_percentile==.5 and raw_yi.grade_score==55
     assert {r['name']:r['grade_label'] for r in rows}['合成甲']=='A'
     assert all(r['source_domain']=='teaching' and 'totals' not in r for r in rows)
     one=e.client.get(url,params={**params,'teaching_class_id':tc1}).json()['students']

@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import date, timedelta
 
 from app.analysis.definitions import normalized_percentile
+from app.analysis import validity as val
 from app.api import _queries as q
 from app.api import homework as hw
 from app.core.errors import InvalidScopeParam, ResourceOutOfScope
@@ -241,29 +242,30 @@ def _observation(exam, pid, events, previous_day, same_day):
     # 高一全部学科用年级百分位；高二/三语数英用年级百分位（100−前百分比，
     # 归一逻辑与高一相同），六选科（物化生政史地）用等级分。subject 由
     # _catalog 写入 exam（attention 等复用方经 _catalog 同样带出，不改签名）。
+    # A1 统一口径：缺考/非法原始分行经 evaluate_fact_validity 屏蔽残留百分位/等级分。
     subject = exam.get("subject")
     day, grade = exam["date"], exam["grade"]
     fact = exam["facts"].get(pid)
-    raw = _number(fact.score) if fact else None
+    fv = val.evaluate_fact_validity(fact, grade=grade, subject=subject)
+    raw = fv.score
     percentile_basis = grade == 1 or (grade in (2, 3) and subject in CORE_SUBJECTS)
     basis = "grade_percentile" if percentile_basis else "grade_score" if grade in (2, 3) else None
-    percentile = _number(fact.grade_percentile) if fact else None
+    percentile = fv.grade_percentile if fv.is_valid else None
     value = None
     reason = None
     if grade not in (1, 2, 3):
         reason = "grade_missing"
     elif exam["grade_conflict"]:
         reason = "grade_conflict"
-    elif raw is None:
+    elif not fv.is_valid:
         reason = "score_missing"
     elif percentile_basis:
-        if percentile is not None and 0 <= percentile <= 100:
-            percentile = normalized_percentile(percentile)
+        if percentile is not None:
             value = 100 * (1 - percentile)
         else:
             reason = "percentile_missing"
     else:
-        value = _number(fact.grade_score)
+        value = fv.grade_score
         if value is None:
             reason = "grade_score_missing"
     if day is None or exam["date_conflict"]:

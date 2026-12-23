@@ -5,6 +5,7 @@
 from datetime import date, timedelta
 
 from app.analysis import definitions as defs
+from app.analysis import validity as val
 from app.api import _queries as q
 from app.api.homework import _person_events, _stats_excluded_ids, _visible_assignments, _parse_expected_ids
 from app.core.errors import InvalidScopeParam
@@ -123,7 +124,8 @@ def _imbalance(db, ctx, pid, decomposition, from_exam, to_exam, member):
     for side, exam in (("from", from_exam), ("to", to_exam)):
         key = resolve_exam_key(buckets, exam)
         fact = (buckets.get(key) or {}).get("totals", {}).get("主三门") if key is not None else None
-        base[side] = defs.normalized_percentile(fact.grade_percentile) if fact is not None and fact.score is not None else None
+        fv = val.evaluate_fact_validity(fact, total_type="主三门") if fact is not None else None
+        base[side] = fv.grade_percentile if fv is not None and fv.is_valid else None
     severe = set(((member.get("features") or {}).get("indicators") or {}).get("imbalance", {}).get("severe", []))
     details = []
     for row in decomposition.get("subjects", []):

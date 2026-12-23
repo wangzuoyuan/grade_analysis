@@ -10,7 +10,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { AlertCircle, BarChart3, BookOpen, Users } from 'lucide-react'
+import { AlertCircle, BarChart3, BookOpen, Download, Users } from 'lucide-react'
 
 import {
   fetchTeachingScoreBands,
@@ -56,6 +56,7 @@ import { ScoreYearPicker } from './ScoreYearPicker'
 import { TeachingStudentDetails } from './TeachingStudentDetails'
 import { ClassScopePicker } from '@/components/ClassScopePicker'
 import { analysisScopeQuery, formatScore, scoreBasisLabel, sortExamsDesc } from './shared'
+import { buildTeachingStudentsCsv, formatCoverageLine } from '@/lib/score-export'
 
 /** 分数段段口标签：顶段 [90,+∞)，其余 [80,90)（左闭右开）。 */
 function bandLabel(low: number, high: number | null): string {
@@ -421,6 +422,22 @@ export function TeachingScores() {
 
   const loadingExams = exams == null && examsError == null
   const hasExamData = selectedExam != null
+  const selectedExamLabel = useMemo(
+    () => exams?.find((e) => (e.exam_key ?? e.exam_name) === selectedExam)?.exam_name ?? selectedExam,
+    [exams, selectedExam],
+  )
+  const statsCoverageText = formatCoverageLine(stats?.coverage)
+
+  function exportStudentsCsv() {
+    if (!students || students.length === 0) return
+    const csv = buildTeachingStudentsCsv(students, stats?.subject ?? scopeSubject ?? '学科', examGrade)
+    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `${selectedExamLabel ?? '考试'}-教学成绩明细.csv`
+    anchor.click()
+    URL.revokeObjectURL(url)
+  }
 
   const rankRangeLabel =
     stats == null
@@ -522,6 +539,9 @@ export function TeachingScores() {
                         {(stats.small_sample === true || stats.valid_count < 5) && (
                           <Badge variant="warning">样本&lt;5</Badge>
                         )}
+                        {stats.coverage?.expected_status === 'needs_check' && (
+                          <Badge variant="warning">应考待核对</Badge>
+                        )}
                       </div>
                       <div className="mt-3 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
                         <div>
@@ -559,6 +579,9 @@ export function TeachingScores() {
                           </p>
                         </div>
                       </div>
+                      {statsCoverageText ? (
+                        <p className="mt-2 text-xs text-slate-600">{statsCoverageText}</p>
+                      ) : null}
                       <p className="mt-2 text-[10px] text-slate-400">
                         同分同名次（min-rank）；缺考不计入均分与名次分母；名次在当前范围成员内计算，学生明细合并展示，名次为当前所选班级范围内名次。
                       </p>
@@ -631,12 +654,23 @@ export function TeachingScores() {
 
               {/* 学生明细：当前范围合并展示，排名直接使用后端结果 */}
               <Card>
-                <CardHeader>
-                  <CardTitle>学生成绩明细</CardTitle>
-                  <CardDescription>
-                    仅本人管理班成员；名次按当前所选班级范围内原始分计算，同分同名次。学籍排名与年级百分比来自导入文件。
-                    点击姓名查看个人档案与历次成绩趋势。
-                  </CardDescription>
+                <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                  <div>
+                    <CardTitle>学生成绩明细</CardTitle>
+                    <CardDescription>
+                      仅本人管理班成员；名次按当前所选班级范围内原始分计算，同分同名次。学籍排名与年级百分比来自导入文件。
+                      点击姓名查看个人档案与历次成绩趋势。
+                    </CardDescription>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={exportStudentsCsv}
+                    disabled={!students || students.length === 0}
+                    className="shrink-0 print:hidden"
+                  >
+                    <Download className="h-4 w-4" />导出明细
+                  </Button>
                 </CardHeader>
                 <CardContent>
                   {students == null ? (

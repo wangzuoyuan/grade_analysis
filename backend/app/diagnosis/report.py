@@ -38,6 +38,7 @@ from typing import Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.analysis import definitions as defs
+from app.analysis import validity as val
 from app.api import _queries as q
 from app.api.homework import DEFAULT_TOTAL_TYPE
 from app.core.errors import InvalidScopeParam
@@ -230,16 +231,16 @@ def _subject_performance(
     for subject, fact in sorted(bucket["subjects"].items()):
         if not subject:
             continue
-        if fact.score is None:
-            # 缺考科目：行保留、值一律 null（B1 同构，行内残留百分位/等级分绝不取）
+        sfv = val.evaluate_fact_validity(fact, subject=subject)
+        if not sfv.is_valid:
+            # 缺考/非法原始分科目：行保留、值一律 null（残留百分位/等级分绝不取）
             subjects.append({"subject": subject, "percentile": None, "grade_score": None})
             continue
-        percentile = defs.normalized_percentile(fact.grade_percentile)
         subjects.append(
             {
                 "subject": subject,
-                "percentile": round(percentile, 4) if percentile is not None else None,
-                "grade_score": getattr(fact, "grade_score", None),
+                "percentile": round(sfv.grade_percentile, 4) if sfv.grade_percentile is not None else None,
+                "grade_score": sfv.grade_score,
             }
         )
     ordered_upto = ordered[: ordered.index(anchor) + 1]
@@ -262,18 +263,21 @@ def _imbalance_for_anchor(
         return _imbalance_payload(
             "not_computable", TEACHING_NO_TOTAL if teaching else NO_MAIN3_ROW
         )
-    if main3_row.score is None:
-        return _imbalance_payload("not_computable", MAIN3_ABSENT)
-    base = defs.normalized_percentile(main3_row.grade_percentile)
+    main3_fv = val.evaluate_fact_validity(main3_row, total_type=DEFAULT_TOTAL_TYPE)
+    if not main3_fv.is_valid:
+        reason = val.STATUS_INVALID_SCORE if main3_fv.status == val.STATUS_INVALID_SCORE else MAIN3_ABSENT
+        return _imbalance_payload("not_computable", reason)
+    base = main3_fv.grade_percentile
     if base is None:
         return _imbalance_payload("not_computable", NO_MAIN3_PERCENTILE)
     subjects = []
     for subject, fact in sorted(bucket["subjects"].items()):
-        if not subject or fact.score is None:
-            continue  # 缺考/无百分位：该科本场不可比，不判不残留
-        percentile = defs.normalized_percentile(fact.grade_percentile)
-        if percentile is None:
-            continue  # 缺考/无百分位：该科本场不可比，不判不残留
+        if not subject:
+            continue
+        sfv = val.evaluate_fact_validity(fact, subject=subject)
+        if not sfv.is_valid or sfv.grade_percentile is None:
+            continue  # 缺考/非法原始分/无有效百分位：该科本场不可比，不判不残留
+        percentile = sfv.grade_percentile
         consecutive = _consecutive_weak_exams(exams, ordered_upto, subject, percentile, base)
         subjects.append(
             {

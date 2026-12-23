@@ -16,7 +16,8 @@ def test_homeroom_stats_returns_rank_min_and_rank_max(client, v1_seed):
             data_domain="homeroom",
             academic_year_id=v1_seed.ay_id,
             exam_name="2025期中",
-            exam_date=date(2025, 11, 15),
+            # 与 v1_seed 既有 legacy「2025期中」保持同一考试日期，避免构造同名异日歧义
+            exam_date=date(2025, 11, 6),
             class_ref_id=v1_seed.h6_id,
             identity_id=v1_seed.jia_h_id,
             total_type="主三门",
@@ -27,7 +28,7 @@ def test_homeroom_stats_returns_rank_min_and_rank_max(client, v1_seed):
             data_domain="homeroom",
             academic_year_id=v1_seed.ay_id,
             exam_name="2025期中",
-            exam_date=date(2025, 11, 15),
+            exam_date=date(2025, 11, 6),
             class_ref_id=v1_seed.h6_id,
             identity_id=v1_seed.yi_h_id,
             total_type="主三门",

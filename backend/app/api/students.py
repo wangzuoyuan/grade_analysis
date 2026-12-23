@@ -20,6 +20,7 @@ from app.api import _queries as q
 from app.api import current_teacher_id, domain_endpoint
 from app.api.exam_events import canonical_id
 from app.analysis.definitions import order_subjects, order_totals, resolve_year_rank
+from app.analysis import validity as val
 from app.api.schemas import (
     Metadata,
     PersonInfo,
@@ -175,15 +176,33 @@ def teaching_students(
 # ────────────────────────────── 画像 ──────────────────────────────
 
 
-def _exam_entry(fact, source_domain: str, db=None, rank: Optional[int] = None) -> ProfileExam:
+def _exam_entry(
+    fact,
+    source_domain: str,
+    db=None,
+    rank: Optional[int] = None,
+    xueji: Optional[int] = None,
+) -> ProfileExam:
+    fv = val.evaluate_fact_validity(
+        fact,
+        xueji=xueji,
+        subject=fact.subject,
+        total_type=fact.total_type,
+    )
+    # 缺考/非法原始分：屏蔽行内残留的 grade_score / grade_percentile / rank
+    effective_rank = (
+        (rank if rank is not None else fv.year_rank)
+        if fv.is_valid and fact.total_type is not None
+        else None
+    )
     return ProfileExam(
         exam_name=q.exam_label(db, q.fact_key(db, fact)) if db is not None and fact.exam_event_id else fact.exam_name,
         exam_date=q.display_exam_date(fact),
-        score=fact.score,
-        grade_score=fact.grade_score,
-        grade_percentile=fact.grade_percentile,
-        # 2026-10-22：总分行带校名次（学籍名次优先）；单科行调用方不传，恒 None。
-        rank=rank,
+        score=fv.score,
+        grade_score=fv.grade_score,
+        grade_percentile=fv.grade_percentile,
+        # 2026-10-22：总分行带校名次（学籍名次优先）；单科行恒 None；缺考/非法屏蔽。
+        rank=effective_rank,
         source_domain=source_domain,
     )
 
@@ -266,12 +285,12 @@ def homeroom_student_profile(
         key=lambda f: (q.display_exam_date(f) is None, q.display_exam_date(f) or "", f.id),
     ):
         totals_grouped.setdefault(fact.total_type, []).append(
-            # 总分行带名次（2026-10-24 起按学籍代码选列）；单科行不传 rank 恒 None
+            # 总分行带名次（2026-10-24 起按学籍代码选列，A1 缺考/非法屏蔽残留名次）
             _exam_entry(
                 fact,
                 "homeroom",
                 db,
-                rank=resolve_year_rank(fact.xueji_rank, fact.grade_rank, person_xueji),
+                xueji=person_xueji,
             )
         )
     # 2026-10-22 列序拍板：学科/总分按规范序输出。年级与
