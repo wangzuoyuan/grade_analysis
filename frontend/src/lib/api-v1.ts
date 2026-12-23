@@ -1011,6 +1011,8 @@ export interface TeachingStatsResponse {
   rank_max: number | null
   rank_denominator?: number
   rank_rule?: string | null
+  population_key?: string | null
+  applicable_class_ids?: number[]
   population_label?: string | null
   grade_score_avg?: number | null
   grade_score_valid_count?: number
@@ -1041,6 +1043,8 @@ export interface TeachingStudentRow {
 export interface TeachingStudentsResponse {
   metadata: ResponseMetadata
   grade?: number | null
+  population_key?: string | null
+  applicable_class_ids?: number[]
   population_label?: string | null
   rank_denominator?: number
   rank_rule?: string | null

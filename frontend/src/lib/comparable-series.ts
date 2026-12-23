@@ -1721,7 +1721,7 @@ export function buildHomeroomDashboardSeries(
         validCount = hit.valid_count
         rankMin = hit.rank_min ?? null
         rankMax = hit.rank_max ?? null
-        rankCount = hit.rank_count ?? (rankMin != null ? hit.valid_count : 0)
+        rankCount = hit.rank_count ?? 0
         rankRule =
           hit.rank_rule ??
           (RANKLESS_TOTAL_TYPES.has(hit.total_type) && rankMin == null
@@ -1869,7 +1869,15 @@ export function buildTeachingDashboardSeries(
     const stats = historyStats[index] ?? null
     const examYear = stats?.metadata?.scope?.academic_year_id ?? ctx.academicYearId ?? null
     const examClass = stats?.metadata?.scope?.teaching_class_id
-    const pointRef = examClass != null ? `teaching_class:${examClass}` : refGroup
+    const applicableClassIds = stats?.applicable_class_ids
+    const explicitPopKey =
+      stats?.population_key ??
+      (applicableClassIds && applicableClassIds.length > 0
+        ? `teaching_classes:${[...applicableClassIds].sort((a, b) => a - b).join(',')}`
+        : null)
+    const baseRef = explicitPopKey ?? (examClass != null ? `teaching_class:${examClass}` : refGroup)
+    const popLabel = stats?.population_label?.trim()
+    const pointRef = popLabel ? `${baseRef}::pop=${popLabel.replace(/\|/g, '/')}` : baseRef
     const examGrade = stats?.grade ?? ctx.grade ?? null
     const subject = stats?.subject ?? ctx.subject ?? selectedOption.subject ?? null
 
@@ -1937,4 +1945,42 @@ export function buildTeachingDashboardSeries(
   })
 
   return buildComparableSeries(selectedOption, scopeKey, rawPoints)
+}
+
+/**
+ * 班主任首页「年级名次范围」卡片副文案：
+ * `rank_count` 仅统计本班有名次人数，绝不冒充年级/学籍排名分母，且缺失时不回退 `valid_count`。
+ */
+export function formatHomeroomRankRangeNote(
+  activeMetricOption: Pick<ComparableMetricOption, 'subject' | 'totalType'> | null | undefined,
+  homeroomTotal:
+    | {
+        total_type: string
+        rank_min?: number | null
+        rank_max?: number | null
+        rank_count?: number | null
+        rank_rule?: string | null
+      }
+    | null
+    | undefined,
+): string {
+  if (activeMetricOption?.subject != null) {
+    return '单科原始分均分不含总分年级名次'
+  }
+  if (
+    activeMetricOption?.totalType &&
+    RANKLESS_TOTAL_TYPES.has(activeMetricOption.totalType) &&
+    homeroomTotal?.rank_min == null
+  ) {
+    return `+3 无年级排名（${NO_GRADE_RANK_INFERENCE_NOTE}）`
+  }
+  if (homeroomTotal?.rank_min != null && homeroomTotal?.rank_max != null) {
+    const rankedCount =
+      typeof homeroomTotal.rank_count === 'number' && homeroomTotal.rank_count > 0
+        ? homeroomTotal.rank_count
+        : null
+    const countPrefix = rankedCount != null ? `本班有名次 ${rankedCount} 人 · ` : ''
+    return `口径：${homeroomTotal.total_type}（${countPrefix}学籍=1取学籍排名/缺回退年级排名，非1仅年级排名；${NO_GRADE_RANK_INFERENCE_NOTE}）`
+  }
+  return homeroomTotal?.rank_rule ?? '最近一次考试无可用校名次'
 }

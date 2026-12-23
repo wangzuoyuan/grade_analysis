@@ -399,6 +399,8 @@ class TeachingExamStatsResponse(BaseModel):
     rank_max: Optional[int] = None
     rank_denominator: int = 0
     rank_rule: Optional[str] = None
+    population_key: Optional[str] = None
+    applicable_class_ids: List[int] = Field(default_factory=list)
     population_label: Optional[str] = None
     grade_score_avg: Optional[float] = None
     grade_score_valid_count: int = 0
@@ -430,6 +432,8 @@ class TeachingAnalysisStudent(BaseModel):
 class TeachingExamStudentsResponse(BaseModel):
     metadata: AnalysisMetadata
     grade: Optional[int] = None
+    population_key: Optional[str] = None
+    applicable_class_ids: List[int] = Field(default_factory=list)
     population_label: Optional[str] = None
     rank_denominator: int = 0
     rank_rule: Optional[str] = None

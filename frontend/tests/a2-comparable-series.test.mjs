@@ -220,12 +220,15 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   const teachingReport = readFileSync(new URL('../src/app/student/[id]/report/page.tsx', import.meta.url), 'utf8')
   const homeroomProfile = readFileSync(new URL('../src/components/students/HomeroomProfileView.tsx', import.meta.url), 'utf8')
 
-  // WorkspaceDataDashboard 不再混连 totals[0] 与 average(subjects)
+  // WorkspaceDataDashboard 不再混连 totals[0] 与 average(subjects)，且班主任名次卡不冒充全校分母
   assert.match(dashboard, /buildHomeroomDashboardSeries/)
   assert.match(dashboard, /buildTeachingDashboardSeries/)
+  assert.match(dashboard, /formatHomeroomRankRangeNote/)
   assert.match(dashboard, /saveRememberedMetric/)
   assert.match(dashboard, /断线与缺口说明/)
   assert.doesNotMatch(dashboard, /stats\.totals\[0\]\?\.avg \?\? average/, '不得再把 totals[0] 与单科均分混连')
+  assert.doesNotMatch(dashboard, /分母 \$\{cnt\} 人/, '班主任名次卡不得把本班有名次人数标为分母')
+  assert.doesNotMatch(dashboard, /rank_count \?\? homeroomTotal\.valid_count/, '不得回退到 valid_count 冒充名次分母')
 
   // 教学学生档案：显式指标切换 + 记忆 + 断线说明 + 排名溯源，不再使用 metricValue 混算等级分与原始分
   assert.match(teachingArchive, /buildTeachingStudentMetricOptions/)
@@ -493,4 +496,101 @@ test('二轮审核 P1：教学打印报告与学生档案排名同源（群体�
   assert.equal(sameFlat.rankSummary.delta.direction, 'flat')
   assert.equal(sameFlat.rankSummary.delta.directionLabel, '持平')
   assert.equal(sameFlat.rankSummary.delta.text, '持平')
+})
+
+test('复审补充 1：任课首页全部所教班纳入实际适用班级集合标识（1班→2班与同班数换班断线，同组班实考人数变化正常比较）', () => {
+  const exams = [
+    { exam_name: '一模', exam_key: 'event:301', exam_date: '2026-03-01', row_count: 40, subjects: ['物理'] },
+    { exam_name: '二模', exam_key: 'event:302', exam_date: '2026-04-01', row_count: 80, subjects: ['物理'] },
+  ]
+  const metaAll = { mode: 'teaching', subject: '物理', scope: { academic_year_id: 1 }, cohort_size: 40, data_revision: 1 }
+  const makeStat = (avg, validCount, popKey, classIds, popLabel) => ({
+    metadata: metaAll,
+    subject: '物理',
+    grade: 2,
+    avg,
+    max: avg + 10,
+    min: avg - 10,
+    valid_count: validCount,
+    missing_count: 0,
+    rank_min: 1,
+    rank_max: validCount,
+    population_key: popKey,
+    applicable_class_ids: classIds,
+    population_label: popLabel,
+    score_basis: 'raw',
+    cohort_size: validCount,
+  })
+  const rawOpt = cmp.buildTeachingDashboardOptions([
+    makeStat(80, 40, 'teaching_classes:6', [6], '全部所教班（1 个班）'),
+  ]).options.find((o) => o.id === 'subject_avg')
+
+  // 1) 1 个班 40 人均分 80 → 2 个班 80 人均分 90：必须断成 2 段，绝不输出 +10 分
+  const oneToTwo = cmp.buildTeachingDashboardSeries(
+    exams,
+    [
+      makeStat(80, 40, 'teaching_classes:6', [6], '全部所教班（1 个班）'),
+      makeStat(90, 80, 'teaching_classes:6,8', [6, 8], '全部所教班（2 个班）'),
+    ],
+    rawOpt,
+    { academicYearId: 1, teachingClassId: 'all', subject: '物理', grade: 2 },
+  )
+  assert.equal(oneToTwo.segmentKeys.length, 2)
+  assert.equal(oneToTwo.points[1].adjacentDelta.comparable, false)
+  assert.equal(oneToTwo.points[1].adjacentDelta.value, null)
+  assert.match(oneToTwo.points[1].adjacentDelta.reason, /参照群体/)
+
+  // 2) 班数相同（均为 1 个班）但班级替换（6班 → 8班）：同样必须断成 2 段且无变化量
+  const swappedClass = cmp.buildTeachingDashboardSeries(
+    exams,
+    [
+      makeStat(80, 40, 'teaching_classes:6', [6], '全部所教班（1 个班）'),
+      makeStat(90, 40, 'teaching_classes:8', [8], '全部所教班（1 个班）'),
+    ],
+    rawOpt,
+    { academicYearId: 1, teachingClassId: 'all', subject: '物理', grade: 2 },
+  )
+  assert.equal(swappedClass.segmentKeys.length, 2)
+  assert.equal(swappedClass.points[1].adjacentDelta.comparable, false)
+  assert.equal(swappedClass.points[1].adjacentDelta.value, null)
+  assert.match(swappedClass.points[1].adjacentDelta.reason, /参照群体|筛选范围/)
+
+  // 3) 同一组班级（6班+8班），仅实考人数从 78 变为 80：正常连成 1 段并计算变化量
+  const sameClasses = cmp.buildTeachingDashboardSeries(
+    exams,
+    [
+      makeStat(80, 78, 'teaching_classes:6,8', [6, 8], '全部所教班（2 个班）'),
+      makeStat(86, 80, 'teaching_classes:6,8', [6, 8], '全部所教班（2 个班）'),
+    ],
+    rawOpt,
+    { academicYearId: 1, teachingClassId: 'all', subject: '物理', grade: 2 },
+  )
+  assert.equal(sameClasses.segmentKeys.length, 1)
+  assert.equal(sameClasses.points[1].adjacentDelta.comparable, true)
+  assert.equal(sameClasses.points[1].adjacentDelta.value, 6)
+  assert.equal(sameClasses.points[1].adjacentDelta.text, '+6 分')
+})
+
+test('复审补充 2：班主任首页年级名次卡标注「本班有名次 N 人」，不误标全校分母且不回退 valid_count', () => {
+  const main3Opt = { subject: null, totalType: '主三门' }
+  const noteWith40 = cmp.formatHomeroomRankRangeNote(main3Opt, {
+    total_type: '主三门',
+    rank_min: 100,
+    rank_max: 500,
+    rank_count: 40,
+    valid_count: 42,
+  })
+  assert.match(noteWith40, /本班有名次 40 人/)
+  assert.doesNotMatch(noteWith40, /分母/)
+
+  // 缺少 rank_count 时不回退到 valid_count（42），也不显示分母
+  const noteNoRankCount = cmp.formatHomeroomRankRangeNote(main3Opt, {
+    total_type: '主三门',
+    rank_min: 100,
+    rank_max: 500,
+    valid_count: 42,
+  })
+  assert.doesNotMatch(noteNoRankCount, /42/)
+  assert.doesNotMatch(noteNoRankCount, /分母/)
+  assert.match(noteNoRankCount, /学籍=1取学籍排名/)
 })

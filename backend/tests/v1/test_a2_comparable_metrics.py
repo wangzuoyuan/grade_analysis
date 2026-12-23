@@ -1115,3 +1115,111 @@ def test_api_a1_a2_integration_shields_absent_residuals(client, a2_seed):
     assert chg_body["main3"]["to"]["rank"] is None
     assert chg_body["main3"]["rank_change"] is None
     assert "缺考" in chg_body["main3"]["missing_reason"]
+
+
+def test_api_teaching_stats_exposes_stable_applicable_population_key(client, a2_seed):
+    """复审补充：教学 stats/students 返回每场实际适用班级集合的稳定 population_key 与 applicable_class_ids，
+    同一学年同学科下 1 班 → 2 班时两场标识不同，供首页趋势断线。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    try:
+        # 新建一个未标年级的高二同科物理班，仅参加第 2 场考试
+        t_extra = wm.TeachingClass(
+            academic_year_id=a2_seed.ay_id,
+            grade=None,
+            subject="物理",
+            label="物理拓展班",
+        )
+        db.add(t_extra)
+        db.flush()
+        extra_stu = wm.WsStudentIdentity(data_domain="teaching", display_name="秦拓展T")
+        db.add(extra_stu)
+        db.flush()
+        db.add(
+            wm.TeachingClassMember(
+                teaching_class_id=t_extra.id,
+                identity_id=extra_stu.id,
+                valid_from=date(2025, 9, 1),
+                source="a2-pop-test",
+            )
+        )
+        ev1 = wm.WorkspaceExamEvent(academic_year_id=a2_seed.ay_id, grade=2, exam_name="A2群体考1")
+        ev2 = wm.WorkspaceExamEvent(academic_year_id=a2_seed.ay_id, grade=2, exam_name="A2群体考2")
+        db.add_all([ev1, ev2])
+        db.flush()
+        ev1_id, ev2_id, t_extra_id = ev1.id, ev2.id, t_extra.id
+
+        # 考1：仅 t6 参加；考2：t6 与 t_extra 共同参加
+        db.add_all(
+            [
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev1.exam_name,
+                    exam_date=date(2026, 4, 1),
+                    exam_event_id=ev1_id,
+                    class_ref_id=a2_seed.t6_id,
+                    identity_id=a2_seed.jia_t_id,
+                    subject="物理",
+                    total_type=None,
+                    score=80.0,
+                    source="a2-pop-test",
+                ),
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev2.exam_name,
+                    exam_date=date(2026, 4, 15),
+                    exam_event_id=ev2_id,
+                    class_ref_id=a2_seed.t6_id,
+                    identity_id=a2_seed.jia_t_id,
+                    subject="物理",
+                    total_type=None,
+                    score=90.0,
+                    source="a2-pop-test",
+                ),
+                wm.ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=a2_seed.ay_id,
+                    exam_name=ev2.exam_name,
+                    exam_date=date(2026, 4, 15),
+                    exam_event_id=ev2_id,
+                    class_ref_id=t_extra_id,
+                    identity_id=extra_stu.id,
+                    subject="物理",
+                    total_type=None,
+                    score=90.0,
+                    source="a2-pop-test",
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    r1 = client.get(
+        f"{API}/teaching/analysis/exams/event:{ev1_id}/stats",
+        params={"academic_year_id": a2_seed.ay_id},
+    )
+    r2 = client.get(
+        f"{API}/teaching/analysis/exams/event:{ev2_id}/stats",
+        params={"academic_year_id": a2_seed.ay_id},
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    b1, b2 = r1.json(), r2.json()
+    assert b1["applicable_class_ids"] == [a2_seed.t6_id]
+    assert b1["population_key"] == f"teaching_classes:{a2_seed.t6_id}"
+    expected_both = sorted([a2_seed.t6_id, t_extra_id])
+    assert b2["applicable_class_ids"] == expected_both
+    assert b2["population_key"] == f"teaching_classes:{','.join(str(x) for x in expected_both)}"
+    assert b1["population_key"] != b2["population_key"]
+
+    r2_stu = client.get(
+        f"{API}/teaching/analysis/exams/event:{ev2_id}/students",
+        params={"academic_year_id": a2_seed.ay_id},
+    )
+    assert r2_stu.status_code == 200
+    assert r2_stu.json()["population_key"] == b2["population_key"]
+    assert r2_stu.json()["applicable_class_ids"] == expected_both

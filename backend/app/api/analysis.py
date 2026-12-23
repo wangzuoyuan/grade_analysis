@@ -1800,7 +1800,12 @@ def teaching_exam_stats(
         class_ids=class_ids,
     )
     entries = list(avail.scope.entries)
-    applicable_class_ids = list(avail.scope.applicable_class_ids or class_ids)
+    applicable_class_ids = sorted(set(avail.scope.applicable_class_ids or class_ids))
+    population_key = (
+        f"teaching_classes:{','.join(str(cid) for cid in applicable_class_ids)}"
+        if applicable_class_ids
+        else "teaching_classes:none"
+    )
     labels = _class_labels(db, applicable_class_ids)
     population_label = (
         labels.get(class_ids[0], f"教学班 #{class_ids[0]}")
@@ -1857,6 +1862,8 @@ def teaching_exam_stats(
         rank_max=max(rank_values) if rank_values else None,
         rank_denominator=len(valid),
         rank_rule=rank_meta["note"],
+        population_key=population_key,
+        applicable_class_ids=applicable_class_ids,
         population_label=population_label,
         grade_score_avg=_avg(valid_grade_scores),
         grade_score_valid_count=len(valid_grade_scores),
@@ -1929,7 +1936,12 @@ def teaching_exam_students(
             )
         )
     students.sort(key=lambda s: (s.rank is None, s.rank or 0, s.person_id))
-    applicable_class_ids = list(avail.scope.applicable_class_ids or class_ids)
+    applicable_class_ids = sorted(set(avail.scope.applicable_class_ids or class_ids))
+    population_key = (
+        f"teaching_classes:{','.join(str(cid) for cid in applicable_class_ids)}"
+        if applicable_class_ids
+        else "teaching_classes:none"
+    )
     population_label = (
         labels.get(class_ids[0], f"教学班 #{class_ids[0]}")
         if teaching_class_id is not None and class_ids
@@ -1951,6 +1963,8 @@ def teaching_exam_students(
             if avail.scope.exam_grade is not None
             else _teaching_exam_grade(db, entries, class_ids)
         ),
+        population_key=population_key,
+        applicable_class_ids=applicable_class_ids,
         population_label=population_label,
         rank_denominator=rank_denominator,
         rank_rule=rank_meta["note"],

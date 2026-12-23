@@ -53,6 +53,7 @@ import {
   buildScopePreferenceKey,
   buildTeachingDashboardOptions,
   buildTeachingDashboardSeries,
+  formatHomeroomRankRangeNote,
   formatMetricValue,
   loadRememberedMetric,
   NO_GRADE_RANK_INFERENCE_NOTE,
@@ -791,19 +792,10 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
     return parts.join(' · ')
   }, [activeSeries, activeMetricOption, latestPoint, latestDelta, mode, homeroomSeries, homeroomTotal, teachingSeries, teachingStats])
 
-  const homeroomRankNote = useMemo(() => {
-    if (activeMetricOption?.subject != null) {
-      return '单科原始分均分不含总分年级名次'
-    }
-    if (activeMetricOption?.totalType && RANKLESS_TOTAL_TYPES.has(activeMetricOption.totalType) && homeroomTotal?.rank_min == null) {
-      return `+3 无年级排名（${NO_GRADE_RANK_INFERENCE_NOTE}）`
-    }
-    if (homeroomTotal?.rank_min != null && homeroomTotal?.rank_max != null) {
-      const cnt = homeroomTotal.rank_count ?? homeroomTotal.valid_count
-      return `口径：${homeroomTotal.total_type}（分母 ${cnt} 人 · 学籍=1取学籍排名/缺回退年级排名，非1仅年级排名；${NO_GRADE_RANK_INFERENCE_NOTE}）`
-    }
-    return homeroomTotal?.rank_rule ?? '最近一次考试无可用校名次'
-  }, [activeMetricOption, homeroomTotal])
+  const homeroomRankNote = useMemo(
+    () => formatHomeroomRankRangeNote(activeMetricOption, homeroomTotal),
+    [activeMetricOption, homeroomTotal],
+  )
 
   const chartData = useMemo(() => {
     if (!activeSeries) return []
