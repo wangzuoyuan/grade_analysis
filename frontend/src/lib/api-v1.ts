@@ -96,18 +96,24 @@ export interface PlatformStudent {
   xueji_rank: number | null; grade_percentile: number | null; source_domain: string
 }
 export interface ScoreCoverage {
+  scope_kind?: 'exam' | 'metric' | 'multi_exam' | null
+  scope_label?: string | null
+  unit?: string
   expected_count: number | null
   expected_status: 'confirmed' | 'needs_check'
   expected_note?: string | null
   actual_count: number
   real_zero_count: number
   absent_count: number
+  partial_absent_count?: number
+  partial_unimported_count?: number
   not_selected_count: number
   unimported_count: number
   stats_excluded_count: number
   invalid_score_count: number
   metric_missing_count: number
   masked_residual_count: number
+  distinct_actual_count?: number | null
   excluded_reasons: Record<string, number>
   other_grade_excluded_count: number
   taught_total_count?: number | null

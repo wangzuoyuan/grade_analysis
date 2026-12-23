@@ -369,6 +369,7 @@ from app.analysis.validity import (  # noqa: E402, F401
     ExamAvailability,
     FactValidity,
     build_coverage_summary,
+    build_exam_overall_coverage,
     evaluate_exam_availability,
     evaluate_fact_validity,
     evaluate_metric_validity,

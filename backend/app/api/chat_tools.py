@@ -475,9 +475,11 @@ def _resolve_exam_name(
     exams = _exam_candidates(db, snapshot, year_id)
     # 1) 显式 exam_key（含已归并源 event:<id>）归并到规范根后精确命中：直接定位，绝不按名称混并
     from app.api import exam_events as events
+    from app.db.workspace_models import WorkspaceExamEvent
 
     raw_canon = events.canonical_selector(db, raw) if raw.startswith("event:") else raw
-    if any(e.get("exam_key") == raw_canon for e in exams):
+    visible_keys = {e.get("exam_key") for e in exams if e.get("exam_key")}
+    if raw_canon in visible_keys:
         return raw_canon, None, None
     # 2) 同名异日多场考试：按纯名称调用必须拒绝并列出日期与 exam_key，禁止静默混并
     exact_name_matches = [e for e in exams if e["exam_name"] == raw]
@@ -489,9 +491,33 @@ def _resolve_exam_name(
                 f"请用对应考试标识（exam_key）重试：\n{_format_exam_catalog(exact_name_matches)}"
             ),
         }
-    if len(exact_name_matches) == 1 or _exam_gate_in_year(
-        db, snapshot, year_id, raw
-    ):
+    if len(exact_name_matches) == 1:
+        # 唯一精确命中保留原名（兼容 exam_resolved 与旧调用方；下游分析端点再按
+        # resolve_stable_exam_key 统一归并去重）
+        return raw, None, None
+    # 2b) 已归并旧事件名称：仅当其规范根在当前可见考试清单内时解析到该根键
+    roots = events.canonical_map(db, year_id)
+    merged_root_keys = sorted(
+        {
+            f"event:{roots[row[0]]}"
+            for row in db.query(WorkspaceExamEvent.id)
+            .filter_by(academic_year_id=year_id, exam_name=raw)
+            .all()
+            if row[0] in roots and f"event:{roots[row[0]]}" in visible_keys
+        }
+    )
+    if len(merged_root_keys) == 1:
+        return merged_root_keys[0], None, None
+    if len(merged_root_keys) > 1:
+        matched_exams = [e for e in exams if e.get("exam_key") in set(merged_root_keys)]
+        return None, None, {
+            "error": "invalid_scope_param",
+            "detail": (
+                f"考试名「{raw}」对应 {len(merged_root_keys)} 场不同日期的考试，"
+                f"请用对应考试标识（exam_key）重试：\n{_format_exam_catalog(matched_exams)}"
+            ),
+        }
+    if _exam_gate_in_year(db, snapshot, year_id, raw):
         return raw, None, None
     matches = [e for e in exams if raw in e["exam_name"]]
     if len(matches) == 1:

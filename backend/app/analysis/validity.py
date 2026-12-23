@@ -4,12 +4,15 @@
 不改写（原始只读 MCP 保持事实语义），在读取期统一完成：
 
 1. 区分七类状态/事实：
-   - 应考（counts_in_expected=True）：考试时点适用班级成员中，非未选、非统计豁免者；
+   - 应考（counts_in_expected=True）：考试时点适用班级成员中，非已确认未选、非统计豁免者；
    - 实考有效（status="valid"）：原始分非空且 >= 0 且有限；
    - 真实零分（is_real_zero=True，仍属 status="valid"）：score == 0.0，进分母/均分/名次；
    - 缺考（status="absent"）：存在成绩行但 score 为空；行内残留的排名/百分位/等级分
      读取时一律屏蔽为 None，不进前%、频次、均分、分布与预警，但仍可查缺考；
-   - 未选（status="not_selected"）：高二/三选考科无行且同场有其他实考科目，不计入应考；
+   - 未选（status="not_selected"）：仅凭可靠选科名单（selected_person_ids /
+     not_selected_person_ids）或明确导入未选标记（subject_selected=False /
+     selection_status="not_selected"）确认未选，方扣减应考分母；高二/三选考科缺行
+     若缺少选科依据，绝不猜测未选，标 selection_unconfirmed 并令应考数待核对；
    - 未导入（status="unimported"）：应考成员尚无该场/该科导入记录；
    - 统计豁免（status="stats_excluded"）：显式统计豁免成员，不计入聚合分母；
    - 无效原始分（status="invalid_score"）：负分/NaN/Inf 等非法值，读取时整行屏蔽；
@@ -186,6 +189,22 @@ class FactValidity:
     missing_metrics: Tuple[str, ...]
     masked_fields: Tuple[str, ...]
     invalid_fields: Tuple[str, ...]
+    selection_unconfirmed: bool = False
+
+
+def _has_explicit_not_selected_marker(fact: Any) -> bool:
+    """识别成绩行上的显式「未选」导入标记（绝不凭空推断）。"""
+    if fact is None:
+        return False
+    if _get_field(fact, "not_selected") is True:
+        return True
+    sel = _get_field(fact, "selection_status")
+    if isinstance(sel, str) and sel.strip().lower() == STATUS_NOT_SELECTED:
+        return True
+    src = _get_field(fact, "source")
+    if isinstance(src, str) and src.strip().lower() == STATUS_NOT_SELECTED:
+        return True
+    return False
 
 
 def evaluate_fact_validity(
@@ -197,12 +216,23 @@ def evaluate_fact_validity(
     subject: Optional[str] = None,
     total_type: Optional[str] = None,
     stats_excluded: bool = False,
+    subject_selected: Optional[bool] = None,
 ) -> FactValidity:
     """判断单条成绩事实（或无行占位）的有效性并输出屏蔽后的可读指标值。
 
     保留原 fact 列值不动；当缺考（score=None）或原始分非法时，所有衍生指标
     （grade_score / grade_percentile / xueji_rank / grade_rank / year_rank）
-    均返回 None，并在 masked_fields 列出被屏蔽的残留字段名。"""
+    均返回 None，并在 masked_fields 列出被屏蔽的残留字段名。
+
+    选考科「未选」裁决原则：
+    - 仅当存在可靠选科依据（subject_selected=False，或行带显式未选标记）时
+      判定为 status="not_selected" 且扣减应考分母；
+    - 已知已选（subject_selected=True）但无成绩行 → status="unimported"，
+      仍计入应考分母；
+    - 高二/三选考科无行且缺少可靠选科依据（subject_selected=None）→ 不得凭
+      「同场其他科有成绩」推断未选，标 status="unimported" 且
+      selection_unconfirmed=True，由汇总层将应考数标为「待核对」。"""
+    del has_other_actual_in_exam  # 保留参数签名兼容，不再凭同场他科有分推断未选
     if stats_excluded:
         return FactValidity(
             status=STATUS_STATS_EXCLUDED,
@@ -220,32 +250,77 @@ def evaluate_fact_validity(
             missing_metrics=(),
             masked_fields=(),
             invalid_fields=(),
+            selection_unconfirmed=False,
         )
 
-    if fact is None:
-        is_unselected = (
-            total_type is None
-            and grade in (2, 3)
-            and subject in _ELECTIVE_SET
-            and has_other_actual_in_exam
+    if _has_explicit_not_selected_marker(fact):
+        masked = tuple(
+            field_name
+            for field_name in ("grade_score", "grade_percentile", "xueji_rank", "grade_rank")
+            if _get_field(fact, field_name) is not None
         )
-        status = STATUS_NOT_SELECTED if is_unselected else STATUS_UNIMPORTED
         return FactValidity(
-            status=status,
+            status=STATUS_NOT_SELECTED,
             is_valid=False,
             is_real_zero=False,
             is_absent=False,
-            counts_in_expected=not is_unselected,
+            counts_in_expected=False,
             score=None,
             grade_score=None,
             grade_percentile=None,
             xueji_rank=None,
             grade_rank=None,
             year_rank=None,
-            exclusion_reason=status,
+            exclusion_reason=STATUS_NOT_SELECTED,
+            missing_metrics=(),
+            masked_fields=masked,
+            invalid_fields=(),
+            selection_unconfirmed=False,
+        )
+
+    if fact is None:
+        if subject_selected is False:
+            return FactValidity(
+                status=STATUS_NOT_SELECTED,
+                is_valid=False,
+                is_real_zero=False,
+                is_absent=False,
+                counts_in_expected=False,
+                score=None,
+                grade_score=None,
+                grade_percentile=None,
+                xueji_rank=None,
+                grade_rank=None,
+                year_rank=None,
+                exclusion_reason=STATUS_NOT_SELECTED,
+                missing_metrics=(),
+                masked_fields=(),
+                invalid_fields=(),
+                selection_unconfirmed=False,
+            )
+        is_unconfirmed_elective = (
+            subject_selected is None
+            and total_type is None
+            and grade in (2, 3)
+            and subject in _ELECTIVE_SET
+        )
+        return FactValidity(
+            status=STATUS_UNIMPORTED,
+            is_valid=False,
+            is_real_zero=False,
+            is_absent=False,
+            counts_in_expected=not is_unconfirmed_elective,
+            score=None,
+            grade_score=None,
+            grade_percentile=None,
+            xueji_rank=None,
+            grade_rank=None,
+            year_rank=None,
+            exclusion_reason="selection_unconfirmed" if is_unconfirmed_elective else STATUS_UNIMPORTED,
             missing_metrics=(),
             masked_fields=(),
             invalid_fields=(),
+            selection_unconfirmed=is_unconfirmed_elective,
         )
 
     raw_score_val = _get_field(fact, "score", "raw_score", "total_score")
@@ -356,6 +431,7 @@ def evaluate_metric_validity(
     subject: Optional[str] = None,
     total_type: Optional[str] = None,
     stats_excluded: bool = False,
+    subject_selected: Optional[bool] = None,
 ) -> Tuple[Optional[float], Optional[str], FactValidity]:
     """按目标指标口径返回 (有效指标值, 不可用原因, FactValidity)。
 
@@ -372,6 +448,7 @@ def evaluate_metric_validity(
         subject=subject,
         total_type=total_type,
         stats_excluded=stats_excluded,
+        subject_selected=subject_selected,
     )
     if not fv.is_valid:
         return None, fv.exclusion_reason, fv
@@ -529,6 +606,9 @@ def build_coverage_summary(
     expected_note: Optional[str] = None,
     other_grade_excluded_count: int = 0,
     taught_total_count: Optional[int] = None,
+    scope_kind: str = "metric",
+    scope_label: Optional[str] = None,
+    unit: str = "人",
 ) -> dict:
     """从逐人 FactValidity 集合装配统一的覆盖数与排除原因摘要。"""
     items = list(validities)
@@ -541,6 +621,7 @@ def build_coverage_summary(
     invalid_score_count = 0
     metric_missing_count = 0
     masked_residual_count = 0
+    selection_unconfirmed_count = 0
     expected_in_scope = 0
 
     for fv in items:
@@ -548,6 +629,8 @@ def build_coverage_summary(
             expected_in_scope += 1
         if fv.masked_fields:
             masked_residual_count += 1
+        if fv.selection_unconfirmed:
+            selection_unconfirmed_count += 1
         if fv.status == STATUS_VALID:
             actual_count += 1
             if fv.is_real_zero:
@@ -569,11 +652,21 @@ def build_coverage_summary(
         elif fv.status == STATUS_INVALID_SCORE:
             invalid_score_count += 1
 
+    notes: List[str] = [expected_note] if expected_note else []
+    final_expected_status = expected_status
+    if selection_unconfirmed_count > 0:
+        final_expected_status = EXPECTED_STATUS_NEEDS_CHECK
+        subj_desc = f"「{scope_label}」" if scope_label else ""
+        notes.append(
+            f"高二/三选考科{subj_desc}缺少可靠选科名单或明确未选标记，无记录的 {selection_unconfirmed_count} 人无法区分未选与漏导，应考人数待核对"
+        )
+
     excluded_reasons: Dict[str, int] = {}
     for reason, count in (
         (STATUS_ABSENT, absent_count),
         (STATUS_NOT_SELECTED, not_selected_count),
         (STATUS_UNIMPORTED, unimported_count),
+        ("selection_unconfirmed", selection_unconfirmed_count),
         (STATUS_STATS_EXCLUDED, stats_excluded_count),
         (STATUS_INVALID_SCORE, invalid_score_count),
         (METRIC_MISSING, metric_missing_count),
@@ -582,31 +675,157 @@ def build_coverage_summary(
             excluded_reasons[reason] = count
 
     expected_count: Optional[int] = (
-        expected_in_scope if expected_status == EXPECTED_STATUS_CONFIRMED else None
+        expected_in_scope if final_expected_status == EXPECTED_STATUS_CONFIRMED else None
     )
     return {
+        "scope_kind": scope_kind,
+        "scope_label": scope_label,
+        "unit": unit,
         "expected_count": expected_count,
-        "expected_status": expected_status,
-        "expected_note": expected_note,
+        "expected_status": final_expected_status,
+        "expected_note": "；".join(dict.fromkeys(notes)) if notes else None,
         "actual_count": actual_count,
         "real_zero_count": real_zero_count,
         "absent_count": absent_count,
+        "partial_absent_count": 0,
+        "partial_unimported_count": 0,
         "not_selected_count": not_selected_count,
         "unimported_count": unimported_count,
         "stats_excluded_count": stats_excluded_count,
         "invalid_score_count": invalid_score_count,
         "metric_missing_count": metric_missing_count,
         "masked_residual_count": masked_residual_count,
+        "distinct_actual_count": None,
         "excluded_reasons": excluded_reasons,
         "other_grade_excluded_count": other_grade_excluded_count,
         "taught_total_count": taught_total_count,
     }
 
 
-def merge_coverage_summaries(summaries: Sequence[dict]) -> dict:
-    """多场考试（如排名频次）的覆盖数合并摘要。"""
+def build_exam_overall_coverage(
+    scope: "ExamApplicableScope",
+    member_ids: Sequence[int],
+    subject_avails: Dict[str, "ExamAvailability"],
+    total_avails: Dict[str, "ExamAvailability"],
+    *,
+    stats_excluded_ids: Optional[Collection[int]] = None,
+) -> dict:
+    """整场考试按人汇总的覆盖摘要（与科目顺序完全无关）：
+
+    - 至少一科（或任一总分口径）实考有效的学生计入 actual_count，绝不算整场缺考；
+    - 在已实考学生中，若存在至少一科/总分缺考 → 单独计 partial_absent_count；
+      若存在至少一科/总分非选考未导入 → 单独计 partial_unimported_count；
+    - 零有效成绩且存在至少一科/总分缺考行 → 计全场缺考 absent_count；
+    - 零有效成绩且仅有非法原始分 → 计 invalid_score_count；
+    - 零有效成绩且全科无导入行 → 计 unimported_count（若整场仅有未确认选科的选考科，
+      应考人数标待核对）。"""
+    excluded_set = set(stats_excluded_ids or ())
+    all_avails = [*subject_avails.values(), *total_avails.values()]
+    expected_in_scope = 0
+    actual_count = 0
+    real_zero_count = 0
+    absent_count = 0
+    partial_absent_count = 0
+    partial_unimported_count = 0
+    unimported_count = 0
+    stats_excluded_count = 0
+    invalid_score_count = 0
+    whole_selection_unconfirmed = 0
+
+    for pid in member_ids:
+        if pid in excluded_set:
+            stats_excluded_count += 1
+            continue
+        fvs = [a.by_person[pid] for a in all_avails if pid in a.by_person]
+        actual_fvs = [fv for fv in fvs if fv.is_valid]
+        absent_fvs = [fv for fv in fvs if fv.status == STATUS_ABSENT]
+        invalid_fvs = [fv for fv in fvs if fv.status == STATUS_INVALID_SCORE]
+        # 仅将明确的未导入（不含未确认选科的高二/三选考科）记为部分缺项
+        confirmed_unimported_fvs = [
+            fv for fv in fvs if fv.status == STATUS_UNIMPORTED and not fv.selection_unconfirmed
+        ]
+        if actual_fvs:
+            expected_in_scope += 1
+            actual_count += 1
+            if any(fv.is_real_zero for fv in actual_fvs):
+                real_zero_count += 1
+            if absent_fvs:
+                partial_absent_count += 1
+            if confirmed_unimported_fvs:
+                partial_unimported_count += 1
+        elif absent_fvs:
+            expected_in_scope += 1
+            absent_count += 1
+        elif invalid_fvs:
+            expected_in_scope += 1
+            invalid_score_count += 1
+        else:
+            unimported_count += 1
+            if fvs and all(fv.selection_unconfirmed for fv in fvs):
+                whole_selection_unconfirmed += 1
+            else:
+                expected_in_scope += 1
+
+    total_masked = sum(a.coverage.get("masked_residual_count", 0) for a in all_avails)
+    notes: List[str] = [scope.expected_note] if scope.expected_note else []
+    final_expected_status = scope.expected_status
+    if whole_selection_unconfirmed > 0:
+        final_expected_status = EXPECTED_STATUS_NEEDS_CHECK
+        notes.append(
+            f"整场仅含高二/三选考科且缺少可靠选科名单，无记录的 {whole_selection_unconfirmed} 人无法区分未选与漏导，应考人数待核对"
+        )
+
+    excluded_reasons: Dict[str, int] = {}
+    for reason, count in (
+        (STATUS_ABSENT, absent_count),
+        ("partial_absent", partial_absent_count),
+        ("partial_unimported", partial_unimported_count),
+        (STATUS_UNIMPORTED, unimported_count),
+        ("selection_unconfirmed", whole_selection_unconfirmed),
+        (STATUS_STATS_EXCLUDED, stats_excluded_count),
+        (STATUS_INVALID_SCORE, invalid_score_count),
+    ):
+        if count > 0:
+            excluded_reasons[reason] = count
+
+    expected_count: Optional[int] = (
+        expected_in_scope if final_expected_status == EXPECTED_STATUS_CONFIRMED else None
+    )
+    return {
+        "scope_kind": "exam",
+        "scope_label": "整场（按人汇总）",
+        "unit": "人",
+        "expected_count": expected_count,
+        "expected_status": final_expected_status,
+        "expected_note": "；".join(dict.fromkeys(notes)) if notes else None,
+        "actual_count": actual_count,
+        "real_zero_count": real_zero_count,
+        "absent_count": absent_count,
+        "partial_absent_count": partial_absent_count,
+        "partial_unimported_count": partial_unimported_count,
+        "not_selected_count": 0,
+        "unimported_count": unimported_count,
+        "stats_excluded_count": stats_excluded_count,
+        "invalid_score_count": invalid_score_count,
+        "metric_missing_count": 0,
+        "masked_residual_count": total_masked,
+        "distinct_actual_count": None,
+        "excluded_reasons": excluded_reasons,
+        "other_grade_excluded_count": scope.other_grade_excluded_count,
+        "taught_total_count": scope.taught_total_count,
+    }
+
+
+def merge_coverage_summaries(
+    summaries: Sequence[dict],
+    *,
+    distinct_actual_count: Optional[int] = None,
+    scope_label: Optional[str] = None,
+) -> dict:
+    """多场考试（如排名频次）的覆盖数合并摘要：累计指标明确以「人次」计，
+    并可附 distinct_actual_count（去重实考人数）。"""
     if not summaries:
-        return build_coverage_summary(())
+        return build_coverage_summary((), scope_kind="multi_exam", scope_label=scope_label, unit="人次")
     any_needs_check = any(s.get("expected_status") == EXPECTED_STATUS_NEEDS_CHECK for s in summaries)
     notes = [s["expected_note"] for s in summaries if s.get("expected_note")]
     expected_total = (
@@ -620,18 +839,24 @@ def merge_coverage_summaries(summaries: Sequence[dict]) -> dict:
             if v:
                 excluded[k] = excluded.get(k, 0) + int(v)
     return {
+        "scope_kind": "multi_exam",
+        "scope_label": scope_label,
+        "unit": "人次",
         "expected_count": expected_total,
         "expected_status": EXPECTED_STATUS_NEEDS_CHECK if any_needs_check else EXPECTED_STATUS_CONFIRMED,
         "expected_note": "；".join(dict.fromkeys(notes)) if notes else None,
         "actual_count": sum(int(s.get("actual_count", 0)) for s in summaries),
         "real_zero_count": sum(int(s.get("real_zero_count", 0)) for s in summaries),
         "absent_count": sum(int(s.get("absent_count", 0)) for s in summaries),
+        "partial_absent_count": sum(int(s.get("partial_absent_count", 0)) for s in summaries),
+        "partial_unimported_count": sum(int(s.get("partial_unimported_count", 0)) for s in summaries),
         "not_selected_count": sum(int(s.get("not_selected_count", 0)) for s in summaries),
         "unimported_count": sum(int(s.get("unimported_count", 0)) for s in summaries),
         "stats_excluded_count": sum(int(s.get("stats_excluded_count", 0)) for s in summaries),
         "invalid_score_count": sum(int(s.get("invalid_score_count", 0)) for s in summaries),
         "metric_missing_count": sum(int(s.get("metric_missing_count", 0)) for s in summaries),
         "masked_residual_count": sum(int(s.get("masked_residual_count", 0)) for s in summaries),
+        "distinct_actual_count": distinct_actual_count,
         "excluded_reasons": excluded,
         "other_grade_excluded_count": sum(int(s.get("other_grade_excluded_count", 0)) for s in summaries),
         "taught_total_count": (
@@ -772,7 +997,9 @@ def resolve_exam_applicable_scope(
     from app.db.workspace_models import AdministrativeClass, ScoreFact, TeachingClass, TeachingExamScope
 
     scope_class_ids = list(class_ids) if class_ids is not None else list(ctx.class_ids)
-    canonical_sel = events.canonical_selector(db, exam_selector)
+    canonical_sel = events.resolve_stable_exam_key(
+        db, ctx, exam_selector, class_ids=scope_class_ids
+    )
     label = q.exam_label(db, canonical_sel)
 
     # 收集当前授权范围内本场考试的本域事实（用于确定真实考试日期与参与班级）
@@ -1001,6 +1228,8 @@ def evaluate_exam_availability(
     metric_kind: str = "raw_score",
     class_ids: Optional[Sequence[int]] = None,
     stats_excluded_ids: Optional[Collection[int]] = None,
+    selected_person_ids: Optional[Collection[int]] = None,
+    not_selected_person_ids: Optional[Collection[int]] = None,
     teaching_exam_id: Optional[int] = None,
     scope: Optional[ExamApplicableScope] = None,
     xueji_map: Optional[Dict[int, Optional[int]]] = None,
@@ -1010,6 +1239,8 @@ def evaluate_exam_availability(
     供明细、分布、频次、区间、诊断与导出复用：
     - 保留底层 ScoreFact 原值不修改；
     - 屏蔽缺考残留值及非法原始分/排名/前百分比/等级分；
+    - 选考科仅凭可靠选科名单（selected_person_ids / not_selected_person_ids）
+      或明确未选标记确认「未选」，缺依据时标待核对；
     - 返回逐人 FactValidity、有效指标值与统一覆盖/排除原因摘要。"""
     from app.db.workspace_models import WsStudentIdentity
 
@@ -1025,6 +1256,8 @@ def evaluate_exam_availability(
         total_type = None
 
     excluded_set = set(stats_excluded_ids or ())
+    selected_set = set(selected_person_ids) if selected_person_ids is not None else None
+    not_selected_set = set(not_selected_person_ids or ())
     if xueji_map is None:
         if resolved.applicable_member_ids:
             xueji_map = {
@@ -1036,14 +1269,9 @@ def evaluate_exam_availability(
         else:
             xueji_map = {}
 
-    # 识别同场有其他实考有效科目的学生（用于高二/三选考科区分「未选」vs「未导入」）
-    persons_with_any_actual: set = set()
     entries_by_person: Dict[int, Any] = {}
     for entry in resolved.entries:
         fact = entry.fact
-        raw_clean, raw_err = sanitize_raw_score(fact.score)
-        if raw_err is None and raw_clean is not None:
-            persons_with_any_actual.add(entry.person_id)
         if total_type is not None:
             if fact.total_type == total_type:
                 prev = entries_by_person.get(entry.person_id)
@@ -1060,19 +1288,29 @@ def evaluate_exam_availability(
     for pid in resolved.applicable_member_ids:
         entry = entries_by_person.get(pid)
         fact = entry.fact if entry is not None else None
+        if pid in not_selected_set:
+            subj_selected: Optional[bool] = False
+        elif selected_set is not None:
+            subj_selected = pid in selected_set
+        elif ctx.mode == "teaching":
+            # 教学班名册即该学科可靠选课名单
+            subj_selected = True
+        else:
+            subj_selected = None
         val, _reason, fv = evaluate_metric_validity(
             fact,
             metric_kind,
             xueji=xueji_map.get(pid),
-            has_other_actual_in_exam=(pid in persons_with_any_actual),
             grade=resolved.exam_grade,
             subject=subject,
             total_type=total_type,
             stats_excluded=(pid in excluded_set),
+            subject_selected=subj_selected,
         )
         by_person[pid] = fv
         metric_values[pid] = val
 
+    scope_label = f"{total_type}总分" if total_type is not None else subject
     coverage = build_coverage_summary(
         by_person.values(),
         metric_kind=metric_kind,
@@ -1080,6 +1318,9 @@ def evaluate_exam_availability(
         expected_note=resolved.expected_note,
         other_grade_excluded_count=resolved.other_grade_excluded_count,
         taught_total_count=resolved.taught_total_count,
+        scope_kind="metric",
+        scope_label=scope_label,
+        unit="人",
     )
     return ExamAvailability(
         scope=resolved,
@@ -1103,6 +1344,8 @@ def evaluate_student_exam_availability(
     total_type: Optional[str] = None,
     metric_kind: str = "raw_score",
     stats_excluded_ids: Optional[Collection[int]] = None,
+    selected_person_ids: Optional[Collection[int]] = None,
+    not_selected_person_ids: Optional[Collection[int]] = None,
 ) -> FactValidity:
     """按考试 × 学科 × 单个学生判断可用性的便捷公共入口。"""
     avail = evaluate_exam_availability(
@@ -1113,14 +1356,22 @@ def evaluate_student_exam_availability(
         total_type=total_type,
         metric_kind=metric_kind,
         stats_excluded_ids=stats_excluded_ids,
+        selected_person_ids=selected_person_ids,
+        not_selected_person_ids=not_selected_person_ids,
     )
     if person_id in avail.by_person:
         return avail.by_person[person_id]
+    if not_selected_person_ids is not None and person_id in not_selected_person_ids:
+        subj_selected: Optional[bool] = False
+    elif selected_person_ids is not None:
+        subj_selected = person_id in selected_person_ids
+    else:
+        subj_selected = None
     return evaluate_fact_validity(
         None,
-        has_other_actual_in_exam=False,
         grade=avail.scope.exam_grade,
         subject=subject,
         total_type=total_type,
         stats_excluded=(person_id in set(stats_excluded_ids or ())),
+        subject_selected=subj_selected,
     )

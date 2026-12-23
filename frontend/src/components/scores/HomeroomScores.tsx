@@ -1005,10 +1005,39 @@ export function HomeroomScores() {
     URL.revokeObjectURL(url)
   }
 
-  const studentsCoverageText = formatCoverageLine(studentsCoverage)
-  const frequencyCoverageText = formatCoverageLine(frequency?.coverage)
-  const rankRangeCoverageText = formatCoverageLine(rankRange?.coverage)
-  const focusCoverageText = formatCoverageLine(focus?.coverage)
+  const studentsCoverageText = formatCoverageLine(
+    studentsCoverage
+      ? { ...studentsCoverage, scope_kind: studentsCoverage.scope_kind ?? 'exam' }
+      : null,
+  )
+  const frequencyCoverageText = formatCoverageLine(
+    frequency?.coverage
+      ? {
+          ...frequency.coverage,
+          scope_kind: 'multi_exam',
+          unit: '人次',
+          scope_label: frequency.coverage.scope_label ?? frequency.metric_label,
+        }
+      : null,
+  )
+  const rankRangeCoverageText = formatCoverageLine(
+    rankRange?.coverage
+      ? {
+          ...rankRange.coverage,
+          scope_kind: rankRange.coverage.scope_kind ?? 'metric',
+          scope_label: rankRange.coverage.scope_label ?? rankRange.metric_label,
+        }
+      : null,
+  )
+  const focusCoverageText = formatCoverageLine(
+    focus?.coverage
+      ? {
+          ...focus.coverage,
+          scope_kind: focus.coverage.scope_kind ?? 'metric',
+          scope_label: focus.coverage.scope_label ?? `${focus.total_type}总分`,
+        }
+      : null,
+  )
 
   return (
     <div className="space-y-6">

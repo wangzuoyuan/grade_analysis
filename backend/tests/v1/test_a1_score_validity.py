@@ -134,19 +134,51 @@ def test_validity_unit_seven_states_and_field_sanitizers():
     assert absent_fv.year_rank is None
     assert set(absent_fv.masked_fields) == {"grade_percentile", "grade_score", "xueji_rank"}
 
-    # 3) 未选（高二/三选考科无行且同场有其他实考科目）→ 不计入应考
-    not_sel_fv = val.evaluate_fact_validity(
+    # 3) 已知未选（可靠选科名单 / 显式未选标记）→ 确认未选并扣减应考分母
+    not_sel_roster_fv = val.evaluate_fact_validity(
+        None, grade=2, subject="物理", subject_selected=False
+    )
+    assert not_sel_roster_fv.status == val.STATUS_NOT_SELECTED
+    assert not_sel_roster_fv.counts_in_expected is False
+    assert not_sel_roster_fv.selection_unconfirmed is False
+
+    not_sel_marker_fv = val.evaluate_fact_validity(
+        {"score": None, "selection_status": "not_selected", "grade_percentile": 0.01},
+        grade=2,
+        subject="物理",
+    )
+    assert not_sel_marker_fv.status == val.STATUS_NOT_SELECTED
+    assert not_sel_marker_fv.counts_in_expected is False
+    assert not_sel_marker_fv.grade_percentile is None
+
+    # 3b) 已知已选但漏导 → 未导入，仍计入已确认应考分母
+    selected_missing_fv = val.evaluate_fact_validity(
+        None, grade=2, subject="物理", subject_selected=True
+    )
+    assert selected_missing_fv.status == val.STATUS_UNIMPORTED
+    assert selected_missing_fv.counts_in_expected is True
+    assert selected_missing_fv.selection_unconfirmed is False
+
+    # 3c) 缺少选科依据的高二/三选考科缺行（即使同场其他科有分）→ 不推断未选，标待核对
+    unconfirmed_elective_fv = val.evaluate_fact_validity(
         None, has_other_actual_in_exam=True, grade=2, subject="物理"
     )
-    assert not_sel_fv.status == val.STATUS_NOT_SELECTED
-    assert not_sel_fv.counts_in_expected is False
+    assert unconfirmed_elective_fv.status == val.STATUS_UNIMPORTED
+    assert unconfirmed_elective_fv.selection_unconfirmed is True
+    cov_unconf = val.build_coverage_summary([zero_fv, unconfirmed_elective_fv], scope_label="物理")
+    assert cov_unconf["expected_status"] == val.EXPECTED_STATUS_NEEDS_CHECK
+    assert cov_unconf["expected_count"] is None
+    assert cov_unconf["not_selected_count"] == 0
+    assert cov_unconf["unimported_count"] == 1
+    assert "待核对" in (cov_unconf["expected_note"] or "")
 
-    # 4) 未导入（必修科无行，或同场无任何实考记录）→ 计入应考
+    # 4) 未导入（必修科无行）→ 计入应考
     unimp_fv = val.evaluate_fact_validity(
         None, has_other_actual_in_exam=True, grade=2, subject="数学"
     )
     assert unimp_fv.status == val.STATUS_UNIMPORTED
     assert unimp_fv.counts_in_expected is True
+    assert unimp_fv.selection_unconfirmed is False
 
     # 5) 统计豁免 → 不计入应考
     excl_fv = val.evaluate_fact_validity({"score": 90.0}, stats_excluded=True)
@@ -985,3 +1017,320 @@ def test_legacy_db_rows_without_event_id_or_full_date_compatible(
         params={**params, "metric": "subject:数学", "rank_min": 0, "rank_max": 5},
     ).json()
     assert [s["name"] for s in rr["students"]] == ["旧库甲"]
+
+
+# ────────────────────────── 7. PR #30 审核回归用例（四项逐一覆盖） ──────────────────────────
+
+
+def test_rank_frequency_mixed_name_old_name_and_event_key_deduplicated(
+    isolated_module_schema, client
+):
+    """审核意见 1（P1）：
+    - 唯一考试「十月试验」按名称、编号、混传 `十月试验,event:{id}` 均只计 1 场 1 次；
+    - 已归并旧名与根编号混传 `十月旧名,event:{id}` 与 `十月旧名,十月试验` 均只计 1 场 1 次；
+    - 同名异日两场「月考」传两个稳定键 `event:{e1},event:{e2}` 仍计 2 场 2 人次（去重 1 人）；
+    - 混传歧义名称 `月考,event:{e1}` 明确拒绝（422）。"""
+    db = SessionLocal()
+    try:
+        db.merge(Teacher(id=1, name="测试班主任", target_class_high1=6))
+        db.merge(HomeworkSetting(key="active_grade", value="1"))
+        ay = wm.AcademicYear(
+            name="2025-2026", start_date=date(2025, 9, 1), end_date=date(2026, 7, 15)
+        )
+        db.add(ay)
+        db.flush()
+        h6 = wm.AdministrativeClass(academic_year_id=ay.id, grade=1, class_num=6, label="高一6班")
+        db.add(h6)
+        db.flush()
+        stu = wm.WsStudentIdentity(data_domain="homeroom", display_name="测试甲")
+        db.add(stu)
+        db.flush()
+        db.add(
+            wm.Enrollment(
+                admin_class_id=h6.id, identity_id=stu.id, status="active", valid_from=date(2025, 9, 1)
+            )
+        )
+
+        # 唯一考试「十月试验」+ 已归并旧名「十月旧名」
+        ev_oct = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=1, exam_name="十月试验")
+        ev_old = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=1, exam_name="十月旧名")
+        # 同名异日两场「月考」
+        ev_m1 = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=1, exam_name="月考")
+        ev_m2 = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=1, exam_name="月考")
+        db.add_all([ev_oct, ev_old, ev_m1, ev_m2])
+        db.flush()
+        ev_old.merged_into_id = ev_oct.id
+
+        db.add_all(
+            [
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="十月试验",
+                    exam_date=date(2025, 10, 12), exam_event_id=ev_oct.id, class_ref_id=h6.id,
+                    identity_id=stu.id, subject="数学", score=92.0, grade_percentile=0.15, source="a1",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="月考",
+                    exam_date=date(2025, 11, 10), exam_event_id=ev_m1.id, class_ref_id=h6.id,
+                    identity_id=stu.id, subject="数学", score=90.0, grade_percentile=0.12, source="a1",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="月考",
+                    exam_date=date(2025, 12, 10), exam_event_id=ev_m2.id, class_ref_id=h6.id,
+                    identity_id=stu.id, subject="数学", score=94.0, grade_percentile=0.08, source="a1",
+                ),
+            ]
+        )
+        db.commit()
+        ay_id, h6_id, ev_oct_id, ev_m1_id, ev_m2_id = ay.id, h6.id, ev_oct.id, ev_m1.id, ev_m2.id
+    finally:
+        db.close()
+
+    def _rf(exam_names_csv: str):
+        return client.get(
+            f"{API}/homeroom/analysis/rank-frequency",
+            params={
+                "academic_year_id": ay_id,
+                "class_id": h6_id,
+                "metric": "subject:数学",
+                "exam_names": exam_names_csv,
+            },
+        )
+
+    # 单传名称 / 编号 / 混传名称+编号 / 混传已归并旧名+根编号 / 混传旧名+当前名 → 全为 1 场 1 次
+    for combo in (
+        "十月试验",
+        f"event:{ev_oct_id}",
+        f"十月试验,event:{ev_oct_id}",
+        f"十月旧名,event:{ev_oct_id}",
+        "十月旧名,十月试验",
+    ):
+        r = _rf(combo)
+        assert r.status_code == 200, (combo, r.text)
+        body = r.json()
+        assert len(body["exams"]) == 1, combo
+        assert body["students"][0]["counts"]["p0_20"] == 1, combo
+        assert body["students"][0]["total_count"] == 1, combo
+        assert body["coverage"]["actual_count"] == 1, combo
+        assert body["coverage"]["unit"] == "人次", combo
+        assert body["coverage"]["distinct_actual_count"] == 1, combo
+
+    # 同名异日两个稳定键仍统计为两场，累计 2 人次、去重 1 人
+    r_two = _rf(f"event:{ev_m1_id},event:{ev_m2_id}")
+    assert r_two.status_code == 200, r_two.text
+    two = r_two.json()
+    assert len(two["exams"]) == 2
+    assert two["students"][0]["counts"]["p0_20"] == 2
+    assert two["students"][0]["total_count"] == 2
+    assert two["coverage"]["unit"] == "人次"
+    assert two["coverage"]["expected_count"] == 2
+    assert two["coverage"]["actual_count"] == 2
+    assert two["coverage"]["distinct_actual_count"] == 1
+
+    # 歧义名称与编号混传仍明确拒绝（422）
+    r_amb = _rf(f"月考,event:{ev_m1_id}")
+    assert r_amb.status_code == 422
+
+    # 对话工具 get_rank_frequency 同步去重
+    db = SessionLocal()
+    try:
+        snap = chat_tools.resolve_scope_snapshot(
+            db, 1, "homeroom", academic_year_id=ay_id, class_id=h6_id
+        )
+        for combo in (f"十月试验,event:{ev_oct_id}", f"十月旧名,event:{ev_oct_id}"):
+            res = chat_tools.execute_session_tool(
+                db, snap, "get_rank_frequency", {"exam_names": combo, "metric": "subject:数学"}, teacher_id=1
+            )
+            assert len(res["exams"]) == 1 and res["students"][0]["total_count"] == 1
+    finally:
+        db.close()
+
+
+def test_whole_exam_coverage_aggregates_by_person_independent_of_subject_order(
+    isolated_module_schema, client
+):
+    """审核意见 2（P1）：
+    整场 coverage 按人汇总全科/总分有效事实，绝不拿首科冒充整场人数：
+    1. 无总分，语文缺考 + 数学 80 → 整场实考 1、全场缺考 0、部分缺考 1（数学单科有效 1、语文缺考 1）；
+    2. 调换缺考学科（语文 80 + 数学缺考）→ 整场 coverage 结果完全一致；
+    3. 全科缺考（语文缺考 + 数学缺考）→ 整场实考 0、全场缺考 1、部分缺考 0；
+    4. 总分缺失（主三门缺考，或主三门未导入）但单科实考 → 整场实考 1、全场缺考 0，单列部分缺考/部分缺项。"""
+    db = SessionLocal()
+    try:
+        db.merge(Teacher(id=1, name="测试班主任", target_class_high1=6))
+        db.merge(HomeworkSetting(key="active_grade", value="1"))
+        ay = wm.AcademicYear(
+            name="2025-2026", start_date=date(2025, 9, 1), end_date=date(2026, 7, 15)
+        )
+        db.add(ay)
+        db.flush()
+        h6 = wm.AdministrativeClass(academic_year_id=ay.id, grade=1, class_num=6, label="高一6班")
+        db.add(h6)
+        db.flush()
+        stu = wm.WsStudentIdentity(data_domain="homeroom", display_name="单人甲")
+        db.add(stu)
+        db.flush()
+        db.add(
+            wm.Enrollment(
+                admin_class_id=h6.id, identity_id=stu.id, status="active", valid_from=date(2025, 9, 1)
+            )
+        )
+
+        def _add_exam(name: str, day: date, rows):
+            ev = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=1, exam_name=name)
+            db.add(ev)
+            db.flush()
+            for subj, total_type, score in rows:
+                db.add(
+                    wm.ScoreFact(
+                        data_domain="homeroom", academic_year_id=ay.id, exam_name=name,
+                        exam_date=day, exam_event_id=ev.id, class_ref_id=h6.id,
+                        identity_id=stu.id, subject=subj, total_type=total_type,
+                        score=score, source="a1",
+                    )
+                )
+            return ev.id
+
+        # 场景 1：无总分，首科语文缺考、数学 80
+        ev1 = _add_exam("部分缺考A", date(2025, 10, 1), [("语文", None, None), ("数学", None, 80.0)])
+        # 场景 2：调换缺考科（语文 80、数学缺考）
+        ev2 = _add_exam("部分缺考B", date(2025, 10, 2), [("语文", None, 80.0), ("数学", None, None)])
+        # 场景 3：全缺考
+        ev3 = _add_exam("全缺考", date(2025, 10, 3), [("语文", None, None), ("数学", None, None)])
+        # 场景 4：总分缺考但单科实考
+        ev4 = _add_exam("总分缺考单科实考", date(2025, 10, 4), [("总分", "主三门", None), ("数学", None, 85.0)])
+        db.commit()
+        ay_id, h6_id = ay.id, h6.id
+    finally:
+        db.close()
+
+    params = {"academic_year_id": ay_id, "class_id": h6_id}
+
+    def _pair(ev_id: int):
+        sel = quote(f"event:{ev_id}")
+        s = client.get(f"{API}/homeroom/analysis/exams/{sel}/stats", params=params).json()
+        st = client.get(f"{API}/homeroom/analysis/exams/{sel}/students", params=params).json()
+        return s, st
+
+    # 场景 1 & 2：部分缺考且调换科目顺序后整场口径完全一致
+    s1, st1 = _pair(ev1)
+    s2, st2 = _pair(ev2)
+    for cov in (s1["coverage"], st1["coverage"], s2["coverage"], st2["coverage"]):
+        assert cov["scope_kind"] == "exam"
+        assert cov["expected_count"] == 1
+        assert cov["actual_count"] == 1
+        assert cov["absent_count"] == 0
+        assert cov["partial_absent_count"] == 1
+    # 单科覆盖各自精确
+    assert next(x for x in s1["subjects"] if x["subject"] == "语文")["coverage"]["absent_count"] == 1
+    assert next(x for x in s1["subjects"] if x["subject"] == "数学")["coverage"]["actual_count"] == 1
+
+    # 场景 3：全缺考
+    s3, st3 = _pair(ev3)
+    for cov in (s3["coverage"], st3["coverage"]):
+        assert cov["expected_count"] == 1
+        assert cov["actual_count"] == 0
+        assert cov["absent_count"] == 1
+        assert cov["partial_absent_count"] == 0
+
+    # 场景 4：主三门总分缺考但数学实考 85 → 整场实考 1、全场缺考 0、部分缺考 1
+    s4, st4 = _pair(ev4)
+    for cov in (s4["coverage"], st4["coverage"]):
+        assert cov["expected_count"] == 1
+        assert cov["actual_count"] == 1
+        assert cov["absent_count"] == 0
+        assert cov["partial_absent_count"] == 1
+    assert s4["totals"][0]["coverage"]["absent_count"] == 1
+
+
+def test_elective_missing_requires_evidence_otherwise_needs_check(
+    isolated_module_schema, client
+):
+    """审核意见 4（P2）：
+    高二/三选考科缺行时：
+    1. 无可靠选科名单或未选标记（即使同场语文有分）→ 不扣减应考分母，标 expected_status="needs_check"；
+    2. 传入可靠选科名单：已知未选者标 not_selected 并扣减应考数；已知已选但漏导者标 unimported 并计入应考数。"""
+    db = SessionLocal()
+    try:
+        db.merge(Teacher(id=1, name="高二班主任", target_class_high2=6))
+        db.merge(HomeworkSetting(key="active_grade", value="2"))
+        ay = wm.AcademicYear(
+            name="2025-2026", start_date=date(2025, 9, 1), end_date=date(2026, 7, 15)
+        )
+        db.add(ay)
+        db.flush()
+        h6 = wm.AdministrativeClass(academic_year_id=ay.id, grade=2, class_num=6, label="高二6班")
+        db.add(h6)
+        db.flush()
+        s1 = wm.WsStudentIdentity(data_domain="homeroom", display_name="选物理甲")
+        s2 = wm.WsStudentIdentity(data_domain="homeroom", display_name="选物理漏导乙")
+        s3 = wm.WsStudentIdentity(data_domain="homeroom", display_name="未选物理丙")
+        db.add_all([s1, s2, s3])
+        db.flush()
+        for s in (s1, s2, s3):
+            db.add(
+                wm.Enrollment(
+                    admin_class_id=h6.id, identity_id=s.id, status="active", valid_from=date(2025, 9, 1)
+                )
+            )
+        ev = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=2, exam_name="高二期中")
+        db.add(ev)
+        db.flush()
+        # 三人同场语文均有成绩；物理仅 s1 有成绩，s2（实际选物理但漏导）与 s3（未选物理）均无物理行
+        for s in (s1, s2, s3):
+            db.add(
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="高二期中",
+                    exam_date=date(2025, 11, 10), exam_event_id=ev.id, class_ref_id=h6.id,
+                    identity_id=s.id, subject="语文", score=88.0, grade_percentile=0.25, source="a1",
+                )
+            )
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom", academic_year_id=ay.id, exam_name="高二期中",
+                exam_date=date(2025, 11, 10), exam_event_id=ev.id, class_ref_id=h6.id,
+                identity_id=s1.id, subject="物理", score=86.0, grade_score=64.0, source="a1",
+            )
+        )
+        db.commit()
+        ay_id, h6_id, ev_id, s1_id, s2_id, s3_id = ay.id, h6.id, ev.id, s1.id, s2.id, s3.id
+    finally:
+        db.close()
+
+    # 1) API 缺选科名单时：物理单科标待核对，绝不凭语文有分推断 s2/s3 未选
+    st = client.get(
+        f"{API}/homeroom/analysis/exams/{quote(f'event:{ev_id}')}/stats",
+        params={"academic_year_id": ay_id, "class_id": h6_id},
+    ).json()
+    phy_cov = next(s for s in st["subjects"] if s["subject"] == "物理")["coverage"]
+    assert phy_cov["expected_status"] == "needs_check"
+    assert phy_cov["expected_count"] is None
+    assert phy_cov["not_selected_count"] == 0
+    assert phy_cov["unimported_count"] == 2
+    assert "待核对" in (phy_cov["expected_note"] or "")
+
+    # 2) 公共函数传入可靠选科名单（s1、s2 选物理；s3 未选物理）：
+    #    s3 确认未选扣减分母，s2 已选漏导记 unimported 并留在应考分母中（应考 2、实考 1、未导入 1、已确认未选 1）
+    db = SessionLocal()
+    try:
+        ctx = resolve_workspace_context(
+            db, 1, "homeroom", {"academic_year_id": ay_id, "class_id": h6_id}
+        )
+        avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            f"event:{ev_id}",
+            subject="物理",
+            selected_person_ids={s1_id, s2_id},
+        )
+        assert avail.by_person[s1_id].status == val.STATUS_VALID
+        assert avail.by_person[s2_id].status == val.STATUS_UNIMPORTED
+        assert avail.by_person[s2_id].counts_in_expected is True
+        assert avail.by_person[s3_id].status == val.STATUS_NOT_SELECTED
+        assert avail.by_person[s3_id].counts_in_expected is False
+        assert avail.coverage["expected_status"] == val.EXPECTED_STATUS_CONFIRMED
+        assert avail.coverage["expected_count"] == 2
+        assert avail.coverage["actual_count"] == 1
+        assert avail.coverage["unimported_count"] == 1
+        assert avail.coverage["not_selected_count"] == 1
+    finally:
+        db.close()

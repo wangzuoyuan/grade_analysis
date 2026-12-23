@@ -31,18 +31,24 @@ class AnalysisMetadata(Metadata):
 class ScoreCoverage(BaseModel):
     """A1 统一实考/缺考/覆盖数与排除原因摘要（保留原始来源值，读取期统一分母）。"""
 
+    scope_kind: Optional[str] = None  # exam | metric | multi_exam
+    scope_label: Optional[str] = None
+    unit: str = "人"  # 单场为「人」，多场累计（如排名频次）为「人次」
     expected_count: Optional[int] = None
     expected_status: str = "confirmed"  # confirmed | needs_check
     expected_note: Optional[str] = None
     actual_count: int = 0
     real_zero_count: int = 0
     absent_count: int = 0
+    partial_absent_count: int = 0
+    partial_unimported_count: int = 0
     not_selected_count: int = 0
     unimported_count: int = 0
     stats_excluded_count: int = 0
     invalid_score_count: int = 0
     metric_missing_count: int = 0
     masked_residual_count: int = 0
+    distinct_actual_count: Optional[int] = None
     excluded_reasons: Dict[str, int] = Field(default_factory=dict)
     other_grade_excluded_count: int = 0
     taught_total_count: Optional[int] = None

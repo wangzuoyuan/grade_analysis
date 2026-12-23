@@ -169,3 +169,76 @@ def canonical_selector(db, selector):
             raise InvalidScopeParam("无效考试标识")
         return f"event:{root}"
     return selector
+
+
+def resolve_stable_exam_key(db, ctx, selector, *, class_ids=None):
+    """在当前授权范围内把任意考试选择器（事件编号、旧名、当前名称、legacy 键）
+    解析为稳定的规范根键，用于多场去重与统一查询：
+
+    - `event:<id>` → `event:<canonical_root_id>`；
+    - `legacy:<name>|<date>` → 原样返回；
+    - 普通名称（含当前根事件名与已归并旧名）→ 仅在当前域、学年与授权班级可见的
+      ScoreFact 内查找：
+      * 命中多个不同规范根事件（同名异日）或同时命中事件与独立无事件旧行 →
+        抛 InvalidScopeParam 拒绝歧义；
+      * 命中唯一规范根事件 → 返回 `event:<root_id>`；
+      * 未命中事件但命中唯一 legacy 键 → 返回 `legacy:<name>|<date>`；
+      * 其余（本班无行空态或无事件多日旧行）→ 原样返回，绝不泄露未授权班级事件。"""
+    if not selector:
+        return selector
+    if selector.startswith("event:"):
+        return canonical_selector(db, selector)
+    if selector.startswith("legacy:"):
+        return selector
+
+    scope_class_ids = list(class_ids) if class_ids is not None else list(ctx.class_ids)
+    if not scope_class_ids:
+        return selector
+
+    roots = canonical_map(db, ctx.academic_year_id)
+    named_eids = [
+        row[0]
+        for row in db.query(WorkspaceExamEvent.id)
+        .filter_by(academic_year_id=ctx.academic_year_id, exam_name=selector)
+        .all()
+    ]
+    named_roots = {roots[eid] for eid in named_eids if eid in roots}
+    expanded_eids = [eid for eid, root in roots.items() if root in named_roots]
+
+    query = db.query(ScoreFact).filter(
+        ScoreFact.data_domain == ctx.mode,
+        ScoreFact.academic_year_id == ctx.academic_year_id,
+        ScoreFact.class_ref_id.in_(scope_class_ids),
+    )
+    if ctx.mode == "teaching":
+        query = query.filter(
+            ScoreFact.subject == ctx.subject,
+            ScoreFact.total_type.is_(None),
+        )
+    if expanded_eids:
+        query = query.filter(
+            or_(ScoreFact.exam_name == selector, ScoreFact.exam_event_id.in_(expanded_eids))
+        )
+    else:
+        query = query.filter(ScoreFact.exam_name == selector)
+
+    facts = query.all()
+    if not facts:
+        return selector
+
+    event_keys = set()
+    legacy_keys = set()
+    for fact in facts:
+        key = fact_key(db, fact, roots)
+        if key.startswith("event:"):
+            event_keys.add(key)
+        else:
+            legacy_keys.add(key)
+
+    if len(event_keys) > 1 or (len(event_keys) == 1 and legacy_keys):
+        raise InvalidScopeParam("同名考试对应多场记录，请按日期和考试标识选择")
+    if len(event_keys) == 1:
+        return next(iter(event_keys))
+    if len(legacy_keys) == 1:
+        return next(iter(legacy_keys))
+    return selector

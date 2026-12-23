@@ -97,6 +97,62 @@ test('formatCoverageLine：正常展示实考/0分/缺考/残留屏蔽，待核�
   assert.match(needsCheck, /未标年级物理班/)
 })
 
+test('formatCoverageLine：多场频次累计使用「人次」并展示去重人数；单场整场区分全场缺考与部分缺考', () => {
+  // 审核意见 3（P2）：1 名学生参加 2 场不同考试 → 必须显示「2 人次」与「去重实考 1 人」，不得写成「实考 2 人」
+  const multiExam = scoreExportMod.formatCoverageLine({
+    scope_kind: 'multi_exam',
+    scope_label: '数学',
+    unit: '人次',
+    expected_count: 2,
+    expected_status: 'confirmed',
+    expected_note: null,
+    actual_count: 2,
+    real_zero_count: 0,
+    absent_count: 0,
+    not_selected_count: 0,
+    unimported_count: 0,
+    stats_excluded_count: 0,
+    invalid_score_count: 0,
+    metric_missing_count: 0,
+    masked_residual_count: 0,
+    distinct_actual_count: 1,
+    excluded_reasons: {},
+    other_grade_excluded_count: 0,
+    taught_total_count: null,
+  })
+  assert.match(multiExam, /多场累计（数学 · 按人次）/)
+  assert.match(multiExam, /应考 2 人次/)
+  assert.match(multiExam, /实考 2 人次/)
+  assert.match(multiExam, /去重实考 1 人/)
+  assert.doesNotMatch(multiExam, /实考 2 人(?!次)/)
+
+  // 审核意见 2（P1）：单场整场按人汇总区分全场缺考与部分缺考
+  const wholeExamPartial = scoreExportMod.formatCoverageLine({
+    scope_kind: 'exam',
+    scope_label: '整场（按人汇总）',
+    unit: '人',
+    expected_count: 1,
+    expected_status: 'confirmed',
+    expected_note: null,
+    actual_count: 1,
+    real_zero_count: 0,
+    absent_count: 0,
+    partial_absent_count: 1,
+    partial_unimported_count: 0,
+    not_selected_count: 0,
+    unimported_count: 0,
+    stats_excluded_count: 0,
+    invalid_score_count: 0,
+    metric_missing_count: 0,
+    masked_residual_count: 0,
+    excluded_reasons: { partial_absent: 1 },
+    other_grade_excluded_count: 0,
+    taught_total_count: null,
+  })
+  assert.match(wholeExamPartial, /整场（按人汇总）/)
+  assert.match(wholeExamPartial, /应考 1 人 · 实考 1 人 · 全场缺考 0 人 · 部分缺考 1 人/)
+})
+
 test('buildHomeroomStudentsCsv：保留真实 0 分，缺考与负分导出为空且防御性屏蔽残留百分位/名次', () => {
   const csv = scoreExportMod.buildHomeroomStudentsCsv(
     [
@@ -182,6 +238,7 @@ test('A1 UI 接线契约：班主任/教学成绩页接入覆盖摘要、待核�
   assert.match(homeroomSrc, /buildHomeroomStudentsCsv/)
   assert.match(homeroomSrc, /导出明细/)
   assert.match(homeroomSrc, /formatCoverageLine/)
+  assert.match(homeroomSrc, /scope_kind: 'multi_exam'[\s\S]*?unit: '人次'/)
   assert.match(homeroomSrc, /应考待核对/)
   assert.doesNotMatch(homeroomSrc, /\?\? 0/)
 

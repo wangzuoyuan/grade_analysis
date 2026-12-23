@@ -416,6 +416,8 @@ def homeroom_exam_stats(
 
     subjects = []
     totals = []
+    subject_avails = {}
+    total_avails = {}
     small_sample = False
     xueji_map = _xueji_map(db, member_ids)
     for subject in defs.order_subjects(by_subject):
@@ -428,6 +430,7 @@ def homeroom_exam_stats(
             scope=scope,
             xueji_map=xueji_map,
         )
+        subject_avails[subject] = avail
         valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
         if len(valid) < 5:
             small_sample = True
@@ -443,7 +446,6 @@ def homeroom_exam_stats(
                 coverage=ScoreCoverage(**avail.coverage),
             )
         )
-    main3_coverage = None
     for total_type in defs.order_totals(by_total, exam_grade):
         avail = val.evaluate_exam_availability(
             db,
@@ -454,6 +456,7 @@ def homeroom_exam_stats(
             scope=scope,
             xueji_map=xueji_map,
         )
+        total_avails[total_type] = avail
         valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
         if len(valid) < 5:
             small_sample = True
@@ -463,8 +466,6 @@ def homeroom_exam_stats(
             if fv.is_valid and fv.year_rank is not None
         ]
         cov_model = ScoreCoverage(**avail.coverage)
-        if total_type == "主三门":
-            main3_coverage = cov_model
         totals.append(
             HomeroomTotalStat(
                 total_type=total_type,
@@ -477,14 +478,8 @@ def homeroom_exam_stats(
                 coverage=cov_model,
             )
         )
-    overall_coverage = main3_coverage or (
-        totals[0].coverage if totals else (subjects[0].coverage if subjects else ScoreCoverage(
-            **val.build_coverage_summary(
-                (val.evaluate_fact_validity(None, grade=scope.exam_grade) for _ in member_ids),
-                expected_status=scope.expected_status,
-                expected_note=scope.expected_note,
-            )
-        ))
+    overall_coverage = ScoreCoverage(
+        **val.build_exam_overall_coverage(scope, member_ids, subject_avails, total_avails)
     )
     return HomeroomExamStatsResponse(
         metadata=_analysis_metadata(
@@ -752,19 +747,10 @@ def homeroom_exam_students(
         )
         students.append(entry)
 
-    # 覆盖摘要：汇总本场各科/总分中残留值屏蔽数，人数口径优先主三门或首科
-    base_cov = (
-        total_avails["主三门"].coverage
-        if "主三门" in total_avails
-        else next(iter(total_avails.values())).coverage
-        if total_avails
-        else next(iter(subject_avails.values())).coverage
+    # 整场覆盖摘要：按人汇总全科/总分有效事实（与科目列顺序无关，至少一科实考者不计全场缺考）
+    summary_cov = val.build_exam_overall_coverage(
+        scope, member_ids, subject_avails, total_avails
     )
-    total_masked = sum(
-        a.coverage.get("masked_residual_count", 0)
-        for a in [*subject_avails.values(), *total_avails.values()]
-    )
-    summary_cov = {**base_cov, "masked_residual_count": total_masked}
 
     return HomeroomExamStudentsResponse(
         metadata=_analysis_metadata(
@@ -847,10 +833,15 @@ def homeroom_rank_frequency(
     exam_rows = []
     rank_keys = set()
     coverages = []
+    distinct_valid_pids = set()
     from app.api import exam_events as events
 
+    # 先在当前授权范围内把唯一当前名、已归并旧名与 event:<id> 解析到同一稳定根键再去重，
+    # 同名异日等歧义名称由 resolve_stable_exam_key 立即拒绝。
     canonical_selected = list(
-        dict.fromkeys(events.canonical_selector(db, name) for name in selected_names)
+        dict.fromkeys(
+            events.resolve_stable_exam_key(db, ctx, name) for name in selected_names
+        )
     )
     for exam_name in canonical_selected:
         if not _exam_exists_for_homeroom(db, ctx, exam_name):
@@ -879,6 +870,7 @@ def homeroom_rank_frequency(
         for pid, fv in avail.by_person.items():
             if not fv.is_valid:
                 continue  # A1：缺考/非法原始分残留值绝不进频次分箱
+            distinct_valid_pids.add(pid)
             key = None
             if meta["kind"] == "total_rank":
                 key = _rank_bin(fv.year_rank)
@@ -933,7 +925,13 @@ def homeroom_rank_frequency(
             "总分按名次每40名一档统计——学籍=1（闵中学籍）取学籍排名、"
             "学籍非1只取年级排名、学籍未采集取学籍排名；缺考及名次缺失不计数。"
         ),
-        coverage=ScoreCoverage(**val.merge_coverage_summaries(coverages)),
+        coverage=ScoreCoverage(
+            **val.merge_coverage_summaries(
+                coverages,
+                distinct_actual_count=len(distinct_valid_pids),
+                scope_label=meta["label"],
+            )
+        ),
     )
 
 

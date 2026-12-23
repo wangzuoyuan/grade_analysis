@@ -40,28 +40,61 @@ function serializeCsv(header: string[], rows: Array<Array<string | number | null
   return [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')
 }
 
-/** 将后端 ScoreCoverage 格式化为单行紧凑口径摘要；无覆盖数据时返回 null。 */
+/** 将后端 ScoreCoverage 格式化为单行紧凑口径摘要；无覆盖数据时返回 null。
+ *
+ * - 单场整场按人汇总（scope_kind="exam"）：使用「人」，区分全场缺考与部分缺考/部分缺项；
+ * - 单场单指标（scope_kind="metric"）：使用「人」，指明所选科目/总分口径；
+ * - 多场累计（scope_kind="multi_exam" 或 unit="人次"）：使用「人次」并可附去重实考人数。 */
 export function formatCoverageLine(coverage: ScoreCoverage | null | undefined): string | null {
   if (!coverage) return null
+  const isMultiExam = coverage.scope_kind === 'multi_exam' || coverage.unit === '人次'
+  const isWholeExam = coverage.scope_kind === 'exam'
+  const unit = isMultiExam ? '人次' : (coverage.unit || '人')
   const parts: string[] = []
+
   if (coverage.expected_status === 'needs_check' || coverage.expected_count == null) {
     parts.push('应考待核对')
   } else {
-    parts.push(`应考 ${String(coverage.expected_count)} 人`)
+    parts.push(`应考 ${String(coverage.expected_count)} ${unit}`)
   }
-  const zeroPart = coverage.real_zero_count > 0 ? `（含 0 分 ${String(coverage.real_zero_count)} 人）` : ''
-  parts.push(`实考 ${String(coverage.actual_count)} 人${zeroPart}`)
-  parts.push(`缺考 ${String(coverage.absent_count)} 人`)
-  if (coverage.not_selected_count > 0) parts.push(`未选 ${String(coverage.not_selected_count)} 人`)
-  if (coverage.unimported_count > 0) parts.push(`未导入 ${String(coverage.unimported_count)} 人`)
-  if (coverage.stats_excluded_count > 0) parts.push(`统计豁免 ${String(coverage.stats_excluded_count)} 人`)
-  if (coverage.invalid_score_count > 0) parts.push(`无效原始分 ${String(coverage.invalid_score_count)} 人`)
-  if (coverage.metric_missing_count > 0) parts.push(`指标缺失 ${String(coverage.metric_missing_count)} 人`)
+
+  const zeroPart = coverage.real_zero_count > 0 ? `（含 0 分 ${String(coverage.real_zero_count)} ${unit}）` : ''
+  parts.push(`实考 ${String(coverage.actual_count)} ${unit}${zeroPart}`)
+
+  if (isWholeExam) {
+    parts.push(`全场缺考 ${String(coverage.absent_count)} ${unit}`)
+    if ((coverage.partial_absent_count ?? 0) > 0) {
+      parts.push(`部分缺考 ${String(coverage.partial_absent_count)} ${unit}`)
+    }
+    if ((coverage.partial_unimported_count ?? 0) > 0) {
+      parts.push(`部分缺项/未导入 ${String(coverage.partial_unimported_count)} ${unit}`)
+    }
+  } else {
+    parts.push(`缺考 ${String(coverage.absent_count)} ${unit}`)
+  }
+
+  if (coverage.not_selected_count > 0) parts.push(`已确认未选 ${String(coverage.not_selected_count)} ${unit}`)
+  if (coverage.unimported_count > 0) parts.push(`未导入 ${String(coverage.unimported_count)} ${unit}`)
+  if (coverage.stats_excluded_count > 0) parts.push(`统计豁免 ${String(coverage.stats_excluded_count)} ${unit}`)
+  if (coverage.invalid_score_count > 0) parts.push(`无效原始分 ${String(coverage.invalid_score_count)} ${unit}`)
+  if (coverage.metric_missing_count > 0) parts.push(`指标缺失 ${String(coverage.metric_missing_count)} ${unit}`)
   if (coverage.masked_residual_count > 0) parts.push(`已屏蔽残留指标 ${String(coverage.masked_residual_count)} 条`)
+  if (isMultiExam && coverage.distinct_actual_count != null) {
+    parts.push(`去重实考 ${String(coverage.distinct_actual_count)} 人`)
+  }
   if (coverage.other_grade_excluded_count > 0 && coverage.taught_total_count != null) {
     parts.push(`任教 ${String(coverage.taught_total_count)} 人（已排除其他年级 ${String(coverage.other_grade_excluded_count)} 人）`)
   }
-  const summary = parts.join(' · ')
+
+  let prefix = ''
+  if (isMultiExam) {
+    prefix = coverage.scope_label ? `多场累计（${coverage.scope_label} · 按人次）：` : '多场累计（按人次）：'
+  } else if (isWholeExam) {
+    prefix = `${coverage.scope_label || '整场（按人汇总）'}：`
+  } else if (coverage.scope_label) {
+    prefix = `${coverage.scope_label}：`
+  }
+  const summary = `${prefix}${parts.join(' · ')}`
   return coverage.expected_note ? `${summary}（${coverage.expected_note}）` : summary
 }
 
