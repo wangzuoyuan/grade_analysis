@@ -49,7 +49,7 @@ test('平行班汇总紧随本组成绩，实验班汇总紧随实验班，合�
   assert.match(rows[0], /平行班/)
   assert.match(rows[1], /本班/)
   assert.match(rows[2], /rowspan="3"[^>]*>平行班汇总/)
-  assert.match(rows[2], /colspan="2"[^>]*>平均/i)
+  assert.match(rows[2], /colspan="2"[^>]*>各班均分的平均/i, '缺实考人数时明确标「各班均分的平均」，不标年级均分')
   assert.match(rows[2], />70<\/td>/, '平均值来自本组两班')
   assert.match(rows[3], />80<\/td>/, '最高值来自本组')
   assert.match(rows[4], />60<\/td>/, '最低值来自本组')
@@ -73,14 +73,14 @@ test('平行班汇总紧随本组成绩，实验班汇总紧随实验班，合�
   assert.match(body, /stickyCol/, '冻结格带不透明背景类')
 })
 
-test('2026-10-23 汇总口径：0 = 该班无人选，平均/最高/最低只统计非零班（与学校汇总行一致）', () => {
-  // 复现真实场景：平行班部分班选科列为 0（无人选）。学校表汇总排除 0 班；
-  // 修复前 0 被当真实分计入除数（平均被拉低）且 最低 恒为 0。
-  const makeRow = (class_num, chinese, physics) => ({
+test('Issue #5 汇总口径：有效 0 分班不被丢弃，仅缺值（null）或实考 0 人班排除；有实考人数时按实考加权', () => {
+  // 1. 缺人数场景：0 分班不被丢弃，(60+0+80)/3 = 46.67，明确标「各班均分的平均」
+  const makeRow = (class_num, chinese, physics, counts = {}) => ({
     class_num, class_type: '平行班', teacher_name: '合成教师',
-    subjects: { '语文': chinese, '物理_原始': physics, '物理_等级': physics, '化学_原始': 0 },
+    subjects: { '语文': chinese, '物理_原始': physics, '物理_等级': physics, '化学_原始': null },
     totals: { '3+3': { '均分': physics } },
     total_ranks: { '3+3': 1 },
+    ...counts,
   })
   const markup = renderToStaticMarkup(React.createElement(scope.ClassAveragesTable, { data: {
     exam_name: '合成汇总口径测评', current_class_num: 1,
@@ -90,20 +90,30 @@ test('2026-10-23 汇总口径：0 = 该班无人选，平均/最高/最低只统
   const body = markup.match(/<tbody>([\s\S]*?)<\/tbody>/)[1]
   const rows = [...body.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map(match => match[1])
   assert.equal(rows.length, 6, '3 数据行 + 3 汇总行')
-  assert.match(rows[3], /colspan="2"[^>]*>平均/i)
-  // 物理/3+3：非零两班 60、80 → 平均 70（修复前 (60+0+80)/3=46.7）
-  assert.match(rows[3], />70<\/td>/, '平均只除以非零班数')
-  // 语文三班全有 → 平均 90（全有值科目不受影响）
+  assert.match(rows[3], /colspan="2"[^>]*>各班均分的平均/i)
+  assert.match(rows[3], />46\.7<\/td>/, '有效 0 分班不被丢弃：(60+0+80)/3=46.67')
   assert.match(rows[3], />90<\/td>/, '全有值列照常平均')
-  assert.match(rows[4], />80<\/td>/, '最高为非零最高')
-  // 最低 60（修复前 Math.min 含 0 恒为 0）
-  assert.match(rows[5], />60<\/td>/, '最低排除 0 班')
-  assert.doesNotMatch(rows[5], />0<\/td>/, '最低不得再显示 0')
-  // 全组皆 0 的列（无班选）汇总显示 —
+  assert.match(rows[4], />80<\/td>/, '最高为 80')
+  assert.match(rows[5], />0<\/td>/, '有效 0 分班进入最低')
   for (const idx of [3, 4, 5]) {
     const cells = [...rows[idx].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(match => match[1])
-    assert.ok(cells.includes('—'), `第 ${idx} 行全零列应显示 —`)
+    assert.ok(cells.includes('—'), `第 ${idx} 行全空列（化学_原始=null）应显示 —`)
   }
+
+  // 2. 含同科实考人数场景：10 人均分 90 + 40 人均分 70 = 74，实考 0 人班排除
+  const weightedMarkup = renderToStaticMarkup(React.createElement(scope.ClassAveragesTable, { data: {
+    exam_name: '合成加权测评', current_class_num: 1,
+    subjects: ['语文'], total_types: ['3+3'],
+    rows: [
+      makeRow(1, 90, 90, { subject_counts: { '语文': 10 }, total_counts: { '3+3': 10 } }),
+      makeRow(2, 70, 70, { subject_counts: { '语文': 40 }, total_counts: { '3+3': 40 } }),
+      makeRow(3, 0, 0, { subject_counts: { '语文': 0 }, total_counts: { '3+3': 0 } }),
+    ],
+  } }))
+  const wBody = weightedMarkup.match(/<tbody>([\s\S]*?)<\/tbody>/)[1]
+  const wRows = [...wBody.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map(match => match[1])
+  assert.match(wRows[3], /colspan="2"[^>]*>加权平均/i)
+  assert.match(wRows[3], />74<\/td>/, '10 人 90 分 + 40 人 70 分加权 = 74（实考 0 人班不拉低）')
 })
 
 test('2026-10-22 明细表尺寸：限高容器+粘性表头+冻结学号/姓名列+3+3口径脚注', () => {

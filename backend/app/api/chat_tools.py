@@ -1479,45 +1479,13 @@ def _tool_get_class_comparison(db, snapshot: dict, args: dict) -> dict:
     exam_name, resolved, err = _resolve_exam_name(db, snapshot, args, year_id)
     if err:
         return err
-    from app.api.analysis import (
-        _avg,
-        _class_labels,
-        _exam_exists_for_teaching,
-        _exam_member_ids,
-        _teaching_member_rows,
-    )
-    from app.api.analysis_schemas import ClassCompareEntry, ClassCompareResponse
-    from app.core.errors import ResourceOutOfScope
+    from app.api.analysis import _build_teaching_class_compare
 
     ctx = _teaching_ctx_for_year(db, snapshot, year_id)
     class_ids = list(ctx.class_ids)
-    if not _exam_exists_for_teaching(db, ctx.academic_year_id, exam_name):
-        raise ResourceOutOfScope(
-            "exam not found in teaching domain", details={"exam_name": exam_name}
-        )
-    # F08 考试维度成员口径：与端点一致按考试时点名册解析
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    labels = _class_labels(db, class_ids)
-    classes = []
-    small_sample = False
-    for tc_id in class_ids:
-        rows = _teaching_member_rows(
-            db, ctx, [tc_id], ctx.subject, exam_name, member_ids
-        )
-        valid = [score for _, score, _, _, _ in rows if score is not None]
-        if len(valid) < 5:
-            small_sample = True
-        classes.append(
-            ClassCompareEntry(
-                teaching_class_id=tc_id,
-                class_label=labels.get(tc_id, ""),
-                member_count=len(valid),
-                subject_avg=_avg(valid),
-                score_basis="raw",
-                source="estimated",
-            )
-        )
-    data = _dump(ClassCompareResponse(classes=classes, small_sample=small_sample))
+    data = _dump(
+        _build_teaching_class_compare(db, ctx, class_ids, ctx.subject, exam_name)
+    )
     if resolved:
         data["exam_resolved"] = resolved
     return data

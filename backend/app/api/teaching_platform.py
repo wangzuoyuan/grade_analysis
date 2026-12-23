@@ -260,10 +260,10 @@ def plan(db, s, mapping, ctx=None):
             tc=db.query(TeachingClass).filter_by(academic_year_id=s["academic_year_id"],subject=s["subject"],label=c["class_label"]).first() if c["class_kind"]=="teaching" else None
             if tc and tc.grade!=s["grade"] and not (tc.grade is None and (tc.id==s.get("teaching_class_id") or tc.id in set(assignments.values()))):
                 tc=None
-            wanted[key]={"class_kind":c["class_kind"],"class_label":c["class_label"],"class_type":c["class_type"],"teacher_name":c["teacher_name"],"managed_class_id":tc.id if tc else None}
+            wanted[key]={"class_kind":c["class_kind"],"class_label":c["class_label"],"class_type":c["class_type"],"teacher_name":c["teacher_name"],"managed_class_id":tc.id if tc else None,**({"paper_type":c["paper_type"]} if c.get("paper_type") else {})}
             roster_changes.append({"action":"add","class_kind":c["class_kind"],"class_label":c["class_label"]})
         else:
-            wanted[key]={**wanted[key],**{k:c[k] for k in ("class_type","teacher_name") if c[k] is not None}}
+            wanted[key]={**wanted[key],**{k:c[k] for k in ("class_type","teacher_name","paper_type") if c.get(k) is not None}}
     if exam and exam.class_snapshot and roster_changes:
         change={"entity":s["exam_name"],"field":"class_snapshot","existing":exam.class_snapshot,"incoming":list(wanted.values())}
         changes.append(change)
@@ -544,6 +544,7 @@ def students(exam_id:int,teaching_class_id:int|None=None,db:Session=Depends(get_
 
 
 def comparison(db,exam,ctx):
+    from app.analysis import class_compare_stats as ccs
     from app.db.models import Teacher
     quality={r.class_kind+":"+r.class_label:r for r in db.query(TeachingClassQuality).filter_by(exam_id=exam.id)}
     samples=student_rows(db,exam,ctx)
@@ -552,56 +553,275 @@ def comparison(db,exam,ctx):
     # 任课教师与当前教师同名判定（单人系统，同名风险可忽略）。
     _teacher=db.get(Teacher,ctx.teacher_id)
     _teacher_name=_teacher.name if _teacher else None
+    # 估算样本按班统计考试当日应考名册人数，并检测跨班同人重叠。
+    managed_ids=sorted({c["managed_class_id"] for c in exam.class_snapshot if c.get("managed_class_id")})
+    expected_by_managed={
+        cid: len(q.members_at(db, "teaching", [cid], exam.exam_date))
+        for cid in managed_ids
+    }
+    sample_persons_by_class={}
+    for r in samples:
+        if r["score"] is not None and r["class_id"] is not None:
+            sample_persons_by_class.setdefault(r["class_id"], set()).add(r["person_id"])
     classes=[]
     for c in exam.class_snapshot:
         row=quality.get(class_key(c))
         metrics=row.metrics if row else {}
-        sample=[r for r in samples if r["class_id"]==c.get("managed_class_id") and r["score"] is not None]
-        estimated=sum(r["score"] for r in sample)/len(sample) if sample else None
-        is_managed=bool(c.get("managed_class_id")) or (
+        managed_id=c.get("managed_class_id")
+        all_class_samples=[r for r in samples if managed_id is not None and r["class_id"]==managed_id]
+        sample=[r for r in all_class_samples if r["score"] is not None]
+        sample_stats=None
+        estimated=None
+        if sample:
+            sample_stats=ccs.compute_distribution_stats([r["score"] for r in sample])
+            sample_stats["missing_count"]=len(all_class_samples)-len(sample)
+            sample_stats["expected_count"]=expected_by_managed.get(managed_id)
+            estimated=sample_stats["avg"]
+        source="official" if row else "estimated" if sample else "unavailable"
+        actual_count=metrics.get("actual_count") if row else (len(sample) if sample else None)
+        expected_count=metrics.get("expected_count") if row else (expected_by_managed.get(managed_id) if managed_id is not None else None)
+        paper_type=metrics.get("paper_type") or c.get("paper_type")
+        full_score=metrics.get("full_score")
+        is_managed=bool(managed_id) or (
             _teacher_name is not None and c.get("teacher_name")==_teacher_name)
-        classes.append({**c,"id":class_key(c),"metrics":metrics,"source":"official" if row else "estimated" if sample else "unavailable",
-            "raw_avg":metrics.get("raw_avg") if row else estimated,"grade_avg":metrics.get("grade_avg"),
-            "sample_count":len(sample),"provenance":row.source if row else None,"is_managed":is_managed})
-    overall={"raw":None,"grade":None}
-    warnings=[]
-    keys={c["id"] for c in classes}
-    official=[c for c in classes if c["source"]=="official"]
-    for basis in overall:
+        classes.append({
+            **c,
+            "id":class_key(c),
+            "metrics":metrics,
+            "source":source,
+            "raw_avg":metrics.get("raw_avg") if row else estimated,
+            "grade_avg":metrics.get("grade_avg") if row else None,
+            "actual_count":actual_count,
+            "expected_count":expected_count,
+            "paper_type":paper_type,
+            "full_score":full_score,
+            "small_sample":bool(actual_count is not None and 0 < actual_count < ccs.SMALL_SAMPLE_THRESHOLD),
+            "sample_stats":sample_stats if source=="estimated" else None,
+            "sample_count":len(sample),
+            "provenance":row.source if row else None,
+            "is_managed":is_managed,
+            "raw_rank":None,
+            "grade_rank":None,
+            "raw_diff":None,
+            "grade_diff":None,
+            "raw_rank_source":None,
+            "grade_rank_source":None,
+        })
+
+    def _ref_input(c, basis):
         field="raw_avg" if basis=="raw" else "grade_avg"
+        return {
+            "id":c["id"],
+            "class_label":c["class_label"],
+            "value":c.get(field),
+            "actual_count":c.get("actual_count"),
+            "source":c["source"],
+            "class_kind":c["class_kind"],
+            "class_type":c.get("class_type"),
+            "paper_type":c.get("paper_type"),
+            "bands":(c.get("metrics") or {}).get("bands") or [],
+        }
+
+    def _estimated_overlap(group_classes):
+        seen=set()
+        for c in group_classes:
+            cid=c.get("managed_class_id")
+            if cid is None:
+                continue
+            pids=sample_persons_by_class.get(cid, set())
+            if seen & pids:
+                return True
+            seen |= pids
+        return False
+
+    # 1. 按 (class_kind, source, class_type, paper_type) 分开计算组内排名（同分同名次），
+    # 实考 0 人班不参与排名；有效 0 分班（actual_count > 0 且均分 0）不被丢弃。
+    for basis in ("raw", "grade"):
         if basis=="grade" and exam.grade==1:
             continue
-        matches=[a for a in exam.aggregates if a.get("coverage_verified") and set(a["coverage"])==keys and a["metrics"].get(field) is not None]
-        values={a["metrics"][field] for a in matches}
-        if len(values)>1:
-            warnings.append(f"同范围官方{('原始' if basis=='raw' else '等级')}均分汇总行不一致，总体与均差暂不可用")
-        elif len(values)==1 and len({c["class_kind"] for c in classes})==1:
-            overall[basis]={"value":next(iter(values)),"source":"official","method":"matching_aggregate","class_keys":sorted(keys)}
-        elif classes and len(official)==len(classes) and {c["class_kind"] for c in classes}=={"administrative"}:
-            valid=all(c.get(field) is not None and c["metrics"].get("actual_count") is not None for c in classes)
-            if basis=="grade":
-                valid=valid and all(all(b.get("count") is not None for b in c["metrics"].get("bands",[])) and sum(b.get("count",0) for b in c["metrics"].get("bands",[]))==c["metrics"]["actual_count"] for c in classes)
-            count=sum(c["metrics"].get("actual_count") or 0 for c in classes)
-            if valid and count:
-                overall[basis]={"value":sum(c[field]*c["metrics"]["actual_count"] for c in classes)/count,
-                    "source":"official","method":"weighted_classes","class_keys":sorted(keys)}
-        for source in ("official","estimated"):
-            rows=sorted([c for c in classes if c["source"]==source and c.get(field) is not None],key=lambda c:-c[field])
-            prev=None
-            rank=0
-            for i,c in enumerate(rows,1):
-                if c[field]!=prev:
-                    rank=i
-                c[basis+"_rank"]=rank
-                prev=c[field]
-                c[basis+"_diff"]=c[field]-overall[basis]["value"] if overall[basis] and source==overall[basis]["source"] else None
-    if classes and overall["raw"] is None:
-        warnings.append("总体均分不可合并：班级覆盖、来源或教学班与行政班的人群互斥性未明确；均差显示 —")
+        field="raw_avg" if basis=="raw" else "grade_avg"
+        rank_buckets={}
+        for c in classes:
+            if c["source"]=="unavailable":
+                continue
+            bucket_key=(c["class_kind"], c["source"], c.get("class_type") or "", c.get("paper_type") or "")
+            rank_buckets.setdefault(bucket_key, []).append(c)
+        for bucket in rank_buckets.values():
+            ranks=ccs.min_ranks_for_classes([(c["id"], c.get(field), c.get("actual_count")) for c in bucket])
+            for c in bucket:
+                c[basis+"_rank"]=ranks.get(c["id"])
+                if c[basis+"_rank"] is not None:
+                    c[basis+"_rank_source"]=(
+                        "computed_within_group" if c["source"]=="official" else "computed_sample_only"
+                    )
+
+    # 2. 分开行政班与教学班，各自计算组级与同层次班型汇总（绝不跨班类合并人数或均分）。
+    kind_order=[k for k in ("administrative", "teaching") if any(c["class_kind"]==k for c in classes)]
+    kind_labels={"administrative":"行政班", "teaching":"教学班"}
+    groups=[]
+    group_overall_map={}
+    all_warnings=[]
+    for kind in kind_order:
+        kind_classes=[c for c in classes if c["class_kind"]==kind]
+        kind_aggs=[a for a in (exam.aggregates or []) if a.get("class_kind")==kind]
+        official_classes=[c for c in kind_classes if c["source"]=="official"]
+        estimated_classes=[c for c in kind_classes if c["source"]=="estimated"]
+        unavailable_classes=[c for c in kind_classes if c["source"]=="unavailable"]
+        paper_types=sorted({str(c["paper_type"]).strip() for c in kind_classes if c.get("paper_type")})
+        class_types=list(dict.fromkeys(c.get("class_type") for c in kind_classes if c.get("class_type")))
+        est_overlap=_estimated_overlap(estimated_classes)
+        # 官方教学班默认无互斥人群证据（除非有同范围官方汇总行）；行政班天然互斥。
+        allow_kind_weighted=(
+            (kind=="administrative")
+            if official_classes and not estimated_classes
+            else (not est_overlap if estimated_classes and not official_classes else False)
+        )
+        kind_overall={"raw":None, "grade":None}
+        kind_warnings=[]
+        for basis in ("raw", "grade"):
+            if basis=="grade" and exam.grade==1:
+                continue
+            field="raw_avg" if basis=="raw" else "grade_avg"
+            ref, w=ccs.compute_reference_mean(
+                [_ref_input(c, basis) for c in kind_classes],
+                value_field="value",
+                aggregates=kind_aggs,
+                aggregate_metric_field=field,
+                expected_total_classes=len(kind_classes),
+                has_population_overlap=est_overlap if not official_classes else False,
+                allow_weighted_without_aggregate=allow_kind_weighted,
+                require_band_sum_match=(basis=="grade"),
+                is_full_grade_scope=(bool(official_classes) and not estimated_classes and len(paper_types)<=1),
+                scope_label=kind_labels.get(kind, kind) if len(kind_order)>1 else None,
+            )
+            kind_overall[basis]=ref
+            for msg in w:
+                if msg not in kind_warnings:
+                    kind_warnings.append(msg)
+        group_overall_map[kind]=kind_overall
+
+        # 班型内汇总（同层次班型分开）
+        by_class_type=[]
+        for ctype in class_types:
+            sub=[c for c in kind_classes if c.get("class_type")==ctype]
+            sub_overall={"raw":None, "grade":None}
+            for basis in ("raw", "grade"):
+                if basis=="grade" and exam.grade==1:
+                    continue
+                field="raw_avg" if basis=="raw" else "grade_avg"
+                sub_ref, _=ccs.compute_reference_mean(
+                    [_ref_input(c, basis) for c in sub],
+                    value_field="value",
+                    aggregates=kind_aggs,
+                    aggregate_metric_field=field,
+                    expected_total_classes=len(sub),
+                    has_population_overlap=False,
+                    allow_weighted_without_aggregate=(kind=="administrative"),
+                    require_band_sum_match=(basis=="grade"),
+                    is_full_grade_scope=False,
+                    scope_label=ctype,
+                )
+                sub_overall[basis]=sub_ref
+            sub_actuals=[c["actual_count"] for c in sub if c.get("actual_count") is not None]
+            by_class_type.append({
+                "class_type":ctype,
+                "class_ids":[c["id"] for c in sub],
+                "total_actual_count":sum(sub_actuals) if len(sub_actuals)==len(sub) else None,
+                "overall":sub_overall,
+            })
+
+        actuals=[c["actual_count"] for c in kind_classes if c.get("actual_count") is not None]
+        expecteds=[c["expected_count"] for c in kind_classes if c.get("expected_count") is not None]
+        groups.append({
+            "class_kind":kind,
+            "class_kind_label":kind_labels.get(kind, kind),
+            "class_types":class_types,
+            "paper_types":paper_types,
+            "class_ids":[c["id"] for c in kind_classes],
+            "official_count":len(official_classes),
+            "estimated_count":len(estimated_classes),
+            "unavailable_count":len(unavailable_classes),
+            "total_classes":len(kind_classes),
+            "total_actual_count":sum(actuals) if len(actuals)==len(kind_classes) and (kind=="administrative" or not est_overlap) else None,
+            "total_expected_count":sum(expecteds) if len(expecteds)==len(kind_classes) and (kind=="administrative" or not est_overlap) else None,
+            "small_sample_classes":[c["class_label"] for c in kind_classes if c["small_sample"]],
+            "coverage_complete":len(official_classes)==len(kind_classes) and len(kind_classes)>0,
+            "has_population_overlap":est_overlap if estimated_classes else False,
+            "mixed_paper_types":len(paper_types)>1,
+            "overall":kind_overall,
+            "by_class_type":by_class_type,
+            "aggregates":kind_aggs,
+            "warnings":kind_warnings,
+        })
+
+    # 3. 顶层 overall：跨行政班/教学班或不同卷别保持 None（向后兼容 + 防重叠冒充全级）；
+    # 单一班类时与该组同源。
+    overall={"raw":None, "grade":None}
+    if len(kind_order)==1:
+        only_kind=kind_order[0]
+        overall=dict(group_overall_map[only_kind])
+        all_warnings.extend(groups[0]["warnings"])
+    elif len(kind_order)>1:
+        all_warnings.append("行政班与教学班存在同人重叠，已分开展示与统计，不合并计算全级总均分")
+
+    # 4. 每班均差：优先对齐本班所属班类的参考基准（同来源且参与统计的有效班）。
+    for basis in ("raw", "grade"):
+        if basis=="grade" and exam.grade==1:
+            continue
+        field="raw_avg" if basis=="raw" else "grade_avg"
+        for c in classes:
+            ref=group_overall_map.get(c["class_kind"], {}).get(basis)
+            if (
+                ref is not None
+                and ref.get("value") is not None
+                and c["source"]==ref.get("source")
+                and ccs.is_participating_class(c.get(field), c.get("actual_count"))
+            ):
+                c[basis+"_diff"]=round(float(c[field])-float(ref["value"]), 4)
+            else:
+                c[basis+"_diff"]=None
+
+    if classes and overall["raw"] is None and not all_warnings:
+        all_warnings.append("总体均分不可合并：班级覆盖、来源或教学班与行政班的人群互斥性未明确；均差显示 —")
     if any(c["metrics"].get("stddev_basis")=="unspecified" for c in classes):
-        warnings.append("官方标准差未注明原始分/等级分口径，按来源值展示")
-    return {"exam":{"id":exam.id,"exam_name":exam.exam_name,"grade":exam.grade,"subject":exam.subject,"exam_date":str(exam.exam_date)},
-        "metadata":{"mode":"teaching","membership_basis":"exam_snapshot","data_revision":exam.data_revision},
-        "classes":classes,"overall":overall,"warnings":warnings}
+        all_warnings.append("官方标准差未注明原始分/等级分口径，按来源值展示")
+    if any(c["small_sample"] for c in classes):
+        all_warnings.append("部分班级实考人数不足 5 人（样本不足），解读均分与名次时请注意")
+
+    known_full_scores=sorted({float(c["full_score"]) for c in classes if c.get("full_score") is not None})
+    exam_full_score=known_full_scores[0] if len(known_full_scores)==1 else None
+    all_paper_types=sorted({str(c["paper_type"]).strip() for c in classes if c.get("paper_type")})
+    cutline_source=(
+        "学校质量分析表分数段切线（原表）"
+        if exam.grade==1
+        else "学校质量分析表 11 档等级切线（A+ 至 E，原表）"
+    )
+    return {
+        "exam":{
+            "id":exam.id,
+            "exam_name":exam.exam_name,
+            "grade":exam.grade,
+            "subject":exam.subject,
+            "exam_date":str(exam.exam_date),
+            "full_score":exam_full_score,
+            "grade_full_score":70.0 if exam.grade in (2, 3) else None,
+            "paper_types":all_paper_types,
+        },
+        "metadata":{
+            "mode":"teaching",
+            "membership_basis":"exam_snapshot",
+            "data_revision":exam.data_revision,
+            "quantile_method":ccs.QUANTILE_METHOD,
+            "quantile_method_label":ccs.QUANTILE_METHOD_LABEL,
+            "cutline_source":cutline_source,
+            "rank_source":"系统按同班类/同班型/同来源均分降序计算（同分同名次，非学校原表名次）",
+        },
+        "classes":classes,
+        "overall":overall,
+        "groups":groups,
+        "aggregates":list(exam.aggregates or []),
+        "warnings":list(dict.fromkeys(all_warnings)),
+    }
 
 
 @router.get("/exams/{exam_id}/compare")

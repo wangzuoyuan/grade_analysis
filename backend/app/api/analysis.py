@@ -91,6 +91,7 @@ from app.db.workspace_models import (
     WorkspaceClassAverage,
     WorkspaceRankBand,
 )
+from app.analysis import class_compare_stats as ccs
 from app.analysis import definitions as defs
 from app.analysis.config import (
     PROGRESS_RANK_THRESHOLD,
@@ -417,6 +418,7 @@ def homeroom_exam_stats(
     small_sample = False
     for subject in defs.order_subjects(by_subject):
         valid = [f.score for f in by_subject[subject] if f.score is not None]
+        dist = ccs.compute_distribution_stats(valid)
         if len(valid) < 5:
             small_sample = True
         subjects.append(
@@ -425,6 +427,13 @@ def homeroom_exam_stats(
                 avg=_avg(valid),
                 max=max(valid) if valid else None,
                 min=min(valid) if valid else None,
+                median=dist["median"],
+                q1=dist["q1"],
+                q3=dist["q3"],
+                stddev=dist["stddev"],
+                full_score=None,
+                small_sample=len(valid) < 5,
+                quantile_method=ccs.QUANTILE_METHOD if valid else None,
                 valid_count=len(valid),
                 missing_count=len(by_subject[subject]) - len(valid),
                 score_basis="raw",
@@ -433,6 +442,7 @@ def homeroom_exam_stats(
     xueji_map = _xueji_map(db, [f.identity_id for f in facts])
     for total_type in defs.order_totals(by_total, exam_grade):
         valid = [f.score for f in by_total[total_type] if f.score is not None]
+        dist = ccs.compute_distribution_stats(valid)
         if len(valid) < 5:
             small_sample = True
         ranks = [
@@ -449,6 +459,13 @@ def homeroom_exam_stats(
                 avg=_avg(valid),
                 max=max(valid) if valid else None,
                 min=min(valid) if valid else None,
+                median=dist["median"],
+                q1=dist["q1"],
+                q3=dist["q3"],
+                stddev=dist["stddev"],
+                full_score=210.0 if total_type == "+3" else None,
+                small_sample=len(valid) < 5,
+                quantile_method=ccs.QUANTILE_METHOD if valid else None,
                 valid_count=len(valid),
                 rank_min=min(ranks) if ranks else None,
                 rank_max=max(ranks) if ranks else None,
@@ -544,9 +561,35 @@ def homeroom_class_averages(
             return payload or None
         return {"均分": value}
 
-    # 排名按班级类型分组（平行班/实验班各自 1..n，同分同名次）；整列
-    # 无有效值（旧均分表整列 0 表示该口径不可用）→ 该组排名全 None，
-    # 保留原始 0 供核对，不把所有班编造成并列第 1。
+    def _official_rank_of(record: WorkspaceClassAverage, total_type: str, key: str) -> Optional[int]:
+        entry = (record.total_averages or {}).get(total_type)
+        if not isinstance(entry, dict):
+            return None
+        raw_rank = entry.get(key)
+        if raw_rank is None or isinstance(raw_rank, bool):
+            return None
+        try:
+            rank_int = int(round(float(raw_rank)))
+            return rank_int if rank_int >= 1 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _total_count_of(record: WorkspaceClassAverage, total_type: str) -> Optional[int]:
+        entry = (record.total_averages or {}).get(total_type)
+        if not isinstance(entry, dict):
+            return None
+        raw_count = entry.get("实考人数")
+        if raw_count is None or isinstance(raw_count, bool):
+            return None
+        try:
+            count_int = int(round(float(raw_count)))
+            return count_int if count_int >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    # 排名按班级类型分组（平行班/实验班各自 1..n，同分同名次）；
+    # 实考 0 人班不参与排名；有效 0 分班不被丢弃。仅当整组缺人数且全列皆为 0/None
+    # （旧均分表空口径占位）时排名置 None，不编造并列第一。
     ranks_by_total: Dict[str, Dict[int, Optional[int]]] = {}
     type_groups: Dict[str, list] = {}
     for record in records:
@@ -554,11 +597,20 @@ def homeroom_class_averages(
     for total_type in total_types:
         ranks_by_total[total_type] = {}
         for group_records in type_groups.values():
-            pairs = [(r.id, _avg_of(r, total_type)) for r in group_records]
-            if not any(value is not None and value > 0 for _, value in pairs):
-                for record_id, _ in pairs:
+            raw_pairs = [
+                (r.id, _avg_of(r, total_type), _total_count_of(r, total_type))
+                for r in group_records
+            ]
+            has_known_examinees = any(cnt is not None and cnt > 0 for _, _, cnt in raw_pairs)
+            has_positive = any(val is not None and val > 0 for _, val, _ in raw_pairs)
+            if not has_known_examinees and not has_positive:
+                for record_id, _, _ in raw_pairs:
                     ranks_by_total[total_type][record_id] = None
             else:
+                pairs = [
+                    (record_id, val if ccs.is_participating_class(val, cnt) else None)
+                    for record_id, val, cnt in raw_pairs
+                ]
                 ranks_by_total[total_type].update(_rank_map(pairs))
     class_type_order = {"平行班": 0, "平行": 0, "实验班": 1, "实验": 1}
     records.sort(
@@ -567,6 +619,43 @@ def homeroom_class_averages(
             record.class_type or "",
             record.class_num,
         )
+    )
+    class_types = list(dict.fromkeys(record.class_type or "未分类" for record in records))
+    full_scores: Dict[str, Optional[float]] = {}
+    for s_key in subjects:
+        full_scores[s_key] = 70.0 if s_key.endswith("_等级") else None
+    for t_key in total_types:
+        full_scores[f"__total__{t_key}"] = 210.0 if t_key == "+3" else None
+    rows_out = [
+        HomeroomClassAverageRow(
+            class_type=record.class_type,
+            class_num=record.class_num,
+            teacher_name=record.teacher_name,
+            subjects={key: (record.subject_averages or {}).get(key) for key in subjects},
+            totals={
+                key: _normalize_total_entry((record.total_averages or {}).get(key))
+                for key in total_types
+            },
+            total_ranks={
+                key: ranks_by_total[key].get(record.id) for key in total_types
+            },
+            official_total_ranks={
+                key: _official_rank_of(record, key, "校名次") for key in total_types
+            },
+            official_class_ranks={
+                key: _official_rank_of(record, key, "班名次") for key in total_types
+            },
+            total_counts={
+                key: _total_count_of(record, key)
+                for key in total_types
+                if _total_count_of(record, key) is not None
+            },
+        )
+        for record in records
+    ]
+    has_headcounts = any(bool(r.subject_counts) or bool(r.total_counts) for r in rows_out)
+    has_official_ranks = any(
+        any(v is not None for v in r.official_total_ranks.values()) for r in rows_out
     )
     return HomeroomClassAveragesResponse(
         metadata=_analysis_metadata(
@@ -578,23 +667,27 @@ def homeroom_class_averages(
         grade=admin_class.grade,
         subjects=subjects,
         total_types=total_types,
+        class_types=class_types,
+        full_scores=full_scores,
+        source_metadata={
+            "data_source": "官方班级均分表（行政班）",
+            "class_kind": "administrative",
+            "has_headcounts": has_headcounts,
+            "has_official_ranks": has_official_ranks,
+            "denominator_note": (
+                "包含同科实考人数时按实考人数加权"
+                if has_headcounts
+                else "原表不含各班各科实考人数，聚合均分仅可标为“各班均分的平均”，不冒充全年级加权均分"
+            ),
+            "rank_sources": {
+                "total_ranks": "系统按同班型均分降序计算（同分同名次）",
+                "official_total_ranks": "学校原表校名次（原表提供时单独列示）",
+                "subject_ranks": "系统按同班型单科均分降序计算（同分同名次）",
+            },
+            "cutline_source": "原表总分及格率/高分率/低分率按学校导入切线定义",
+        },
         current_class_num=admin_class.class_num,
-        rows=[
-            HomeroomClassAverageRow(
-                class_type=record.class_type,
-                class_num=record.class_num,
-                teacher_name=record.teacher_name,
-                subjects={key: (record.subject_averages or {}).get(key) for key in subjects},
-                totals={
-                    key: _normalize_total_entry((record.total_averages or {}).get(key))
-                    for key in total_types
-                },
-                total_ranks={
-                    key: ranks_by_total[key].get(record.id) for key in total_types
-                },
-            )
-            for record in records
-        ],
+        rows=rows_out,
     )
 
 
@@ -1472,7 +1565,43 @@ def homeroom_bands(
         ),
         total_type=subject,
         bands=bands,
+        denominator=len(ranked),
+        cohort_size=len(member_ids),
     )
+
+
+def _teaching_exam_full_score(
+    db: Session, academic_year_id: int, subject: str, exam_name: str
+) -> Optional[float]:
+    """若同场教学平台官方质量表有显式且一致的满分元数据，返回该满分；否则 None。"""
+    from app.db.workspace_models import TeachingClassQuality
+
+    scopes = (
+        q.filter_exam(db.query(TeachingExamScope), db, TeachingExamScope, exam_name)
+        .filter(
+            TeachingExamScope.academic_year_id == academic_year_id,
+            TeachingExamScope.subject == subject,
+        )
+        .all()
+    )
+    if not scopes:
+        return None
+    scope_ids = [s.id for s in scopes]
+    qualities = (
+        db.query(TeachingClassQuality)
+        .filter(TeachingClassQuality.exam_id.in_(scope_ids))
+        .all()
+    )
+    values = sorted(
+        {
+            float(row.metrics["full_score"])
+            for row in qualities
+            if isinstance(row.metrics, dict)
+            and row.metrics.get("full_score") is not None
+            and float(row.metrics["full_score"]) > 0
+        }
+    )
+    return values[0] if len(values) == 1 else None
 
 
 # ────────────────────── teaching：单场统计（§2.2） ──────────────────────
@@ -1502,6 +1631,7 @@ def teaching_exam_stats(
     member_ids = _exam_member_ids(db, ctx, exam_name)
     rows = _teaching_member_rows(db, ctx, class_ids, subject, exam_name, member_ids)
     valid = [score for _, score, _, _, _ in rows if score is not None]
+    dist = ccs.compute_distribution_stats(valid)
     rank_values = [
         rank
         for rank in _rank_map([(pid, score) for pid, score, _, _, _ in rows]).values()
@@ -1517,6 +1647,12 @@ def teaching_exam_stats(
         avg=_avg(valid),
         max=max(valid) if valid else None,
         min=min(valid) if valid else None,
+        median=dist["median"],
+        q1=dist["q1"],
+        q3=dist["q3"],
+        stddev=dist["stddev"],
+        full_score=_teaching_exam_full_score(db, ctx.academic_year_id, subject, exam_name),
+        quantile_method=ccs.QUANTILE_METHOD if valid else None,
         valid_count=len(valid),
         missing_count=len(rows) - len(valid),
         rank_min=min(rank_values) if rank_values else None,
@@ -1624,6 +1760,7 @@ def _score_band_class(
                 ),
             )
         )
+    dist = ccs.compute_distribution_stats(valid)
     stddev = None
     if valid:
         mean = sum(valid) / len(valid)
@@ -1638,7 +1775,11 @@ def _score_band_class(
         max=max(valid) if valid else None,
         min=min(valid) if valid else None,
         avg=_avg(valid),
+        median=dist["median"],
+        q1=dist["q1"],
+        q3=dist["q3"],
         stddev=stddev,
+        quantile_method=ccs.QUANTILE_METHOD if valid else None,
         bands=bands,
     )
 
@@ -1710,6 +1851,116 @@ def teaching_exam_score_bands(
 # ────────────────────── teaching：班级对比（§2.2，E04） ──────────────────────
 
 
+def _build_teaching_class_compare(
+    db: Session,
+    ctx: WorkspaceContext,
+    class_ids: Sequence[int],
+    subject: str,
+    exam_name: str,
+) -> ClassCompareResponse:
+    """教学班样本对比公共装配（HTTP 端点与 AI 工具共用，确保逐字段一致）。
+
+    - 本班样本均分恒标 estimated（绝不冒充全级或官方口径）；
+    - 检测跨班同人重叠：若同一学生在多个教学班均有成绩，阻断合并加权；
+    - 自算分布附中位数、P25–P75、最值、标准差与算法标注；
+    - 实考人数与应考人数（考试当日名册）可追溯。"""
+    if not _exam_exists_for_teaching(db, ctx.academic_year_id, exam_name):
+        raise ResourceOutOfScope(
+            "exam not found in teaching domain", details={"exam_name": exam_name}
+        )
+    exam_date = q.exam_date_for(db, ctx, exam_name)
+    member_ids = _exam_member_ids(db, ctx, exam_name)
+    labels = _class_labels(db, class_ids)
+    full_score = _teaching_exam_full_score(db, ctx.academic_year_id, subject, exam_name)
+
+    classes = []
+    small_sample = False
+    seen_valid_persons = set()
+    has_overlap = False
+    unique_scores: Dict[int, float] = {}
+    ref_inputs = []
+    total_expected = 0
+    for tc_id in class_ids:
+        rows = _teaching_member_rows(db, ctx, [tc_id], subject, exam_name, member_ids)
+        class_members = (
+            q.members_at(db, "teaching", [tc_id], exam_date)
+            if exam_date is not None
+            else q.members_at(db, "teaching", [tc_id], date.today())
+        )
+        expected_count = len(class_members)
+        total_expected += expected_count
+        valid_pairs = [(pid, score) for pid, score, _, _, _ in rows if score is not None]
+        valid = [score for _, score in valid_pairs]
+        for pid, score in valid_pairs:
+            if pid in seen_valid_persons:
+                has_overlap = True
+            seen_valid_persons.add(pid)
+            unique_scores.setdefault(pid, score)
+        dist = ccs.compute_distribution_stats(valid)
+        cls_small = len(valid) < 5
+        if cls_small:
+            small_sample = True
+        label = labels.get(tc_id, "")
+        entry = ClassCompareEntry(
+            teaching_class_id=tc_id,
+            class_label=label,
+            member_count=len(valid),
+            expected_count=expected_count,
+            missing_count=len(rows) - len(valid),
+            subject_avg=_avg(valid),
+            median=dist["median"],
+            q1=dist["q1"],
+            q3=dist["q3"],
+            max=dist["max"],
+            min=dist["min"],
+            stddev=dist["stddev"],
+            small_sample=cls_small,
+            full_score=full_score,
+            quantile_method=ccs.QUANTILE_METHOD if valid else None,
+            score_basis="raw",
+            source="estimated",
+        )
+        classes.append(entry)
+        ref_inputs.append(
+            {
+                "id": f"teaching:{tc_id}",
+                "class_label": label,
+                "value": entry.subject_avg,
+                "actual_count": entry.member_count,
+                "source": "estimated",
+                "class_kind": "teaching",
+            }
+        )
+
+    ref, warnings = ccs.compute_reference_mean(
+        ref_inputs,
+        value_field="value",
+        expected_total_classes=len(classes),
+        has_population_overlap=has_overlap,
+        allow_weighted_without_aggregate=not has_overlap,
+        is_full_grade_scope=False,
+    )
+    sample_summary = None
+    if ref is not None:
+        merged_dist = ccs.compute_distribution_stats(unique_scores.values())
+        sample_summary = {
+            **ref,
+            "total_expected_count": total_expected,
+            "median": merged_dist["median"],
+            "q1": merged_dist["q1"],
+            "q3": merged_dist["q3"],
+            "quantile_method": ccs.QUANTILE_METHOD,
+            "quantile_method_label": ccs.QUANTILE_METHOD_LABEL,
+        }
+    return ClassCompareResponse(
+        classes=classes,
+        small_sample=small_sample,
+        has_population_overlap=has_overlap,
+        sample_summary=sample_summary,
+        warnings=warnings,
+    )
+
+
 @router.get("/teaching/analysis/class-compare", response_model=ClassCompareResponse)
 @domain_endpoint
 def teaching_class_compare(
@@ -1727,30 +1978,7 @@ def teaching_class_compare(
         db, academic_year_id, None, None, term_id
     )
     ctx = resolve_workspace_context(db, teacher_id, "teaching", params)
-    if not _exam_exists_for_teaching(db, ctx.academic_year_id, exam_name):
-        raise ResourceOutOfScope(
-            "exam not found in teaching domain", details={"exam_name": exam_name}
-        )
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    labels = _class_labels(db, class_ids)
-    classes = []
-    small_sample = False
-    for tc_id in class_ids:
-        rows = _teaching_member_rows(db, ctx, [tc_id], subject, exam_name, member_ids)
-        valid = [score for _, score, _, _, _ in rows if score is not None]
-        if len(valid) < 5:
-            small_sample = True
-        classes.append(
-            ClassCompareEntry(
-                teaching_class_id=tc_id,
-                class_label=labels.get(tc_id, ""),
-                member_count=len(valid),
-                subject_avg=_avg(valid),
-                score_basis="raw",
-                source="estimated",
-            )
-        )
-    return ClassCompareResponse(classes=classes, small_sample=small_sample)
+    return _build_teaching_class_compare(db, ctx, class_ids, subject, exam_name)
 
 
 @router.get(
