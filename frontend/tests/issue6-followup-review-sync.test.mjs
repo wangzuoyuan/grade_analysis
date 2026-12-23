@@ -1,0 +1,114 @@
+// Issue #6 [A4] 统一到期复查与未关闭跟进的前端契约与纯函数测试。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import vm from 'node:vm'
+import ts from 'typescript'
+
+const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
+
+const syncSrc = read('../src/lib/follow-up-sync.ts')
+const actionSummary = read('../src/app/homeroom/action-summary.tsx')
+const dashboard = read('../src/components/dashboard/WorkspaceDataDashboard.tsx')
+const researchView = read('../src/components/research/ResearchView.tsx')
+const followUpReview = read('../src/components/research/FollowUpReview.tsx')
+const focusApi = read('../src/components/research/focus-api.ts')
+const interventionCard = read('../src/components/student/InterventionCard.tsx')
+const studentNotes = read('../src/components/StudentNotes.tsx')
+const teachingAttention = read('../src/components/dashboard/TeachingAttention.tsx')
+
+function loadSyncModule() {
+  const compiled = ts.transpileModule(syncSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  const mod = { exports: {} }
+  vm.runInNewContext(compiled, {
+    module: mod,
+    exports: mod.exports,
+    URLSearchParams,
+    Date,
+    Math,
+    String,
+  })
+  return mod.exports
+}
+
+test('Issue #6：follow-up-sync URL 生成、筛选校验与本地日期格式化', () => {
+  const sync = loadSyncModule()
+
+  assert.equal(
+    sync.buildHomeroomReviewHref('due', { academic_year_id: 2, class_id: 6 }),
+    '/homeroom/research?tab=reviews&filter=due&academic_year_id=2&class_id=6',
+  )
+  assert.equal(
+    sync.buildHomeroomReviewHref('due_ready', { academic_year_id: 2 }),
+    '/homeroom/research?tab=reviews&filter=due_ready&academic_year_id=2',
+  )
+  assert.equal(
+    sync.buildHomeroomReviewHref('due_pending'),
+    '/homeroom/research?tab=reviews&filter=due_pending',
+  )
+  assert.equal(
+    sync.buildHomeroomReviewHref('past_7d_due', { class_id: 6 }),
+    '/homeroom/research?tab=reviews&filter=past_7d_due&class_id=6',
+  )
+
+  for (const key of ['due', 'due_ready', 'due_pending', 'overdue', 'today', 'next_7d', 'past_7d_due', 'undated', 'open', 'closed', 'all']) {
+    assert.equal(sync.parseFollowUpFilter(key), key)
+  }
+  assert.equal(sync.parseFollowUpFilter('unknown_key', 'due'), 'due')
+  assert.equal(sync.parseFollowUpFilter(null, 'actionable'), 'actionable')
+
+  const today = sync.localTodayIso(0)
+  assert.match(today, /^\d{4}-\d{2}-\d{2}$/, 'localTodayIso 返回 YYYY-MM-DD')
+  assert.doesNotMatch(syncSrc, /toISOString\(\)\.slice\(0,\s*10\)/, '不得使用 UTC toISOString 截断日期')
+})
+
+test('Issue #6：班主任首页各数字链接带统一筛选参数并区分有新结果与暂不可评', () => {
+  for (const key of ['due', 'due_ready', 'due_pending', 'overdue', 'today', 'next_7d', 'open', 'past_7d_due']) {
+    assert.match(actionSummary, new RegExp(`home-followup-link-${key}`), `首页须提供 ${key} 直达数字链接`)
+    assert.match(actionSummary, new RegExp(`buildHomeroomReviewHref\\('${key}', scopeQ\\)`), `首页 ${key} 链接须透传同一筛选与范围参数`)
+  }
+  assert.match(actionSummary, /已有新结果/, '首页须区分已有新结果')
+  assert.match(actionSummary, /暂不可评/, '首页须区分暂不可评')
+  assert.match(actionSummary, /独立回顾·过去 7 天到期/, '过去 7 天到期仅作独立回顾筛选')
+  assert.match(actionSummary, /普通提醒 .*干预记录 .*进行中子目标 .*涉及 .*人/, '展示清晰计数单位')
+  assert.match(actionSummary, /subscribeFollowUpChanged/, '结案/修改后首页须自动同步刷新')
+  assert.match(actionSummary, /cache: 'no-store'/, '首页行动摘要拉取禁用陈旧缓存')
+})
+
+test('Issue #6：复查页读取 URL 筛选参数、与首页同源请求后端并支持结案与重新打开同步刷新', () => {
+  assert.match(researchView, /useSearchParams/, 'ResearchView 须读取 URL 参数')
+  assert.match(researchView, /searchParams\.get\('tab'\) === 'reviews'/, '支持 ?tab=reviews 直达复查页签')
+  assert.match(researchView, /parseFollowUpFilter\(searchParams\.get\('filter'\)/, '支持 ?filter= 透传')
+  assert.match(researchView, /initialFilter=\{urlFilter\}/, '把 URL 筛选传给 FollowUpReview')
+  assert.match(followUpReview, /researchGet<FollowUps>\(FOLLOW_UPS_ENDPOINT,\s*\{\.\.\.scopeQ,\s*filter\}/, '复查页携带同一 filter 参数请求后端')
+  assert.match(followUpReview, /data-record-id=\{record\.id\}/, '每行标记记录 ID')
+  assert.match(followUpReview, /record\.record_kind === 'reminder' \? '普通提醒' : '干预记录'/, '明确区分普通提醒与干预记录')
+  assert.match(followUpReview, /独立回顾·过去 7 天到期/, '过去 7 天到期作独立回顾筛选')
+  assert.match(followUpReview, /结案关闭/, '复查页支持结案关闭')
+  assert.match(followUpReview, /重新打开/, '复查页支持重新打开')
+  assert.match(followUpReview, /notifyFollowUpChanged\(\)/, '结案或重新打开后通知首页同步刷新')
+  assert.match(followUpReview, /subscribeFollowUpChanged/, '复查页订阅外部跟进变更')
+  assert.match(focusApi, /cache: 'no-store'/, '复查请求禁用陈旧缓存')
+})
+
+test('Issue #6：教学看板最小接线、切班联动与学生档案本地日期/同步刷新', () => {
+  assert.match(dashboard, /TeachingFollowUpSummary/, '教学看板接入统一到期复查与跟进摘要')
+  assert.match(dashboard, /\/api\/v1\/teaching\/diagnosis\/action-summary/, '教学看板复用统一 action-summary 端点')
+  assert.match(dashboard, /TEACHING_FOLLOW_UPS_ENDPOINT/, '教学看板明细复用统一 follow-ups 端点')
+  assert.match(dashboard, /subscribeFollowUpChanged/, '看板订阅跟进变更实现同步刷新')
+  assert.match(dashboard, /notifyFollowUpChanged\(\)/, '看板刷新/结案广播同步事件')
+
+  assert.match(interventionCard, /localTodayIso/, '干预卡改用本地自然日（修复 UTC 跨日偏移）')
+  assert.doesNotMatch(interventionCard, /toISOString\(\)\.slice\(0,\s*10\)/, '干预卡不再用 UTC toISOString')
+  assert.match(interventionCard, /重新打开/, '干预卡支持重新打开已关闭干预')
+  assert.match(interventionCard, /notifyFollowUpChanged\(\)/, '干预卡变更后广播刷新')
+
+  assert.match(studentNotes, /localTodayIso/, '学生档案改用本地自然日')
+  assert.doesNotMatch(studentNotes, /toISOString\(\)\.slice\(0,\s*10\)/, '学生档案不再用 UTC toISOString')
+  assert.match(studentNotes, /notifyFollowUpChanged\(\)/, '学生档案变更后广播刷新')
+
+  assert.match(teachingAttention, /notifyFollowUpChanged\(\)/, '教学优先关注结案后广播刷新')
+  assert.match(teachingAttention, /subscribeFollowUpChanged/, '教学优先关注订阅变更')
+})

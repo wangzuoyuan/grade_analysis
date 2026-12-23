@@ -1,7 +1,9 @@
 'use client'
 import {useEffect, useMemo, useRef, useState} from 'react'
+import {usePathname, useRouter, useSearchParams} from 'next/navigation'
 import {FlaskConical, AlertTriangle} from 'lucide-react'
 import {useWorkspace} from '@/lib/workspace'
+import {parseFollowUpFilter, type FollowUpFilterKey} from '@/lib/follow-up-sync'
 import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
 import {FocusResults} from './FocusResults'
 import {FollowUpReview} from './FollowUpReview'
@@ -23,12 +25,46 @@ export function LimitationBanner() {
     <AlertTriangle className="h-4 w-4 shrink-0"/>前后变化用于回看与跟进，不能证明某项措施有效或无效。
   </div>
 }
+function parsePositiveInt(raw: string | null): number | undefined {
+  if (!raw) return undefined
+  const n = Number(raw)
+  return Number.isInteger(n) && n > 0 ? n : undefined
+}
 export function ResearchView() {
+  const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
   const {mode, filter, scope, scopeError, generation} = useWorkspace()
-  const academicYearId = filter.academic_year_id
-  const classId = filter.class_id
+  const urlTab = searchParams.get('tab') === 'reviews' ? 'reviews' : 'focus'
+  const urlFilter = parseFollowUpFilter(searchParams.get('filter'), 'actionable')
+  const academicYearId = parsePositiveInt(searchParams.get('academic_year_id')) ?? filter.academic_year_id
+  const classId = parsePositiveInt(searchParams.get('class_id')) ?? filter.class_id
   const scopeQ = useMemo(() => ({academic_year_id: academicYearId, class_id: classId}), [academicYearId, classId])
-  const [tab, setTab] = useState<'focus'|'reviews'>('focus')
+  const [tab, setTab] = useState<'focus'|'reviews'>(urlTab)
+  useEffect(() => {
+    setTab(urlTab)
+  }, [urlTab])
+  function selectTab(next: 'focus' | 'reviews') {
+    setTab(next)
+    const params = new URLSearchParams(searchParams.toString())
+    if (next === 'reviews') {
+      params.set('tab', 'reviews')
+      if (!params.get('filter')) params.set('filter', urlFilter)
+    } else {
+      params.delete('tab')
+      params.delete('filter')
+    }
+    const qs = params.toString()
+    router.replace(qs ? `${pathname}?${qs}` : pathname, {scroll: false})
+  }
+  function updateReviewFilter(nextFilter: FollowUpFilterKey) {
+    const params = new URLSearchParams(searchParams.toString())
+    params.set('tab', 'reviews')
+    params.set('filter', nextFilter)
+    if (typeof academicYearId === 'number') params.set('academic_year_id', String(academicYearId))
+    if (typeof classId === 'number') params.set('class_id', String(classId))
+    router.replace(`${pathname}?${params.toString()}`, {scroll: false})
+  }
   const [data, setData] = useState<FocusCohorts | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [basis, setBasis] = useState('current_time_point')
@@ -100,10 +136,10 @@ export function ResearchView() {
         if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return
         event.preventDefault()
         const next = event.key === 'Home' ? 'focus' : event.key === 'End' ? 'reviews' : tab === 'focus' ? 'reviews' : 'focus'
-        setTab(next)
+        selectTab(next)
         document.getElementById(`research-tab-${next}`)?.focus()
       }}>
-        {([['focus','问题学生回看'],['reviews','已建档跟进复查']] as const).map(([value,label]) => <button key={value} id={`research-tab-${value}`} role="tab" type="button" tabIndex={tab === value ? 0 : -1} aria-selected={tab === value} aria-controls={`research-panel-${value}`} onClick={() => setTab(value)} className={`flex-1 rounded-md px-3 py-2 text-sm font-medium ${tab === value ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500'}`}>{label}</button>)}
+        {([['focus','问题学生回看'],['reviews','已建档跟进复查']] as const).map(([value,label]) => <button key={value} id={`research-tab-${value}`} role="tab" type="button" tabIndex={tab === value ? 0 : -1} aria-selected={tab === value} aria-controls={`research-panel-${value}`} onClick={() => selectTab(value)} className={`flex-1 rounded-md px-3 py-2 text-sm font-medium ${tab === value ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500'}`}>{label}</button>)}
       </div>
       <LimitationBanner/>
       {scopeError && <p role="alert" className="text-sm text-amber-800">当前班级范围不可用，请先核对工作台设置。</p>}
@@ -131,7 +167,7 @@ export function ResearchView() {
           {outcome ? <FocusResults outcome={outcome}/> : !loading && !outcomeError ? <p className="rounded-lg border border-dashed border-slate-200 py-8 text-center text-sm text-slate-400">选择关注问题，点击“查看前后变化”</p> : null}
         </>}
       </div>
-      {tab === 'reviews' && scopeQ && scope && !scopeError && <div id="research-panel-reviews" role="tabpanel" aria-labelledby="research-tab-reviews"><FollowUpReview key={generation} scopeQ={scopeQ}/></div>}
+      {tab === 'reviews' && scopeQ && scope && !scopeError && <div id="research-panel-reviews" role="tabpanel" aria-labelledby="research-tab-reviews"><FollowUpReview key={generation} scopeQ={scopeQ} initialFilter={urlFilter} onFilterChange={updateReviewFilter}/></div>}
       <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">口径与版本</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'}</p><p>沿用既有诊断标签、成绩变化分解和逐条复查，按当前工作台及学年解析范围。缺考、缺科不转零。</p><p>旧历史记录可能只有月份日期；无法证明时点时只提供当前问题学生的历史走势。</p></div></details>
     </CardContent>
   </Card>

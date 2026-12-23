@@ -1,7 +1,608 @@
-"""Metric persistence and status aggregation; callers resolve the note's scope first."""
-from datetime import datetime
+"""Metric persistence, status aggregation, and unified follow-up/review queries.
+
+Callers resolve the workspace scope first. Both homepage action summary and
+review lists share ``query_follow_ups`` so counts, date boundaries, timezone,
+deduplication (by record ID), and counting units stay strictly identical.
+"""
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from sqlalchemy import and_, func, or_
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.context import WorkspaceContext, resolve_timezone, today_in_timezone
 from app.core.errors import InvalidScopeParam
-from app.db.workspace_models import WsInterventionTarget
+from app.db.workspace_models import (
+    AcademicYear,
+    Enrollment,
+    TeachingClassMember,
+    WsInterventionTarget,
+    WsStudentNote,
+)
+
+# ── 统一口径常量 ──
+INTERVENTION_STATUSES = ("open", "done", "dismissed")
+NEXT_7D_DAYS = 7
+PAST_7D_DAYS = 7  # P1 §0.7 自然日回溯窗口（含当日）：[as_of - 6d, as_of]
+
+FOLLOW_UP_FILTERS = (
+    "all",
+    "open",
+    "closed",
+    "due",
+    "due_ready",
+    "due_pending",
+    "overdue",
+    "today",
+    "next_7d",
+    "later",
+    "undated",
+    "past_7d_due",
+    "ready",
+    "pending",
+    "actionable",
+)
+FOLLOW_UP_KINDS = ("all", "reminder", "intervention")
+
+
+# ────────────────────────── 时区与日期边界 ──────────────────────────
+
+
+def resolve_as_of(
+    ctx: Any,
+    as_of: Optional[date | datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> Tuple[date, str]:
+    """解析统一参考日期与时区标识，供首页、复查列表和对照服务共同调用。"""
+    _, tz_label = resolve_timezone(tz_name)
+    if as_of is not None:
+        if isinstance(as_of, datetime):
+            return today_in_timezone(tz_name, now=as_of), tz_label
+        if isinstance(as_of, date):
+            return as_of, tz_label
+        if isinstance(as_of, str):
+            text = as_of.strip()
+            try:
+                return date.fromisoformat(text), tz_label
+            except ValueError:
+                pass
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                return today_in_timezone(tz_name, now=parsed), tz_label
+            except ValueError as exc:
+                raise InvalidScopeParam(
+                    "as_of must be an ISO date (YYYY-MM-DD)",
+                    details={"param": "as_of"},
+                ) from exc
+        raise InvalidScopeParam(
+            "as_of must be an ISO date (YYYY-MM-DD)",
+            details={"param": "as_of"},
+        )
+    ctx_as_of = getattr(ctx, "as_of", None)
+    if isinstance(ctx_as_of, datetime):
+        return today_in_timezone(tz_name, now=ctx_as_of), tz_label
+    if isinstance(ctx_as_of, date):
+        return ctx_as_of, tz_label
+    return today_in_timezone(tz_name), tz_label
+
+
+def review_date_windows(as_of: date, tz_label: str) -> Dict[str, Any]:
+    """显式输出各日期桶的精确边界，确保前后端口径透明无歧义。"""
+    return {
+        "as_of": as_of.isoformat(),
+        "timezone": tz_label,
+        "overdue_before": as_of.isoformat(),
+        "today": as_of.isoformat(),
+        "next_7d": {
+            "start": (as_of + timedelta(days=1)).isoformat(),
+            "end": (as_of + timedelta(days=NEXT_7D_DAYS)).isoformat(),
+        },
+        "past_7d_due": {
+            "start": (as_of - timedelta(days=PAST_7D_DAYS - 1)).isoformat(),
+            "end": as_of.isoformat(),
+        },
+    }
+
+
+def classify_review_schedule(review_date: Optional[date], as_of: date) -> Dict[str, Any]:
+    """按统一日期边界分类复查排期。
+
+    主桶互斥且完备（任意未关闭记录恰好落入其一，不重不漏）：
+    - ``overdue``：review_date < as_of（已逾期）
+    - ``today``：review_date == as_of（今天到期）
+    - ``next_7d``：as_of < review_date <= as_of + 7 天（未来 7 天，含第 7 天边界）
+    - ``later``：review_date > as_of + 7 天
+    - ``undated``：review_date 为空（绝不回落档案日期伪造到期）
+
+    派生标记：
+    - ``due``：review_date 非空且 <= as_of（等价于 overdue ∪ today）
+    - ``past_7d_due``：独立回顾筛选 [as_of - 6 天, as_of]（不与主桶相加，避免重复合计）
+    """
+    if review_date is None:
+        return {
+            "schedule_bucket": "undated",
+            "due": False,
+            "overdue": False,
+            "due_today": False,
+            "upcoming_7d": False,
+            "past_7d_due": False,
+            "days_until_due": None,
+        }
+    delta = (review_date - as_of).days
+    if delta < 0:
+        bucket = "overdue"
+    elif delta == 0:
+        bucket = "today"
+    elif delta <= NEXT_7D_DAYS:
+        bucket = "next_7d"
+    else:
+        bucket = "later"
+    past_start = as_of - timedelta(days=PAST_7D_DAYS - 1)
+    return {
+        "schedule_bucket": bucket,
+        "due": delta <= 0,
+        "overdue": delta < 0,
+        "due_today": delta == 0,
+        "upcoming_7d": 1 <= delta <= NEXT_7D_DAYS,
+        "past_7d_due": past_start <= review_date <= as_of,
+        "days_until_due": delta,
+    }
+
+
+# ────────────────────────── 记录分类与兼容口径 ──────────────────────────
+
+
+def is_structured_intervention(note: WsStudentNote) -> bool:
+    """结构化干预：status ∈ (open, done, dismissed) 或挂载了子目标行。"""
+    return (note.status in INTERVENTION_STATUSES) or bool(note.targets)
+
+
+def has_legacy_follow_up_text(note: WsStudentNote) -> bool:
+    """旧文本跟进提醒：follow_up 非空白。"""
+    return bool((note.follow_up or "").strip())
+
+
+def is_follow_up_note(note: WsStudentNote) -> bool:
+    """任一形态（仅旧文本、仅结构化、两者并存）均为有效跟进记录。"""
+    return is_structured_intervention(note) or has_legacy_follow_up_text(note)
+
+
+def follow_up_record_kind(note: WsStudentNote) -> Optional[str]:
+    """单条记录唯一归类（按记录 ID 去重，两者并存归为干预，不双计）。"""
+    if is_structured_intervention(note):
+        return "intervention"
+    if has_legacy_follow_up_text(note):
+        return "reminder"
+    return None
+
+
+def follow_up_source_mode(note: WsStudentNote) -> Optional[str]:
+    """区分仅旧文本（legacy_text）、仅结构化（structured）与两者并存（hybrid）。"""
+    structured = is_structured_intervention(note)
+    legacy = has_legacy_follow_up_text(note)
+    if structured and legacy:
+        return "hybrid"
+    if structured:
+        return "structured"
+    if legacy:
+        return "legacy_text"
+    return None
+
+
+def follow_up_record_status(note: WsStudentNote) -> Optional[str]:
+    """记录级状态（open/done/dismissed），兼容旧文本与结构化记录。"""
+    if note.status in INTERVENTION_STATUSES:
+        return note.status
+    if note.targets:
+        statuses = [t.status for t in note.targets]
+        return "open" if "open" in statuses else "done" if "done" in statuses else "dismissed"
+    if has_legacy_follow_up_text(note):
+        return "done" if (note.follow_up_done or 0) else "open"
+    return None
+
+
+def is_follow_up_open(note: WsStudentNote) -> bool:
+    return follow_up_record_status(note) == "open"
+
+
+# ────────────────────────── 统一作用域查询与计数 ──────────────────────────
+
+
+def class_history_person_ids(
+    db: Session, ctx: WorkspaceContext, candidates: Set[int]
+) -> Set[int]:
+    """候选人中属于本班本学年合法历史成员者（有效期与本学年重叠）。"""
+    if not candidates or not ctx.class_ids or ctx.academic_year_id is None:
+        return set()
+    year = db.get(AcademicYear, ctx.academic_year_id)
+    if year is None:
+        return set()
+    if ctx.mode == "homeroom":
+        rows = (
+            db.query(Enrollment.identity_id)
+            .filter(
+                Enrollment.admin_class_id.in_(list(ctx.class_ids)),
+                Enrollment.identity_id.in_(sorted(candidates)),
+                Enrollment.valid_from <= year.end_date,
+                or_(
+                    Enrollment.valid_to.is_(None),
+                    Enrollment.valid_to >= year.start_date,
+                ),
+            )
+            .distinct()
+            .all()
+        )
+    else:
+        rows = (
+            db.query(TeachingClassMember.identity_id)
+            .filter(
+                TeachingClassMember.teaching_class_id.in_(list(ctx.class_ids)),
+                TeachingClassMember.identity_id.in_(sorted(candidates)),
+                TeachingClassMember.valid_from <= year.end_date,
+                or_(
+                    TeachingClassMember.valid_to.is_(None),
+                    TeachingClassMember.valid_to >= year.start_date,
+                ),
+            )
+            .distinct()
+            .all()
+        )
+    return {row[0] for row in rows}
+
+
+def scoped_follow_up_notes(
+    db: Session,
+    ctx: WorkspaceContext,
+) -> List[WsStudentNote]:
+    """统一作用域内的全部跟进/干预记录（按记录 ID 去重，兼容旧文本+结构化）。
+
+    约束（与 N01 域隔离、班级边界及教学学科边界严格一致）：
+    - 仅本域（data_domain == ctx.data_domain）且排除系统内部辅助行；
+    - 人 ∈ 本班当前在册成员 ∪ 本班学年内合法历史成员（空范围绝不放宽）；
+    - attention-v1 快照记录受其所属学年和教学班交集约束（切班不串班）；
+    - 教学域排除明确归属其他学科（subject_scope != ctx.subject）的记录；
+    - 仅以 note.id 去重：多目标不放大行数，旧文本与结构化并存不双计，同人多条全部保留。
+    """
+    if not ctx.class_ids and not ctx.member_person_ids:
+        return []
+    from app.api.students_mgmt import _human_notes_filter
+
+    rows = (
+        db.query(WsStudentNote)
+        .options(selectinload(WsStudentNote.targets))
+        .filter(
+            WsStudentNote.data_domain == ctx.data_domain,
+            _human_notes_filter(),
+            or_(
+                WsStudentNote.status.in_(INTERVENTION_STATUSES),
+                and_(
+                    WsStudentNote.follow_up.isnot(None),
+                    func.trim(WsStudentNote.follow_up) != "",
+                ),
+                WsStudentNote.targets.any(),
+            ),
+        )
+        .order_by(WsStudentNote.date.asc(), WsStudentNote.id.asc())
+        .all()
+    )
+    member_set = set(ctx.member_person_ids)
+    candidates = {note.person_id for note in rows} - member_set
+    qualified = member_set | class_history_person_ids(db, ctx, candidates)
+
+    result: List[WsStudentNote] = []
+    seen_ids: Set[int] = set()
+    for note in rows:
+        if note.id in seen_ids:
+            continue
+        if note.person_id not in qualified:
+            continue
+        if not is_follow_up_note(note):
+            continue
+        snapshot = note.baseline_value if isinstance(note.baseline_value, dict) else None
+        if snapshot and snapshot.get("source") == "attention-v1":
+            if (
+                snapshot.get("academic_year_id") is not None
+                and ctx.academic_year_id is not None
+                and snapshot.get("academic_year_id") != ctx.academic_year_id
+            ):
+                continue
+            snap_classes = snapshot.get("class_ids") or []
+            if snap_classes and ctx.class_ids and not set(snap_classes).intersection(ctx.class_ids):
+                continue
+        if (
+            ctx.mode == "teaching"
+            and note.subject_scope
+            and ctx.subject
+            and note.subject_scope != ctx.subject
+        ):
+            continue
+        seen_ids.add(note.id)
+        result.append(note)
+    return result
+
+
+def matches_follow_up_filter(
+    record: Dict[str, Any],
+    filter_key: str = "all",
+    kind: str = "all",
+) -> bool:
+    """单条标准化跟进记录是否命中指定筛选参数（计数与列表共用唯一谓词）。"""
+    if kind != "all" and record.get("record_kind") != kind:
+        return False
+    is_open = bool(record.get("is_open"))
+    status = (record.get("contrast") or {}).get("status")
+    bucket = record.get("schedule_bucket")
+    if filter_key == "all":
+        return True
+    if filter_key == "open":
+        return is_open
+    if filter_key == "closed":
+        return not is_open
+    if filter_key == "due":
+        return is_open and bool(record.get("due"))
+    if filter_key == "due_ready":
+        return is_open and bool(record.get("due")) and status == "ready"
+    if filter_key == "due_pending":
+        return is_open and bool(record.get("due")) and status == "pending"
+    if filter_key == "overdue":
+        return is_open and bucket == "overdue"
+    if filter_key == "today":
+        return is_open and bucket == "today"
+    if filter_key == "next_7d":
+        return is_open and bucket == "next_7d"
+    if filter_key == "later":
+        return is_open and bucket == "later"
+    if filter_key == "undated":
+        return is_open and bucket == "undated"
+    if filter_key == "past_7d_due":
+        return is_open and bool(record.get("past_7d_due"))
+    if filter_key == "ready":
+        return is_open and status == "ready"
+    if filter_key == "pending":
+        return is_open and status == "pending"
+    if filter_key == "actionable":
+        return is_open and (bool(record.get("due")) or status == "ready")
+    raise InvalidScopeParam(
+        "unsupported follow-up filter",
+        details={"param": "filter", "filter": filter_key, "allowed": list(FOLLOW_UP_FILTERS)},
+    )
+
+
+def _record_bucket_counts(records: List[Dict[str, Any]]) -> Dict[str, int]:
+    total_n = len(records)
+    open_n = sum(1 for r in records if r["is_open"])
+    closed_n = total_n - open_n
+    due_n = sum(1 for r in records if r["is_open"] and r["due"])
+    overdue_n = sum(1 for r in records if r["is_open"] and r["schedule_bucket"] == "overdue")
+    today_n = sum(1 for r in records if r["is_open"] and r["schedule_bucket"] == "today")
+    next_7d_n = sum(1 for r in records if r["is_open"] and r["schedule_bucket"] == "next_7d")
+    later_n = sum(1 for r in records if r["is_open"] and r["schedule_bucket"] == "later")
+    undated_n = sum(1 for r in records if r["is_open"] and r["schedule_bucket"] == "undated")
+    past_7d_due_n = sum(1 for r in records if r["is_open"] and r["past_7d_due"])
+    ready_n = sum(1 for r in records if r["is_open"] and r["contrast"]["status"] == "ready")
+    pending_n = sum(1 for r in records if r["is_open"] and r["contrast"]["status"] == "pending")
+    due_ready_n = sum(
+        1 for r in records if r["is_open"] and r["due"] and r["contrast"]["status"] == "ready"
+    )
+    due_pending_n = sum(
+        1 for r in records if r["is_open"] and r["due"] and r["contrast"]["status"] == "pending"
+    )
+    actionable_n = sum(
+        1 for r in records if r["is_open"] and (r["due"] or r["contrast"]["status"] == "ready")
+    )
+    return {
+        "total_n": total_n,
+        "open_n": open_n,
+        "closed_n": closed_n,
+        "due_n": due_n,
+        "overdue_n": overdue_n,
+        "today_n": today_n,
+        "next_7d_n": next_7d_n,
+        "later_n": later_n,
+        "undated_n": undated_n,
+        "past_7d_due_n": past_7d_due_n,
+        "ready_n": ready_n,
+        "pending_n": pending_n,
+        "due_ready_n": due_ready_n,
+        "due_pending_n": due_pending_n,
+        "actionable_n": actionable_n,
+        # 兼容旧键：今天 + 未来 7 天到期（与已逾期不重叠，不再把过去 7 天重复计入）
+        "due_this_week": today_n + next_7d_n,
+    }
+
+
+def _target_unit_counts(records: List[Dict[str, Any]]) -> Dict[str, int]:
+    total_n = open_n = done_n = dismissed_n = ready_n = pending_n = 0
+    for r in records:
+        targets = r.get("targets") or []
+        results_by_metric = {
+            item.get("metric"): item
+            for item in ((r.get("contrast") or {}).get("results") or [])
+            if isinstance(item, dict) and item.get("metric")
+        }
+        for target in targets:
+            total_n += 1
+            t_status = target.get("status")
+            if t_status == "open":
+                open_n += 1
+                res = results_by_metric.get(target.get("metric"))
+                if res and res.get("status") == "ready":
+                    ready_n += 1
+                else:
+                    pending_n += 1
+            elif t_status == "done":
+                done_n += 1
+            elif t_status == "dismissed":
+                dismissed_n += 1
+    return {
+        "total_n": total_n,
+        "open_n": open_n,
+        "done_n": done_n,
+        "dismissed_n": dismissed_n,
+        "ready_n": ready_n,
+        "pending_n": pending_n,
+    }
+
+
+def _person_unit_counts(records: List[Dict[str, Any]]) -> Dict[str, int]:
+    def distinct(predicate) -> int:
+        return len({r["person_id"] for r in records if predicate(r)})
+
+    return {
+        "total_n": distinct(lambda _r: True),
+        "open_n": distinct(lambda r: r["is_open"]),
+        "closed_n": distinct(lambda r: not r["is_open"]),
+        "due_n": distinct(lambda r: r["is_open"] and r["due"]),
+        "due_ready_n": distinct(
+            lambda r: r["is_open"] and r["due"] and r["contrast"]["status"] == "ready"
+        ),
+        "due_pending_n": distinct(
+            lambda r: r["is_open"] and r["due"] and r["contrast"]["status"] == "pending"
+        ),
+        "overdue_n": distinct(lambda r: r["is_open"] and r["schedule_bucket"] == "overdue"),
+        "today_n": distinct(lambda r: r["is_open"] and r["schedule_bucket"] == "today"),
+        "next_7d_n": distinct(lambda r: r["is_open"] and r["schedule_bucket"] == "next_7d"),
+        "undated_n": distinct(lambda r: r["is_open"] and r["schedule_bucket"] == "undated"),
+        "past_7d_due_n": distinct(lambda r: r["is_open"] and r["past_7d_due"]),
+    }
+
+
+def query_follow_ups(
+    db: Session,
+    ctx: WorkspaceContext,
+    *,
+    as_of: Optional[date | datetime | str] = None,
+    tz_name: Optional[str] = None,
+    filter_key: str = "all",
+    kind: str = "all",
+) -> Dict[str, Any]:
+    """首页计数与复查列表的唯一共同查询入口。
+
+    - 同时覆盖仅旧文本提醒、仅结构化干预与两者并存记录；
+    - 以记录 ID 去重，保留子目标明细与状态，不因多目标放大记录总数；
+    - 统一日期边界、时区和班级/学科作用域，保证首页各数字与复查页筛选结果 1:1 对齐。
+    """
+    if filter_key not in FOLLOW_UP_FILTERS:
+        raise InvalidScopeParam(
+            "unsupported follow-up filter",
+            details={"param": "filter", "filter": filter_key, "allowed": list(FOLLOW_UP_FILTERS)},
+        )
+    if kind not in FOLLOW_UP_KINDS:
+        raise InvalidScopeParam(
+            "unsupported follow-up kind",
+            details={"param": "kind", "kind": kind, "allowed": list(FOLLOW_UP_KINDS)},
+        )
+
+    from app.api import _queries as q
+    from app.diagnosis.research import _metric_options
+    from app.diagnosis.review import review_contrast
+
+    ref_date, tz_label = resolve_as_of(ctx, as_of=as_of, tz_name=tz_name)
+    notes = scoped_follow_up_notes(db, ctx)
+    names = q.names_for(db, [n.person_id for n in notes])
+    options = {m["value"]: m["label"] for m in _metric_options(db, ctx)}
+    members = set(ctx.member_person_ids)
+
+    all_records: List[Dict[str, Any]] = []
+    for note in notes:
+        record_kind = follow_up_record_kind(note)
+        source_mode = follow_up_source_mode(note)
+        record_status = follow_up_record_status(note) or "open"
+        is_open = record_status == "open"
+        schedule = classify_review_schedule(note.review_date, ref_date)
+        in_roster = note.person_id in members
+        if not in_roster:
+            contrast = {
+                "status": "pending",
+                "reason": "transferred_out",
+                "note": "已离班，本页不跨当前名册读取后续成绩",
+            }
+        else:
+            try:
+                contrast = review_contrast(db, ctx, note, as_of=ref_date)
+            except InvalidScopeParam:
+                contrast = {
+                    "status": "pending",
+                    "reason": "unsupported_metric",
+                    "note": "目标指标不适用于当前学段，请在学生档案核对",
+                }
+        targets = target_items(note)
+        priority = (
+            4
+            if not is_open
+            else 0
+            if schedule["overdue"]
+            else 1
+            if schedule["due_today"]
+            else 2
+            if contrast["status"] == "ready"
+            else 3
+        )
+        all_records.append(
+            {
+                "id": note.id,
+                "person_id": note.person_id,
+                "name": names.get(note.person_id),
+                "in_current_roster": in_roster,
+                "record_kind": record_kind,
+                "source_mode": source_mode,
+                "problem": note.problem,
+                "measures": note.measures,
+                "follow_up": note.follow_up,
+                "content": note.content,
+                "subject": note.subject_scope,
+                "start_date": (note.start_date or note.date).isoformat(),
+                "review_date": note.review_date.isoformat() if note.review_date else None,
+                "record_status": record_status,
+                "is_open": is_open,
+                "due": schedule["due"],
+                "overdue": schedule["overdue"],
+                "due_today": schedule["due_today"],
+                "upcoming_7d": schedule["upcoming_7d"],
+                "past_7d_due": schedule["past_7d_due"],
+                "schedule_bucket": schedule["schedule_bucket"],
+                "days_until_due": schedule["days_until_due"],
+                "metric": note.target_metric,
+                "targets": targets,
+                "target_summary": contrast.get("target_summary"),
+                "metric_label": (
+                    "普通跟进提醒（无成绩指标）"
+                    if record_kind == "reminder"
+                    else options.get(note.target_metric, "未设定或不适用的目标指标")
+                ),
+                "contrast": contrast,
+                "priority": priority,
+            }
+        )
+
+    all_records.sort(key=lambda r: (r["priority"], r["review_date"] or "9999", r["id"]))
+    counts = _record_bucket_counts(all_records)
+    reminders = [r for r in all_records if r["record_kind"] == "reminder"]
+    interventions = [r for r in all_records if r["record_kind"] == "intervention"]
+    units = {
+        "reminders": _record_bucket_counts(reminders),
+        "interventions": _record_bucket_counts(interventions),
+        "targets": _target_unit_counts(all_records),
+        "persons": _person_unit_counts(all_records),
+    }
+    matched = [r for r in all_records if matches_follow_up_filter(r, filter_key, kind)]
+    return {
+        "as_of": ref_date.isoformat(),
+        "timezone": tz_label,
+        "active_filter": filter_key,
+        "active_kind": kind,
+        "matched_n": len(matched),
+        "records": matched,
+        "summary": {
+            "total_n": counts["total_n"],
+            "due_n": counts["due_n"],
+            "ready_n": counts["ready_n"],
+            "pending_n": counts["pending_n"],
+        },
+        "counts": counts,
+        "units": units,
+        "date_windows": review_date_windows(ref_date, tz_label),
+    }
 
 
 def target_items(note):

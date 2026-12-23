@@ -44,6 +44,7 @@ CALC_VERSION = "p2-v1"
 
 # ── pending 原因词表（契约 §5.2：pending + reason） ──
 PENDING_NO_TARGET_METRIC = "no_target_metric"      # 未设定目标指标
+PENDING_REMINDER_ONLY = "reminder_only"            # 普通提醒（未绑定成绩复查指标）
 PENDING_NO_BASELINE = "no_baseline"                # 无基线值
 PENDING_BASELINE_INCOMPARABLE = "baseline_incomparable"  # 基线缺失/口径与指标不符
 PENDING_NO_COMPARABLE_EXAM = "no_comparable_exam"  # 锚点后无可比考试（含缺考）
@@ -242,7 +243,10 @@ def _single_review_contrast(
     {baseline, latest, change, note}；否则 status="pending" + reason。
     绝不自动标成功/失败。``note`` 须已通过域/作用域校验（路由层负责）。
     """
-    as_of = as_of or ctx.as_of
+    from app.diagnosis.interventions import classify_review_schedule, resolve_as_of
+
+    as_of, _tz_label = resolve_as_of(ctx, as_of=as_of)
+    schedule = classify_review_schedule(note.review_date, as_of)
     envelope: Dict[str, Any] = {
         "calc_version": CALC_VERSION,
         "follow_up_id": note.id,
@@ -251,15 +255,26 @@ def _single_review_contrast(
         "review": {
             "start_date": note.start_date.isoformat() if note.start_date else None,
             "review_date": note.review_date.isoformat() if note.review_date else None,
-            "due": bool(note.review_date is not None and as_of >= note.review_date),
+            "due": schedule["due"],
+            "schedule_bucket": schedule["schedule_bucket"],
         },
     }
 
     # 锚点：start_date 缺省回落档案日期（该干预记录的起点）
     anchor = note.start_date or note.date
-    due = note.review_date is not None and as_of >= note.review_date
+    due = schedule["due"]
 
     if not (note.target_metric or "").strip():
+        if (
+            getattr(note, "status", None) is None
+            and not getattr(note, "targets", None)
+            and (getattr(note, "follow_up", None) or "").strip()
+        ):
+            return _pending(
+                envelope,
+                PENDING_REMINDER_ONLY,
+                "该记录为普通跟进提醒（未绑定成绩复查指标），请结合学生档案核对处理。",
+            )
         return _pending(
             envelope, PENDING_NO_TARGET_METRIC,
             "该干预未设定目标指标，无法生成对照；请在干预卡补充 target_metric。",
@@ -412,33 +427,47 @@ def _pending(envelope: dict, reason: str, human: str) -> dict:
 def review_contrast(db, ctx, note, as_of=None):
     """Per-metric results plus a compatible representative at the root."""
     from types import SimpleNamespace
-    from app.diagnosis.interventions import target_items
+    from app.diagnosis.interventions import classify_review_schedule, resolve_as_of, target_items
+
+    ref_date, _tz_label = resolve_as_of(ctx, as_of=as_of)
+    schedule = classify_review_schedule(note.review_date, ref_date)
     results = []
     for item in target_items(note):
         proxy = SimpleNamespace(id=note.id, person_id=note.person_id, date=note.date,
             start_date=note.start_date, review_date=note.review_date,
             target_metric=item['metric'], baseline_value=item['baseline_value'])
-        # Preserve compatibility for old callers which edit the legacy first baseline.
-        if item['metric'] == note.target_metric and (note.baseline_value or {}).get('source') != 'attention-v1':
+        # Preserve compatibility for old callers which edit the legacy first baseline,
+        # without clobbering a valid target baseline when legacy note.baseline_value is None.
+        if (
+            item['metric'] == note.target_metric
+            and note.baseline_value is not None
+            and (note.baseline_value or {}).get('source') != 'attention-v1'
+        ):
             proxy.baseline_value = note.baseline_value
         try:
-            result = _single_review_contrast(db, ctx, proxy, as_of)
+            result = _single_review_contrast(db, ctx, proxy, ref_date)
         except InvalidScopeParam:
             result = {'calc_version': CALC_VERSION, 'follow_up_id': note.id, 'person_id': note.person_id,
-                      'as_of': (as_of or ctx.as_of).isoformat(),
+                      'as_of': ref_date.isoformat(),
                       'review': {'start_date': note.start_date.isoformat() if note.start_date else None,
                                  'review_date': note.review_date.isoformat() if note.review_date else None,
-                                 'due': bool(note.review_date and (as_of or ctx.as_of) >= note.review_date)},
+                                 'due': schedule['due'],
+                                 'schedule_bucket': schedule['schedule_bucket']},
                       'status': 'pending', 'reason': 'unsupported_metric',
                       'note': '目标指标不适用于当前学段，请核对。'}
         results.append(dict(result, metric=item['metric'], target_status=item['status'], closed_at=item['closed_at']))
     if not results:
-        return _single_review_contrast(db, ctx, note, as_of)
+        return _single_review_contrast(db, ctx, note, ref_date)
     active = [r for r in results if r['target_status'] == 'open'] or results
     representative = next((r for r in active if r['status'] == 'ready'), active[0])
     body = {k: v for k, v in representative.items() if k not in ('target_status', 'closed_at')}
     body['results'] = results
-    body['target_summary'] = dict(total_n=len(results), open_n=sum(r['target_status']=='open' for r in results),
-        ready_n=sum(r['target_status']=='open' and r['status']=='ready' for r in results),
-        pending_n=sum(r['target_status']=='open' and r['status']=='pending' for r in results))
+    body['target_summary'] = dict(
+        total_n=len(results),
+        open_n=sum(r['target_status'] == 'open' for r in results),
+        done_n=sum(r['target_status'] == 'done' for r in results),
+        dismissed_n=sum(r['target_status'] == 'dismissed' for r in results),
+        ready_n=sum(r['target_status'] == 'open' and r['status'] == 'ready' for r in results),
+        pending_n=sum(r['target_status'] == 'open' and r['status'] == 'pending' for r in results),
+    )
     return body
