@@ -469,7 +469,7 @@ def _compute_student(
     stability = _stability_indicator(exams, ordered, teaching)
     imbalance = _imbalance_indicator(exams, ordered, teaching)
     homework = _homework_from(scope.mode, events, line_axis_map, as_of)
-    attention = _attention_from(note_rows, as_of, subject=scope.subject if teaching else None)
+    attention = _attention_from(note_rows, as_of, scope=scope)
     notes.extend(_data_quality_notes(exams, ordered, teaching, person_xueji))
 
     # 12.1：只计有有效成绩证据的考试（全缺考/仅登记行不算，绝不充当
@@ -996,14 +996,23 @@ def _homework_from(mode: str, events, line_axis_map, as_of: date) -> dict:
 # ── 指标 6：教师关注（follow_up / note，域内） ──
 
 
-def _attention_from(note_rows, as_of: date, *, subject: Optional[str] = None) -> dict:
-    """教师关注指标（纯装配：吃 _fetch_student_base 的共用档案行）。
+def _attention_from(
+    note_rows,
+    as_of: date,
+    *,
+    scope: Optional[WorkspaceContext] = None,
+    subject: Optional[str] = None,
+) -> dict:
+    """教师关注指标（纯装配：吃 _fetch_student_base / _fetch_class_bases 的共用档案行）。
     as_of 时点纪律：晚于 as_of 的档案不参与（P3 锚点回看）。
-    跟进口径与 interventions.py 统一：兼容仅旧文本、仅结构化与两者并存，
-    以 note.id 去重，避免仅结构化干预被漏计。"""
+    跟进作用域与口径复用 interventions.follow_up_note_in_scope（覆盖仅旧文本、
+    仅结构化、两者并存、attention-v1 快照学年/班级交集与教学域学科隔离，
+    单人与整班批量路径零额外查库）。"""
+    from types import SimpleNamespace
+
     from app.diagnosis.interventions import (
+        follow_up_note_in_scope,
         follow_up_record_status,
-        is_follow_up_note,
         is_follow_up_open,
     )
 
@@ -1016,15 +1025,22 @@ def _attention_from(note_rows, as_of: date, *, subject: Optional[str] = None) ->
         last_contact = {"kind": None, "days_ago": None}
     start30 = _window_start(as_of, th.HOMEWORK_WINDOW_30D)
 
+    effective_scope = scope or SimpleNamespace(
+        mode="teaching" if subject else "homeroom",
+        data_domain="teaching" if subject else "homeroom",
+        subject=subject,
+        academic_year_id=None,
+        class_ids=(),
+        as_of=as_of,
+    )
+
     seen_ids = set()
     open_follow_ups = 0
     done_follow_ups_30d = 0
     for note in rows:
         if note.id is not None and note.id in seen_ids:
             continue
-        if subject and note.subject_scope and note.subject_scope != subject:
-            continue
-        if not is_follow_up_note(note):
+        if not follow_up_note_in_scope(note, effective_scope, as_of=as_of):
             continue
         if note.id is not None:
             seen_ids.add(note.id)

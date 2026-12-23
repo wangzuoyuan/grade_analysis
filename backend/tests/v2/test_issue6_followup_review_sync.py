@@ -536,11 +536,11 @@ def test_date_boundaries_empty_date_past_7d_standalone_and_timezone(issue6_world
     db = w.db
     ref = date(2026, 10, 7)
 
-    def seed_note(pid, review_day, label, *, legacy_only=False):
+    def seed_note(pid, review_day, label, *, legacy_only=False, note_date=date(2026, 9, 15)):
         n = wm.WsStudentNote(
             data_domain="homeroom",
             person_id=pid,
-            date=ref,  # 故意全部设为 ref（今天），验证空日期绝不回落档案日伪造到期
+            date=note_date,
             category="谈话",
             content=label,
             problem=None if legacy_only else label,
@@ -561,8 +561,9 @@ def test_date_boundaries_empty_date_past_7d_standalone_and_timezone(issue6_world
     n_next1 = seed_note(w.s4, ref + timedelta(days=1), "明天(2026-10-08)")
     n_next7_edge = seed_note(w.s4, ref + timedelta(days=7), "未来第7天边界(2026-10-14)")
     n_next8_out = seed_note(w.s5, ref + timedelta(days=8), "未来第8天出窗(2026-10-15)")
-    n_undated_struct = seed_note(w.s5, None, "空日期结构化")
-    n_undated_legacy = seed_note(w.s6, None, "空日期旧文本", legacy_only=True)
+    # 空日期记录的档案日故意设为 ref（今天），验证空 review_date 绝不回落档案日伪造到期
+    n_undated_struct = seed_note(w.s5, None, "空日期结构化", note_date=ref)
+    n_undated_legacy = seed_note(w.s6, None, "空日期旧文本", legacy_only=True, note_date=ref)
     db.commit()
 
     ctx = resolve_workspace_context(
@@ -823,3 +824,279 @@ def test_close_reopen_partial_target_and_class_switching_isolation(client, issue
         f"{API}/homeroom/diagnosis/research/follow-ups",
         params={**h_params, "filter": "invalid_filter"},
     ).status_code == 422
+
+
+def test_review_excludes_exams_after_as_of_and_keeps_exam_on_as_of(issue6_world):
+    """P1 复审回归：到期复查不得提前使用参考日 as_of 之后的考试成绩或缺考记录；
+    参考日当天（exam_date == as_of）的考试正常生效，首页与复查列表保持一致。"""
+    from app.core.context import resolve_workspace_context
+    from app.db import workspace_models as wm
+    from app.diagnosis.action import action_summary
+    from app.diagnosis.focus import follow_ups
+    from app.diagnosis.review import review_contrast
+
+    w = issue6_world
+    db = w.db
+    start_day = w.exam_post_day - timedelta(days=15)  # 早已创建的有效档案
+    due_day = w.exam_post_day - timedelta(days=1)     # 复查考前一日到期（模拟 12/17 到期、12/18 复查考）
+
+    # s1：基线 220 名，唯一复查考在 w.exam_post_day（180 名）
+    n_ready_later = wm.WsStudentNote(
+        data_domain="homeroom",
+        person_id=w.s1,
+        date=start_day,
+        category="谈话",
+        content="主三门跟进",
+        problem="名次偏低",
+        measures="错题面批",
+        target_metric="total:主三门",
+        baseline_value={
+            "metric": "total:主三门",
+            "unit": "rank",
+            "value": 220,
+            "exam_name": "合成基线考",
+            "exam_date": w.exam_base_day.isoformat(),
+            "source": "auto",
+        },
+        start_date=start_day,
+        review_date=due_day,
+        status="open",
+    )
+    # s4：基线 280 名，唯一复查考在 w.exam_post_day 缺考（score=None）
+    n_absent_later = wm.WsStudentNote(
+        data_domain="homeroom",
+        person_id=w.s4,
+        date=start_day,
+        category="谈话",
+        content="缺考场边界验证",
+        problem="阶段下滑",
+        measures="考前梳理",
+        target_metric="total:主三门",
+        baseline_value={
+            "metric": "total:主三门",
+            "unit": "rank",
+            "value": 280,
+            "exam_name": "合成基线考",
+            "exam_date": w.exam_base_day.isoformat(),
+            "source": "auto",
+        },
+        start_date=start_day,
+        review_date=due_day,
+        status="open",
+    )
+    db.add_all([n_ready_later, n_absent_later])
+    db.commit()
+
+    # 参考日 = due_day（复查考前 1 天）：未来考试不可提前可见
+    ctx_before = resolve_workspace_context(
+        db, 1, "homeroom", {"academic_year_id": w.ay_id, "class_id": w.h6_id, "as_of": due_day.isoformat()}
+    )
+    c1_before = review_contrast(db, ctx_before, n_ready_later)
+    assert c1_before["status"] == "pending"
+    assert c1_before["reason"] == "no_comparable_exam"
+    assert c1_before["comparable_exams_n"] == 0
+    assert "latest" not in c1_before
+
+    c4_before = review_contrast(db, ctx_before, n_absent_later)
+    assert c4_before["status"] == "pending"
+    assert c4_before["reason"] == "no_comparable_exam"
+    assert "合成复查考" not in c4_before["note"]  # 未来缺考场不得提前写入缺考提示
+
+    home_before = action_summary(db, ctx_before, w.ay_id)["sections"]["follow_ups"]
+    rev_before = follow_ups(db, ctx_before, filter_key="due")
+    assert (home_before["due_n"], home_before["due_ready_n"], home_before["due_pending_n"]) == (2, 0, 2)
+    assert (rev_before["counts"]["due_n"], rev_before["counts"]["due_ready_n"], rev_before["counts"]["due_pending_n"]) == (2, 0, 2)
+    assert {r["id"] for r in rev_before["records"]} == {n_ready_later.id, n_absent_later.id}
+    assert follow_ups(db, ctx_before, filter_key="due_ready")["records"] == []
+
+    # 参考日 = w.exam_post_day（复查考当天）：当天考试保留，s1 变为 ready，s4 提示当天缺考场
+    ctx_on = resolve_workspace_context(
+        db, 1, "homeroom", {"academic_year_id": w.ay_id, "class_id": w.h6_id, "as_of": w.exam_post_day.isoformat()}
+    )
+    c1_on = review_contrast(db, ctx_on, n_ready_later)
+    assert c1_on["status"] == "ready"
+    assert c1_on["comparable_exams_n"] == 1
+    assert c1_on["latest"]["exam_date"] == w.exam_post_day.isoformat()
+    assert c1_on["change"]["value"] == -40.0
+
+    c4_on = review_contrast(db, ctx_on, n_absent_later)
+    assert c4_on["status"] == "pending"
+    assert c4_on["reason"] == "no_comparable_exam"
+    assert "合成复查考" in c4_on["note"]
+
+    home_on = action_summary(db, ctx_on, w.ay_id)["sections"]["follow_ups"]
+    rev_on_ready = follow_ups(db, ctx_on, filter_key="due_ready")
+    rev_on_pending = follow_ups(db, ctx_on, filter_key="due_pending")
+    assert (home_on["due_n"], home_on["due_ready_n"], home_on["due_pending_n"]) == (2, 1, 1)
+    assert [r["id"] for r in rev_on_ready["records"]] == [n_ready_later.id]
+    assert [r["id"] for r in rev_on_pending["records"]] == [n_absent_later.id]
+
+
+def test_future_dated_notes_excluded_consistently_across_queries_and_features(issue6_world):
+    """P2 复审回归：晚于参考日 as_of 的未来档案，在统一查询、首页、复查列表与学生特征中均不提前计入。"""
+    from app.core.context import resolve_workspace_context
+    from app.db import workspace_models as wm
+    from app.diagnosis.action import action_summary
+    from app.diagnosis.features import class_features, student_features
+    from app.diagnosis.focus import follow_ups
+    from app.diagnosis.interventions import query_follow_ups
+
+    w = issue6_world
+    db = w.db
+    ref = w.today - timedelta(days=5)
+
+    n_current = wm.WsStudentNote(
+        data_domain="homeroom",
+        person_id=w.s1,
+        date=ref - timedelta(days=2),
+        category="谈话",
+        content="已生效跟进",
+        problem="已生效问题",
+        review_date=ref,
+        status="open",
+    )
+    n_future = wm.WsStudentNote(
+        data_domain="homeroom",
+        person_id=w.s1,
+        date=ref + timedelta(days=1),
+        category="谈话",
+        content="未来日期跟进",
+        problem="未来生效问题",
+        review_date=ref + timedelta(days=7),
+        status="open",
+    )
+    db.add_all([n_current, n_future])
+    db.commit()
+
+    ctx_ref = resolve_workspace_context(
+        db, 1, "homeroom", {"academic_year_id": w.ay_id, "class_id": w.h6_id, "as_of": ref.isoformat()}
+    )
+    assert [r["id"] for r in query_follow_ups(db, ctx_ref)["records"]] == [n_current.id]
+    assert action_summary(db, ctx_ref, w.ay_id)["sections"]["follow_ups"]["open_n"] == 1
+    assert follow_ups(db, ctx_ref)["counts"]["open_n"] == 1
+    assert student_features(db, ctx_ref, w.s1, w.ay_id)["indicators"]["teacher_attention"]["open_follow_ups"] == 1
+    cls_s1 = next(r for r in class_features(db, ctx_ref, w.ay_id)["students"] if r["person_id"] == w.s1)
+    assert cls_s1["features"]["indicators"]["teacher_attention"]["open_follow_ups"] == 1
+
+    # 推进至 ref + 1 天：未来记录生效，所有路径同步变为 2 条
+    ctx_next = resolve_workspace_context(
+        db, 1, "homeroom", {"academic_year_id": w.ay_id, "class_id": w.h6_id, "as_of": (ref + timedelta(days=1)).isoformat()}
+    )
+    assert {r["id"] for r in query_follow_ups(db, ctx_next)["records"]} == {n_current.id, n_future.id}
+    assert action_summary(db, ctx_next, w.ay_id)["sections"]["follow_ups"]["open_n"] == 2
+    assert student_features(db, ctx_next, w.s1, w.ay_id)["indicators"]["teacher_attention"]["open_follow_ups"] == 2
+    cls_s1_next = next(r for r in class_features(db, ctx_next, w.ay_id)["students"] if r["person_id"] == w.s1)
+    assert cls_s1_next["features"]["indicators"]["teacher_attention"]["open_follow_ups"] == 2
+
+
+def test_teaching_attention_snapshot_scope_consistent_between_features_and_unified_query(issue6_world):
+    """P2 复审回归：跨教学班/跨学年的 attention-v1 快照记录，在 query_follow_ups、
+    action_summary、student_features 与 class_features 全部路径保持完全一致，
+    覆盖异班、异学年、同班与无快照旧记录四种情况。"""
+    from app.core.context import resolve_workspace_context
+    from app.db import workspace_models as wm
+    from app.diagnosis.action import action_summary
+    from app.diagnosis.features import class_features, student_features
+    from app.diagnosis.interventions import query_follow_ups
+
+    w = issue6_world
+    db = w.db
+    note_day = w.today - timedelta(days=3)
+
+    # 1) 异班快照（同学年、同科、class_ids=[T8]）：在 T6 查询时全部路径均应排除
+    n_other_class = wm.WsStudentNote(
+        data_domain="teaching",
+        person_id=w.t6_a,
+        date=note_day,
+        category="观察",
+        content="原T8班关注跟进",
+        problem="原班波动",
+        measures="原班辅导",
+        subject_scope="物理",
+        baseline_value={
+            "source": "attention-v1",
+            "academic_year_id": w.ay_id,
+            "class_ids": [w.t8_id],
+            "subject": "物理",
+        },
+        start_date=note_day,
+        review_date=w.today,
+        status="open",
+    )
+    # 2) 异学年快照（同班、同科、academic_year_id=其他学年）：全部路径均应排除
+    n_other_year = wm.WsStudentNote(
+        data_domain="teaching",
+        person_id=w.t6_a,
+        date=note_day,
+        category="观察",
+        content="异学年关注跟进",
+        problem="异学年波动",
+        measures="异学年辅导",
+        subject_scope="物理",
+        baseline_value={
+            "source": "attention-v1",
+            "academic_year_id": w.ay_id + 999,
+            "class_ids": [w.t6_id],
+            "subject": "物理",
+        },
+        start_date=note_day,
+        review_date=w.today,
+        status="open",
+    )
+    db.add_all([n_other_class, n_other_year])
+    db.commit()
+
+    ctx_t6 = resolve_workspace_context(
+        db, 1, "teaching", {"academic_year_id": w.ay_id, "teaching_class_id": w.t6_id, "subject": "物理"}
+    )
+    # 仅有异班 + 异学年快照时：四条路径均为 0
+    assert query_follow_ups(db, ctx_t6)["counts"]["open_n"] == 0
+    assert action_summary(db, ctx_t6, w.ay_id)["sections"]["follow_ups"]["open_n"] == 0
+    assert student_features(db, ctx_t6, w.t6_a, w.ay_id)["indicators"]["teacher_attention"]["open_follow_ups"] == 0
+    cls_row_0 = next(r for r in class_features(db, ctx_t6, w.ay_id)["students"] if r["person_id"] == w.t6_a)
+    assert cls_row_0["features"]["indicators"]["teacher_attention"]["open_follow_ups"] == 0
+
+    # 3) 同班快照（同学年、同科、class_ids=[T6]）+ 4) 无快照旧文本记录：全部路径均计入（共 2 条）
+    n_same_class = wm.WsStudentNote(
+        data_domain="teaching",
+        person_id=w.t6_a,
+        date=note_day,
+        category="观察",
+        content="本班关注跟进",
+        problem="T6物理波动",
+        measures="面批实验题",
+        subject_scope="物理",
+        baseline_value={
+            "source": "attention-v1",
+            "academic_year_id": w.ay_id,
+            "class_ids": [w.t6_id],
+            "subject": "物理",
+        },
+        start_date=note_day,
+        review_date=w.today,
+        status="open",
+    )
+    n_legacy_no_snap = wm.WsStudentNote(
+        data_domain="teaching",
+        person_id=w.t6_a,
+        date=note_day,
+        category="谈话",
+        content="无快照旧文本提醒",
+        follow_up="检查物理错题本",
+        follow_up_done=0,
+        subject_scope="物理",
+        baseline_value=None,
+        review_date=w.today,
+        status=None,
+    )
+    db.add_all([n_same_class, n_legacy_no_snap])
+    db.commit()
+
+    q_res = query_follow_ups(db, ctx_t6)
+    assert q_res["counts"]["open_n"] == 2
+    assert {r["id"] for r in q_res["records"]} == {n_same_class.id, n_legacy_no_snap.id}
+    assert action_summary(db, ctx_t6, w.ay_id)["sections"]["follow_ups"]["open_n"] == 2
+    assert student_features(db, ctx_t6, w.t6_a, w.ay_id)["indicators"]["teacher_attention"]["open_follow_ups"] == 2
+    cls_row_2 = next(r for r in class_features(db, ctx_t6, w.ay_id)["students"] if r["person_id"] == w.t6_a)
+    assert cls_row_2["features"]["indicators"]["teacher_attention"]["open_follow_ups"] == 2
+

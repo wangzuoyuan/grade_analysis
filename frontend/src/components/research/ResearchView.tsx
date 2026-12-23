@@ -34,12 +34,32 @@ export function ResearchView() {
   const router = useRouter()
   const pathname = usePathname()
   const searchParams = useSearchParams()
-  const {mode, filter, scope, scopeError, generation} = useWorkspace()
+  const {mode, filter, setFilter, scope, scopeError, generation} = useWorkspace()
   const urlTab = searchParams.get('tab') === 'reviews' ? 'reviews' : 'focus'
   const urlFilter = parseFollowUpFilter(searchParams.get('filter'), 'actionable')
-  const academicYearId = parsePositiveInt(searchParams.get('academic_year_id')) ?? filter.academic_year_id
-  const classId = parsePositiveInt(searchParams.get('class_id')) ?? filter.class_id
+  const urlAcademicYearId = parsePositiveInt(searchParams.get('academic_year_id'))
+  const urlClassId = parsePositiveInt(searchParams.get('class_id'))
+  const academicYearId = urlAcademicYearId ?? filter.academic_year_id
+  const classId = urlClassId ?? filter.class_id
   const scopeQ = useMemo(() => ({academic_year_id: academicYearId, class_id: classId}), [academicYearId, classId])
+  const lastSyncedUrlScopeRef = useRef<string>('')
+  useEffect(() => {
+    if (mode !== 'homeroom') return
+    if (urlAcademicYearId === undefined && urlClassId === undefined) return
+    const key = `${urlAcademicYearId ?? ''}:${urlClassId ?? ''}`
+    if (lastSyncedUrlScopeRef.current === key) return
+    lastSyncedUrlScopeRef.current = key
+    const patch: {academic_year_id?: number; class_id?: number} = {}
+    if (urlAcademicYearId !== undefined && filter.academic_year_id !== urlAcademicYearId) {
+      patch.academic_year_id = urlAcademicYearId
+    }
+    if (urlClassId !== undefined && filter.class_id !== urlClassId) {
+      patch.class_id = urlClassId
+    }
+    if (Object.keys(patch).length > 0) {
+      setFilter(patch)
+    }
+  }, [mode, urlAcademicYearId, urlClassId, filter.academic_year_id, filter.class_id, setFilter])
   const [tab, setTab] = useState<'focus'|'reviews'>(urlTab)
   useEffect(() => {
     setTab(urlTab)

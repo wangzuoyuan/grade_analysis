@@ -16,6 +16,21 @@ const focusApi = read('../src/components/research/focus-api.ts')
 const interventionCard = read('../src/components/student/InterventionCard.tsx')
 const studentNotes = read('../src/components/StudentNotes.tsx')
 const teachingAttention = read('../src/components/dashboard/TeachingAttention.tsx')
+const profileView = read('../src/components/students/HomeroomProfileView.tsx')
+
+function loadFocusApiModule() {
+  const compiled = ts.transpileModule(focusApi, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  const mod = { exports: {} }
+  vm.runInNewContext(compiled, {
+    module: mod,
+    exports: mod.exports,
+    URLSearchParams,
+    String,
+  })
+  return mod.exports
+}
 
 function loadSyncModule() {
   const compiled = ts.transpileModule(syncSrc, {
@@ -111,4 +126,33 @@ test('Issue #6：教学看板最小接线、切班联动与学生档案本地日
 
   assert.match(teachingAttention, /notifyFollowUpChanged\(\)/, '教学优先关注结案后广播刷新')
   assert.match(teachingAttention, /subscribeFollowUpChanged/, '教学优先关注订阅变更')
+})
+
+test('Issue #6 PR复审修复：深链作用域贯通学生档案 + 教学抽屉切筛选失败清空陈旧结果并可重试', () => {
+  const focus = loadFocusApiModule()
+  assert.equal(focus.profileHref(2), '/homeroom/profile?person_id=2')
+  assert.equal(
+    focus.profileHref(2, { academic_year_id: 3, class_id: 6 }),
+    '/homeroom/profile?person_id=2&academic_year_id=3&class_id=6',
+  )
+  assert.equal(
+    focus.profileHref(2, { academic_year_id: 3 }),
+    '/homeroom/profile?person_id=2&academic_year_id=3',
+  )
+
+  // ResearchView 与 HomeroomProfileView 均同步显式 URL 学年/班级范围，FollowUpReview 链接透传 scopeQ
+  assert.match(researchView, /lastSyncedUrlScopeRef/, 'ResearchView 同步 URL 显式范围到工作台且避免覆盖后续手动切换')
+  assert.match(researchView, /setFilter\(patch\)/, 'ResearchView 将书签 URL 范围回写工作台筛选')
+  assert.match(followUpReview, /profileHref\(record\.person_id, scopeQ\)/, '复查表学生与操作链接均携带 scopeQ')
+  assert.match(profileView, /searchParams\.get\('academic_year_id'\)/, 'HomeroomProfileView 读取深链 academic_year_id')
+  assert.match(profileView, /searchParams\.get\('class_id'\)/, 'HomeroomProfileView 读取深链 class_id')
+  assert.match(profileView, /lastSyncedUrlScopeRef/, 'HomeroomProfileView 同步深链范围到工作台')
+
+  // TeachingFollowUpSummary：发起新请求前清空 listData、请求失败清空 listData 并展示带重试的错误提示
+  assert.match(dashboard, /const seq = \+\+listSeqRef\.current/, '教学抽屉按请求序号作废迟到响应')
+  assert.match(dashboard, /setListData\(null\)\s*\n\s*setListError\(null\)\s*\n\s*setListLoading\(true\)/, '发起新筛选请求前清空旧列表数据')
+  assert.match(dashboard, /setListData\(null\)\s*\n\s*setListError\(err instanceof Error/, '请求失败时清空陈旧列表并设置错误状态')
+  assert.match(dashboard, /listError \? \(\s*<div role="alert"/, '抽屉错误状态展示 role="alert"')
+  assert.match(dashboard, /onClick=\{\(\) => setListRetry\(\(n\) => n \+ 1\)\}/, '抽屉失败后提供重试按钮')
+  assert.match(dashboard, /setActionError\(err instanceof Error/, '结案/重开失败展示错误提示而非静默吞错')
 })

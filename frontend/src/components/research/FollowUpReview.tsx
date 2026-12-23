@@ -188,14 +188,14 @@ export function FollowUpReview({
         </button>
         <button type="button" onClick={() => setReload(r => r + 1)} className="ml-auto text-xs text-brand-700 hover:underline">刷新复查结果</button>
       </div>
-      {records.length === 0 ? <div className="rounded-lg border border-dashed border-sky-200 bg-sky-50/50 p-6 text-sm text-slate-500">{(counts?.total_n ?? data.summary.total_n) === 0 ? '暂无已建档的跟进。可以在学生档案中记录问题、措施和复查目标。' : '当前筛选下暂无记录，可查看全部未关闭或全部记录。'}<Link href="/homeroom/profile" className="mt-3 block text-brand-700 hover:underline">前往学生档案</Link></div> : <Table>
+      {records.length === 0 ? <div className="rounded-lg border border-dashed border-sky-200 bg-sky-50/50 p-6 text-sm text-slate-500">{(counts?.total_n ?? data.summary.total_n) === 0 ? '暂无已建档的跟进。可以在学生档案中记录问题、措施和复查目标。' : '当前筛选下暂无记录，可查看全部未关闭或全部记录。'}<Link href={scopeQ.academic_year_id || scopeQ.class_id ? `/homeroom/profile?${new URLSearchParams({...(scopeQ.academic_year_id ? {academic_year_id: String(scopeQ.academic_year_id)} : {}), ...(scopeQ.class_id ? {class_id: String(scopeQ.class_id)} : {})}).toString()}` : '/homeroom/profile'} className="mt-3 block text-brand-700 hover:underline">前往学生档案</Link></div> : <Table>
         <TableHeader><TableRow><TableHead>学生与关注问题</TableHead><TableHead>措施与时间</TableHead><TableHead>目标与事实对照</TableHead><TableHead>记录状态</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
         <TableBody>{records.map(record => {
           const scheduleMeta = scheduleBadgeMeta[record.schedule_bucket ?? (record.due ? 'overdue' : 'undated')]
           return <TableRow key={record.id} data-testid="review-record-row" data-record-id={record.id}>
           <TableCell className="min-w-[130px] align-top">
             <div className="flex flex-wrap items-center gap-1.5">
-              {record.in_current_roster ? <Link href={profileHref(record.person_id)} className="font-semibold text-brand-700 hover:underline">{record.name ?? `学生 ${record.person_id}`}</Link> : <span className="font-semibold text-slate-600">{record.name ?? `学生 ${record.person_id}`}</span>}
+              {record.in_current_roster ? <Link href={profileHref(record.person_id, scopeQ)} className="font-semibold text-brand-700 hover:underline">{record.name ?? `学生 ${record.person_id}`}</Link> : <span className="font-semibold text-slate-600">{record.name ?? `学生 ${record.person_id}`}</span>}
               <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">{record.record_kind === 'reminder' ? '普通提醒' : '干预记录'}</span>
             </div>
             <p className="mt-1 text-xs text-slate-500">{record.problem || record.follow_up || record.content || '未填写关注问题'}</p>
@@ -225,7 +225,7 @@ export function FollowUpReview({
                 {busyId === record.id ? '处理中…' : record.record_status === 'open' ? '结案关闭' : '重新打开'}
               </button>
             ) : null}
-            {record.in_current_roster ? <Link href={profileHref(record.person_id)} className="block text-xs font-medium text-brand-700 hover:underline">查看／记录观察</Link> : <span className="text-xs text-slate-500">已离班，保留记录</span>}
+            {record.in_current_roster ? <Link href={profileHref(record.person_id, scopeQ)} className="block text-xs font-medium text-brand-700 hover:underline">查看／记录观察</Link> : <span className="text-xs text-slate-500">已离班，保留记录</span>}
           </TableCell>
         </TableRow>})}</TableBody>
       </Table>}

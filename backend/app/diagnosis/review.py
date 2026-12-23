@@ -317,9 +317,10 @@ def _single_review_contrast(
             f"基线值缺失、单位与目标指标不符或超出合理范围（{unit_hint}），无法生成对照。",
         )
 
-    # 可比考试：锚点（含当日）之后、日期确切、指标值可解析的场
+    # 可比考试：锚点（含当日）至参考日（含当日）之间、日期确切、指标值可解析的场；
+    # 严格排除晚于 as_of 的未来考试，避免历史/到期复查提前读取参考日之后的成绩。
     points = metric_points(db, ctx, note.person_id, metric)
-    comparable = [p for p in points if _is_comparable_after(p, anchor)]
+    comparable = [p for p in points if _is_comparable_after(p, anchor, as_of)]
     envelope["comparable_exams_n"] = len(comparable)
     if not comparable:
         if due:
@@ -327,7 +328,8 @@ def _single_review_contrast(
                 {"exam_name": p["exam_name"], "exam_date": p["exam_date"],
                  "missing_reason": p["missing_reason"]}
                 for p in points
-                if p["exam_date"] is not None and p["exam_date"] >= anchor.isoformat()
+                if (parsed := _parse_exact_exam_date(p)) is not None
+                and anchor <= parsed <= as_of
                 and p["value"] is None
             ]
             detail = "复查日已到，但该生在开始日之后没有可比考试"
@@ -386,19 +388,30 @@ def _numeric_baseline_value(baseline: dict, unit: str) -> Optional[float]:
     return value
 
 
-def _is_comparable_after(point: dict, anchor: date) -> bool:
-    """锚点（含当日）之后的可比点：日期确切 + 指标值可解析。
-
-    月份精度（"2025-09"）与任何不可解析日期都不构成可比证据（无法证明
-    在锚点之后），返回 False 而不是崩溃——真实库以月精度为主。"""
+def _parse_exact_exam_date(point: dict) -> Optional[date]:
+    """解析精确考试日（YYYY-MM-DD）；月份精度（如 "2025-09"）或空值返回 None。"""
     exam_date = point.get("exam_date")
     if exam_date is None:
-        return False
+        return None
     try:
-        parsed = date.fromisoformat(exam_date)
+        return date.fromisoformat(exam_date)
     except (ValueError, TypeError):
+        return None
+
+
+def _is_comparable_after(
+    point: dict, anchor: date, as_of: Optional[date] = None
+) -> bool:
+    """锚点（含当日）至参考日 as_of（含当日）内的可比点：日期确切 + 指标值可解析。
+
+    月份精度（"2025-09"）与任何不可解析日期都不构成可比证据（无法证明
+    在锚点与参考日窗口内），返回 False 而不是崩溃——真实库以月精度为主。"""
+    parsed = _parse_exact_exam_date(point)
+    if parsed is None:
         return False
     if parsed < anchor:
+        return False
+    if as_of is not None and parsed > as_of:
         return False
     return point.get("value") is not None
 

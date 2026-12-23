@@ -250,22 +250,69 @@ def class_history_person_ids(
     return {row[0] for row in rows}
 
 
+def follow_up_note_in_scope(
+    note: WsStudentNote,
+    ctx: Any,
+    *,
+    as_of: Optional[date] = None,
+) -> bool:
+    """单条跟进/干预记录是否落入当前工作台作用域（单生特征、整班批量特征与统一复查查询共用）。
+
+    纯内存判定、零额外查库，确保单人/整班/首页/复查列表口径严格一致：
+    - 必须为有效跟进/干预记录（仅旧文本、仅结构化或两者并存）；
+    - 记录日期不得晚于参考日 as_of（排除未来日期档案）；
+    - 若携带 attention-v1 快照：
+      * academic_year_id（非空时）必须与当前学年一致；
+      * class_ids（非空时）必须与当前班级集合有交集；
+    - 教学域排除明确归属其他学科（note.subject_scope != ctx.subject）的记录。
+    """
+    if not is_follow_up_note(note):
+        return False
+    ref_date = as_of if as_of is not None else getattr(ctx, "as_of", None)
+    if ref_date is not None and note.date is not None and note.date > ref_date:
+        return False
+    snapshot = note.baseline_value if isinstance(note.baseline_value, dict) else None
+    if snapshot and snapshot.get("source") == "attention-v1":
+        ctx_ay = getattr(ctx, "academic_year_id", None)
+        snap_ay = snapshot.get("academic_year_id")
+        if snap_ay is not None and ctx_ay is not None and snap_ay != ctx_ay:
+            return False
+        snap_classes = snapshot.get("class_ids") or []
+        ctx_classes = getattr(ctx, "class_ids", ()) or ()
+        if snap_classes and ctx_classes and not set(snap_classes).intersection(ctx_classes):
+            return False
+    mode = getattr(ctx, "mode", None) or getattr(ctx, "data_domain", None)
+    ctx_subject = getattr(ctx, "subject", None)
+    if (
+        mode == "teaching"
+        and note.subject_scope
+        and ctx_subject
+        and note.subject_scope != ctx_subject
+    ):
+        return False
+    return True
+
+
 def scoped_follow_up_notes(
     db: Session,
     ctx: WorkspaceContext,
+    *,
+    as_of: Optional[date] = None,
 ) -> List[WsStudentNote]:
     """统一作用域内的全部跟进/干预记录（按记录 ID 去重，兼容旧文本+结构化）。
 
-    约束（与 N01 域隔离、班级边界及教学学科边界严格一致）：
+    约束（与 N01 域隔离、班级边界、参考日及教学学科边界严格一致）：
     - 仅本域（data_domain == ctx.data_domain）且排除系统内部辅助行；
     - 人 ∈ 本班当前在册成员 ∪ 本班学年内合法历史成员（空范围绝不放宽）；
-    - attention-v1 快照记录受其所属学年和教学班交集约束（切班不串班）；
-    - 教学域排除明确归属其他学科（subject_scope != ctx.subject）的记录；
+    - 经共用 ``follow_up_note_in_scope`` 统一校验参考日（排除未来日期档案）、
+      attention-v1 快照学年/班级交集及教学域学科边界；
     - 仅以 note.id 去重：多目标不放大行数，旧文本与结构化并存不双计，同人多条全部保留。
     """
     if not ctx.class_ids and not ctx.member_person_ids:
         return []
     from app.api.students_mgmt import _human_notes_filter
+
+    ref_date = as_of if as_of is not None else getattr(ctx, "as_of", None)
 
     rows = (
         db.query(WsStudentNote)
@@ -296,25 +343,7 @@ def scoped_follow_up_notes(
             continue
         if note.person_id not in qualified:
             continue
-        if not is_follow_up_note(note):
-            continue
-        snapshot = note.baseline_value if isinstance(note.baseline_value, dict) else None
-        if snapshot and snapshot.get("source") == "attention-v1":
-            if (
-                snapshot.get("academic_year_id") is not None
-                and ctx.academic_year_id is not None
-                and snapshot.get("academic_year_id") != ctx.academic_year_id
-            ):
-                continue
-            snap_classes = snapshot.get("class_ids") or []
-            if snap_classes and ctx.class_ids and not set(snap_classes).intersection(ctx.class_ids):
-                continue
-        if (
-            ctx.mode == "teaching"
-            and note.subject_scope
-            and ctx.subject
-            and note.subject_scope != ctx.subject
-        ):
+        if not follow_up_note_in_scope(note, ctx, as_of=ref_date):
             continue
         seen_ids.add(note.id)
         result.append(note)
@@ -498,7 +527,7 @@ def query_follow_ups(
     from app.diagnosis.review import review_contrast
 
     ref_date, tz_label = resolve_as_of(ctx, as_of=as_of, tz_name=tz_name)
-    notes = scoped_follow_up_notes(db, ctx)
+    notes = scoped_follow_up_notes(db, ctx, as_of=ref_date)
     names = q.names_for(db, [n.person_id for n in notes])
     options = {m["value"]: m["label"] for m in _metric_options(db, ctx)}
     members = set(ctx.member_person_ids)

@@ -87,4 +87,13 @@ export function formatChange(value: number | null | undefined, unit: string): st
   if (unit === 'percentile') return `相对位置${value < 0 ? '上升' : '下降'} ${magnitude} 个百分点`
   return `${value < 0 ? '下降' : '上升'} ${magnitude} 分`
 }
-export function profileHref(personId: number): string {return `/homeroom/profile?person_id=${personId}`}
+export function profileHref(personId: number, scope?: ScopeQuery): string {
+  const params = new URLSearchParams({person_id: String(personId)})
+  if (typeof scope?.academic_year_id === 'number') {
+    params.set('academic_year_id', String(scope.academic_year_id))
+  }
+  if (typeof scope?.class_id === 'number') {
+    params.set('class_id', String(scope.class_id))
+  }
+  return `/homeroom/profile?${params.toString()}`
+}

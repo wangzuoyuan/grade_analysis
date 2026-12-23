@@ -228,8 +228,12 @@ function TeachingFollowUpSummary({
   const [activeFilter, setActiveFilter] = useState<FollowUpFilterKey | null>(null)
   const [listData, setListData] = useState<FollowUps | null>(null)
   const [listLoading, setListLoading] = useState(false)
+  const [listError, setListError] = useState<string | null>(null)
+  const [listRetry, setListRetry] = useState(0)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [syncNonce, setSyncNonce] = useState(0)
+  const listSeqRef = useRef(0)
 
   useEffect(() => subscribeFollowUpChanged(() => setSyncNonce((n) => n + 1)), [])
 
@@ -265,10 +269,16 @@ function TeachingFollowUpSummary({
 
   useEffect(() => {
     if (!activeFilter) {
+      listSeqRef.current += 1
       setListData(null)
+      setListError(null)
+      setListLoading(false)
       return
     }
+    const seq = ++listSeqRef.current
     const abort = new AbortController()
+    setListData(null)
+    setListError(null)
     setListLoading(true)
     researchGet<FollowUps>(
       TEACHING_FOLLOW_UPS_ENDPOINT,
@@ -276,13 +286,21 @@ function TeachingFollowUpSummary({
       abort.signal,
     )
       .then((res) => {
+        if (seq !== listSeqRef.current) return
         setListData(res)
+        setListError(null)
         setListLoading(false)
       })
-      .catch(() => {
-        if (!abort.signal.aborted) setListLoading(false)
+      .catch((err: unknown) => {
+        if (abort.signal.aborted || seq !== listSeqRef.current) return
+        setListData(null)
+        setListError(err instanceof Error ? err.message : '复查明细加载失败，请重试')
+        setListLoading(false)
       })
-    return () => abort.abort()
+    return () => {
+      listSeqRef.current += 1
+      abort.abort()
+    }
   }, [
     activeFilter,
     scopeQuery.academic_year_id,
@@ -290,12 +308,14 @@ function TeachingFollowUpSummary({
     scopeQuery.subject,
     reloadToken,
     syncNonce,
+    listRetry,
   ])
 
   async function toggleStatus(record: FollowUpRecord) {
     if (busyId != null) return
     const isOpen = record.record_status === 'open'
     setBusyId(record.id)
+    setActionError(null)
     try {
       if (record.record_kind === 'reminder') {
         await patchNote('teaching', record.id, { follow_up_done: isOpen ? 1 : 0 }, scopeQuery)
@@ -303,6 +323,8 @@ function TeachingFollowUpSummary({
         await patchFollowUp('teaching', record.id, { status: isOpen ? 'done' : 'open' }, scopeQuery)
       }
       notifyFollowUpChanged()
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : '状态更新失败，请重试')
     } finally {
       setBusyId(null)
     }
@@ -366,8 +388,22 @@ function TeachingFollowUpSummary({
         ) : null}
         {activeFilter ? (
           <div data-testid="teaching-followup-drawer" className="rounded-lg border border-slate-100 bg-slate-50/70 p-3">
+            {actionError ? (
+              <p role="alert" className="mb-2 text-xs text-rose-700">{actionError}</p>
+            ) : null}
             {listLoading ? (
               <p className="text-xs text-slate-500">正在加载复查明细…</p>
+            ) : listError ? (
+              <div role="alert" className="flex items-center justify-between gap-2 text-xs text-amber-800">
+                <span>{listError}</span>
+                <button
+                  type="button"
+                  onClick={() => setListRetry((n) => n + 1)}
+                  className="shrink-0 underline hover:text-amber-950"
+                >
+                  重试
+                </button>
+              </div>
             ) : !listData || listData.records.length === 0 ? (
               <p className="text-xs text-slate-500">当前筛选下暂无跟进记录。</p>
             ) : (
