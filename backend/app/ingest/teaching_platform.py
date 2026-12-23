@@ -132,6 +132,8 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
         if "等级人数" in h and h != "等级人数及比率" and subject not in h:
             raise ValueError("质量表学科表头与所选学科不一致")
     metric_cols, band_cols = {}, {}
+    paper_col = next((i + 1 for i, h in enumerate(tops) if h in ("卷别", "试卷类型", "试卷")), None)
+    full_score_col = next((i + 1 for i, h in enumerate(tops) if h in ("满分", "卷面满分")), None)
     last_band = None
     for c,(top,sub) in enumerate(zip(tops,subs),1):
         if sub in ("应考","实考"):
@@ -152,6 +154,16 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
     if not is_g1 and set(band_cols) != set(GRADE_LABELS.values()):
         raise ValueError("质量表须完整包含 A+ 至 E 的 11 档表头")
     band_order=sorted(band_cols,key=lambda b:next(i for i,p in enumerate(("优秀","良好","合格","低分")) if b.startswith(p))) if is_g1 else list(GRADE_LABELS.values())
+    # 高一若表头显式标注分数段上限（如「优秀人数（150-128）」或「优秀人数（100-85）」），
+    # 解析为候选满分；入库前校验所有实测均分/最高分均未超出该上限。
+    band_header_full_score = None
+    if is_g1 and band_order:
+        m = re.search(r"[（(]\s*(\d+(?:\.\d+)?)\s*[-–—~]\s*(\d+(?:\.\d+)?)\s*[）)]", band_order[0])
+        if m:
+            hi, lo = float(m.group(1)), float(m.group(2))
+            candidate = max(hi, lo)
+            if candidate > 0:
+                band_header_full_score = candidate
     current_type = ""
     coverage, group_coverage, coverage_counts = [], [], {}
     for r in range(header_row+2,ws.max_row+1):
@@ -171,6 +183,13 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
         # A:C 或 B:C 合并的小计则沿用普通列位。根据实际合并区域判断。
         shift = -1 if summary and any(a.min_row<=r<=a.max_row and a.min_col==1 and a.max_col==teacher_col-1 for a in ws.merged_cells.ranges) else 0
         metrics = {f:numeric(ws.cell(r,c+shift).value,integer=f.endswith("_count") and not summary) for f,c in metric_cols.items()}
+        paper_val = text(merged_value(r, paper_col)) if paper_col else ""
+        if paper_val and not summary:
+            metrics["paper_type"] = paper_val
+        if full_score_col:
+            fs_val = numeric(ws.cell(r, full_score_col + shift).value)
+            if fs_val is not None and fs_val > 0:
+                metrics["full_score"] = fs_val
         metrics["stddev_basis"] = "raw" if is_g1 else "unspecified"
         metrics["band_scheme"] = "score_range" if is_g1 else "grade11"
         metrics["bands"] = [{"label":b, **{f:numeric(ws.cell(r,c+shift).value,ratio=f=="ratio",integer=f=="count" and not summary) for f,c in band_cols[b].items()}} for b in band_order]
@@ -198,8 +217,20 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
             result["warnings"].append(f"第 {r} 行：等级人数合计与实考不符，等级总体均分不可合并")
         # 比率分母由学校定义，按官方值保留，不用实考或应考人数反算校验。
         result["classes"].append({"class_kind":class_kind,"class_label":label,
-            "class_type":current_type or None,"teacher_name":teacher or None,"metrics":metrics,"source":source})
+            "class_type":current_type or None,"teacher_name":teacher or None,
+            **({"paper_type": paper_val} if paper_val else {}),
+            "metrics":metrics,"source":source})
     result["kind"]="class_quality"
     if not result["classes"]:
         raise ValueError("质量表没有符合纳入条件的真实班级")
+    if band_header_full_score is not None:
+        observed_max = [
+            v
+            for c in result["classes"]
+            for v in (c["metrics"].get("raw_avg"), c["metrics"].get("max_score"))
+            if v is not None
+        ]
+        if not observed_max or max(observed_max) <= band_header_full_score:
+            for c in result["classes"]:
+                c["metrics"].setdefault("full_score", band_header_full_score)
     return result

@@ -42,6 +42,7 @@ import {
   type ExamSummary,
   type HomeroomStatsResponse,
   type TeachingClassCompareItem,
+  type TeachingClassCompareResponse,
   type TeachingStatsResponse,
   type WorkspaceMode,
   type CurrentSemester,
@@ -81,6 +82,7 @@ import { homeworkScopeQuery } from '@/components/homework/shared'
 import { ClassScopePicker } from '@/components/ClassScopePicker'
 import WeeklyFocusCard from '@/components/WeeklyFocusCard'
 import { TeachingAttention } from './TeachingAttention'
+import { DashboardCompareCard } from './DashboardCompareCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -152,6 +154,7 @@ interface DashboardData {
   historyTeaching: Array<TeachingStatsResponse | null>
   focus: FocusStudent[]
   compare: TeachingClassCompareItem[]
+  compareResponse: TeachingClassCompareResponse | null
   homework: Array<{ label: string; assignments: number }>
   warnings: Array<{
     id: string
@@ -175,6 +178,7 @@ const EMPTY_DATA: DashboardData = {
   historyTeaching: [],
   focus: [],
   compare: [],
+  compareResponse: null,
   homework: [],
   warnings: [],
   warningTotal: 0,
@@ -636,6 +640,7 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
         historyTeaching,
         focus,
         compare: compare.classes ?? [],
+        compareResponse: mode === 'teaching' ? compare : null,
         homework: homeworkData,
         warnings: allWarnings,
         warningTotal: allWarnings.length,
@@ -1096,17 +1101,19 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
               )}
             </Card>
 
-            <Card>
-              <CardHeader className="flex-row items-start justify-between space-y-0"><div><CardTitle>{mode === 'homeroom' ? '最近一次学科表现' : '教学班对比'}</CardTitle><CardDescription>{mode === 'homeroom' ? '学科均分横向对照' : '班级样本均分，不冒充官方年级排名'}</CardDescription></div><CardFoldToggle folded={subjectFold.folded} onToggle={subjectFold.toggle} /></CardHeader>
-              {subjectFold.folded ? null : (
-              <CardContent className="space-y-3">
-                {(mode === 'homeroom' ? subjectRows.map((row) => ({ label: row.subject, value: row.avg, count: row.valid_count })) : data.compare.map((row) => ({ label: row.class_label, value: row.subject_avg, count: row.member_count }))).map((row) => (
-                  <div key={row.label} className="grid grid-cols-[5rem_1fr_3rem] items-center gap-2 text-xs"><span className="truncate text-slate-600" title={row.label}>{row.label}</span><div className="h-2.5 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-gradient-to-r from-[#35b9e9] to-[#1f7fd6]" style={{ width: `${String(Math.max(0, Math.min(100, row.value ?? 0)))}%` }} /></div><span className="text-right tabular-nums text-slate-600">{formatScore(row.value)}</span></div>
-                ))}
-                {(mode === 'homeroom' ? subjectRows : data.compare).length === 0 ? <p className="py-8 text-center text-sm text-slate-400">暂无可对比数据</p> : null}
-              </CardContent>
-              )}
-            </Card>
+            <DashboardCompareCard
+              mode={mode}
+              examName={latest?.exam_name ?? null}
+              cohortSize={
+                mode === 'homeroom'
+                  ? (data.latestHomeroom?.cohort_size ?? scope?.cohort_size ?? null)
+                  : (data.latestTeaching?.cohort_size ?? scope?.cohort_size ?? null)
+              }
+              subjectRows={subjectRows}
+              compareResponse={data.compareResponse}
+              folded={subjectFold.folded}
+              onToggleFold={subjectFold.toggle}
+            />
           </div>
 
           {mode === 'homeroom' ? <div className="grid gap-4 xl:grid-cols-2">

@@ -1530,54 +1530,13 @@ def _tool_get_class_comparison(db, snapshot: dict, args: dict) -> dict:
     exam_name, resolved, err = _resolve_exam_name(db, snapshot, args, year_id)
     if err:
         return err
-    from app.analysis import validity as val
-    from app.api.analysis import (
-        _avg,
-        _class_labels,
-        _exam_exists_for_teaching,
-    )
-    from app.api.analysis_schemas import ClassCompareEntry, ClassCompareResponse
-    from app.core.errors import ResourceOutOfScope
+    from app.api.analysis import _build_teaching_class_compare
 
     ctx = _teaching_ctx_for_year(db, snapshot, year_id)
     class_ids = list(ctx.class_ids)
-    if not _exam_exists_for_teaching(db, ctx.academic_year_id, exam_name):
-        raise ResourceOutOfScope(
-            "exam not found in teaching domain", details={"exam_name": exam_name}
-        )
-    # A1 统一口径：与教学班级对比端点同源，排除非本场年级教学班、屏蔽非法原始分
-    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name, class_ids=class_ids)
-    applicable_ids = list(scope.applicable_class_ids)
-    labels = _class_labels(db, applicable_ids)
-    classes = []
-    small_sample = False
-    for tc_id in applicable_ids:
-        cls_avail = val.evaluate_exam_availability(
-            db,
-            ctx,
-            exam_name,
-            subject=ctx.subject,
-            metric_kind="raw_score",
-            class_ids=[tc_id],
-        )
-        valid = [
-            fv.score
-            for fv in cls_avail.by_person.values()
-            if fv.is_valid and fv.score is not None
-        ]
-        if len(valid) < 5:
-            small_sample = True
-        classes.append(
-            ClassCompareEntry(
-                teaching_class_id=tc_id,
-                class_label=labels.get(tc_id, ""),
-                member_count=len(valid),
-                subject_avg=_avg(valid),
-                score_basis="raw",
-                source="estimated",
-            )
-        )
-    data = _dump(ClassCompareResponse(classes=classes, small_sample=small_sample))
+    data = _dump(
+        _build_teaching_class_compare(db, ctx, class_ids, ctx.subject, exam_name)
+    )
     if resolved:
         data["exam_resolved"] = resolved
     return data

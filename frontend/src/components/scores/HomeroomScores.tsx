@@ -232,15 +232,28 @@ function summaryNumber(
   rows: HomeroomClassAverageRow[],
   values: (row: HomeroomClassAverageRow) => number | null | undefined,
   kind: '平均' | '最高' | '最低',
+  counts?: (row: HomeroomClassAverageRow) => number | null | undefined,
 ): number | null {
-  // 学校均分表口径：0 = 该班无人选此科，不算成绩——除数与最高/最低都只统计非零班（与学校汇总行一致）
-  const nums = rows
-    .map(values)
-    .filter((value): value is number => typeof value === 'number' && value !== 0)
-  if (nums.length === 0) return null
-  if (kind === '最高') return Math.max(...nums)
-  if (kind === '最低') return Math.min(...nums)
-  return Math.round((nums.reduce((sum, value) => sum + value, 0) / nums.length) * 100) / 100
+  // 有效 0 分班不被丢弃：仅缺值（null/undefined）或显式实考 0 人班不计入。
+  // 同科实考人数齐全时按实考人数加权；缺人数时计算各班均分的平均（页面明确标注，不冒充年级均分）。
+  const entries = rows
+    .map((row) => ({ value: values(row), count: counts ? counts(row) : null }))
+    .filter(
+      (entry): entry is { value: number; count: number | null | undefined } =>
+        typeof entry.value === 'number' &&
+        Number.isFinite(entry.value) &&
+        !(entry.count != null && entry.count <= 0),
+    )
+  if (entries.length === 0) return null
+  if (kind === '最高') return Math.max(...entries.map((e) => e.value))
+  if (kind === '最低') return Math.min(...entries.map((e) => e.value))
+  const allHaveCounts = entries.every((e) => e.count != null && e.count > 0)
+  if (allHaveCounts) {
+    const totalCount = entries.reduce((sum, e) => sum + (e.count as number), 0)
+    const weighted = entries.reduce((sum, e) => sum + e.value * (e.count as number), 0) / totalCount
+    return Math.round(weighted * 100) / 100
+  }
+  return Math.round((entries.reduce((sum, e) => sum + e.value, 0) / entries.length) * 100) / 100
 }
 
 function ClassAveragesTable({ data }: { data: HomeroomClassAveragesResponse | null }) {
@@ -284,24 +297,73 @@ function ClassAveragesTable({ data }: { data: HomeroomClassAveragesResponse | nu
     if (span > 0) groupRanges.push([idx, span])
   })
 
+  const hasAnyHeadcounts = rows.some(
+    (row) =>
+      Object.values(row.subject_counts ?? {}).some((c) => c != null && c > 0) ||
+      Object.values(row.total_counts ?? {}).some((c) => c != null && c > 0),
+  )
+  const avgSummaryLabel = hasAnyHeadcounts ? '加权平均' : '各班均分的平均'
+  const summaryRowsConfig = [
+    { kind: '平均' as const, label: avgSummaryLabel },
+    { kind: '最高' as const, label: '最高' },
+    { kind: '最低' as const, label: '最低' },
+  ]
+
   function exportCsv() {
     const header = ['班级类型', '班级', '班主任', ...resolved.subjects]
     for (const totalType of resolved.total_types) {
-      header.push(`${totalType}均分`, `${totalType}班型排名`)
-    }
-    const csvRows = rows.map((row) => {
-      const values: Array<string | number> = [row.class_type ?? '', row.class_num, row.teacher_name ?? '']
-      for (const subject of resolved.subjects) values.push(row.subjects[subject] ?? '')
-      for (const totalType of resolved.total_types) {
-        const entry = row.totals[totalType]
-        values.push(
-          entry?.均分 ?? '',
-          row.total_ranks[totalType] ?? '',
-        )
+      header.push(`${totalType}均分`, `${totalType}班型排名（系统计算）`)
+      if (rows.some((r) => r.official_total_ranks?.[totalType] != null)) {
+        header.push(`${totalType}官方校名次（原表）`)
       }
-      return values
-    })
-    const csv = [header, ...csvRows]
+    }
+    const csvRows: Array<Array<string | number>> = []
+    for (const [start, span] of groupRanges) {
+      const groupRows = rows.slice(start, start + span)
+      const groupLabel = groupRows[0].class_type ?? '未分类'
+      for (const row of groupRows) {
+        const values: Array<string | number> = [row.class_type ?? '', row.class_num, row.teacher_name ?? '']
+        for (const subject of resolved.subjects) values.push(row.subjects[subject] ?? '')
+        for (const totalType of resolved.total_types) {
+          const entry = row.totals[totalType]
+          values.push(entry?.均分 ?? '', row.total_ranks[totalType] ?? '')
+          if (rows.some((r) => r.official_total_ranks?.[totalType] != null)) {
+            values.push(row.official_total_ranks?.[totalType] ?? '')
+          }
+        }
+        csvRows.push(values)
+      }
+      for (const item of summaryRowsConfig) {
+        const values: Array<string | number> = [`${groupLabel}汇总`, item.label, '']
+        for (const subject of resolved.subjects) {
+          const v = summaryNumber(
+            groupRows,
+            (row) => row.subjects[subject],
+            item.kind,
+            (row) => row.subject_counts?.[subject],
+          )
+          values.push(v ?? '')
+        }
+        for (const totalType of resolved.total_types) {
+          const v = summaryNumber(
+            groupRows,
+            (row) => row.totals[totalType]?.均分,
+            item.kind,
+            (row) => row.total_counts?.[totalType],
+          )
+          values.push(v ?? '', '')
+          if (rows.some((r) => r.official_total_ranks?.[totalType] != null)) {
+            values.push('')
+          }
+        }
+        csvRows.push(values)
+      }
+    }
+    const metaRows = [
+      ['来源', resolved.source_metadata?.data_source ?? '官方班级均分表（行政班）', '考试', resolved.exam_name],
+      ['汇总口径', hasAnyHeadcounts ? '同科实考人数加权' : '缺同科实考人数，组内均分为各班均分的平均（非年级加权均分）', '覆盖', `${String(rows.length)} 班`],
+    ]
+    const csv = [...metaRows, header, ...csvRows]
       .map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(','))
       .join('\n')
     const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
@@ -312,14 +374,16 @@ function ClassAveragesTable({ data }: { data: HomeroomClassAveragesResponse | nu
     URL.revokeObjectURL(url)
   }
 
-  const summaryKinds = ['平均', '最高', '最低'] as const
   return (
     <Card>
       <CardHeader className="flex-row items-center justify-between gap-3 space-y-0">
         <div>
           <CardTitle>全年级班级均分表</CardTitle>
           <CardDescription>
-            {data.exam_name} · 来自已导入的班级均分表；排名按平行班、实验班分别计算，同类型班级内同分同名次。
+            {data.exam_name} · 来源：官方班级均分表（行政班，覆盖 {String(rows.length)} 班）；排名按平行班、实验班分别计算（系统按同班型均分同分同名次）。
+            {hasAnyHeadcounts
+              ? '含同科实考人数时按实考人数加权。'
+              : '原表缺同科实考人数，组内汇总为「各班均分的平均」（非全年级加权均分）；有效 0 分班不被丢弃。'}
           </CardDescription>
         </div>
         <Button variant="outline" size="sm" onClick={exportCsv} className="shrink-0 print:hidden">
@@ -395,22 +459,22 @@ function ClassAveragesTable({ data }: { data: HomeroomClassAveragesResponse | nu
                         </TableRow>
                       )
                     })}
-                    {/* 班型分组汇总：平均/最高/最低（排名列留空） */}
-                    {summaryKinds.map((kind, kindIndex) => (
-                      <TableRow key={`${start}-${kind}`} data-summary={kind}>
+                    {/* 班型分组汇总：各班均分的平均（或加权平均）/最高/最低（排名列留空） */}
+                    {summaryRowsConfig.map((item, kindIndex) => (
+                      <TableRow key={`${start}-${item.kind}`} data-summary={item.kind}>
                         {kindIndex === 0 ? <TableCell rowSpan={3} className={cn('sticky left-0 z-10 w-24 whitespace-nowrap border-r align-middle text-xs font-semibold', tableStyles.summaryGroup, tableStyles.stickyCol)}>{groupRows[0].class_type ?? '未分类'}汇总</TableCell> : null}
-                        <TableCell colSpan={2} className={cn('sticky left-24 z-10 border-r text-xs font-semibold', tableStyles.summaryLabel, tableStyles.stickyCol)}>{kind}</TableCell>
+                        <TableCell colSpan={2} className={cn('sticky left-24 z-10 border-r text-xs font-semibold', tableStyles.summaryLabel, tableStyles.stickyCol)}>{item.label}</TableCell>
                         {subjectGroups.map((g) => {
                           if (!g.paired) {
-                            return <TableCell key={g.subject} className="border-r text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.subjects[g.subject], kind))}</TableCell>
+                            return <TableCell key={g.subject} className="border-r text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.subjects[g.subject], item.kind, (row) => row.subject_counts?.[g.subject]))}</TableCell>
                           }
                           return [
-                            <TableCell key={`${g.subject}-raw`} className="text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.subjects[`${g.subject}_原始`], kind))}</TableCell>,
-                            <TableCell key={`${g.subject}-graded`} className="border-r text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.subjects[`${g.subject}_等级`], kind))}</TableCell>,
+                            <TableCell key={`${g.subject}-raw`} className="text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.subjects[`${g.subject}_原始`], item.kind, (row) => row.subject_counts?.[`${g.subject}_原始`]))}</TableCell>,
+                            <TableCell key={`${g.subject}-graded`} className="border-r text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.subjects[`${g.subject}_等级`], item.kind, (row) => row.subject_counts?.[`${g.subject}_等级`]))}</TableCell>,
                           ]
                         })}
                         {resolved.total_types.flatMap((totalType) => [
-                          <TableCell key={`${totalType}-avg`} className="text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.totals[totalType]?.均分, kind))}</TableCell>,
+                          <TableCell key={`${totalType}-avg`} className="text-right tabular-nums text-sm font-semibold">{formatScore(summaryNumber(groupRows, (row) => row.totals[totalType]?.均分, item.kind, (row) => row.total_counts?.[totalType]))}</TableCell>,
                           <TableCell key={`${totalType}-rank`} className="border-r" />,
                         ])}
                       </TableRow>
@@ -578,6 +642,9 @@ function RankBandsPanel({ data }: { data: HomeroomRankBandsResponse }) {
           </TableBody>
         </Table>
       </div>
+      <p className="text-[11px] text-slate-400">
+        {data.cutline_source ?? '学校原表名次段切线'} · {data.population_scope ?? '全年级合计人数可追溯至上方各班行人数'}。
+      </p>
     </div>
   )
 }

@@ -10,7 +10,7 @@ Metadata/ScopeInfo 直接复用 app.api.schemas，不再复制。
 - teaching 域变体不设 total_type/其他学科键，键本身缺席而非置 null。
 """
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -62,6 +62,13 @@ class HomeroomSubjectStat(BaseModel):
     avg: Optional[float] = None
     max: Optional[float] = None
     min: Optional[float] = None
+    median: Optional[float] = None
+    q1: Optional[float] = None
+    q3: Optional[float] = None
+    stddev: Optional[float] = None
+    full_score: Optional[float] = None
+    small_sample: bool = False
+    quantile_method: Optional[str] = None
     valid_count: int = 0
     missing_count: int = 0
     score_basis: str = "raw"
@@ -79,6 +86,13 @@ class HomeroomTotalStat(BaseModel):
     avg: Optional[float] = None
     max: Optional[float] = None
     min: Optional[float] = None
+    median: Optional[float] = None
+    q1: Optional[float] = None
+    q3: Optional[float] = None
+    stddev: Optional[float] = None
+    full_score: Optional[float] = None
+    small_sample: bool = False
+    quantile_method: Optional[str] = None
     valid_count: int = 0
     rank_min: Optional[int] = None
     rank_max: Optional[int] = None
@@ -104,10 +118,17 @@ class HomeroomClassAverageRow(BaseModel):
     teacher_name: Optional[str] = None
     subjects: Dict[str, Optional[float]] = Field(default_factory=dict)
     # 每口径的指标包：均分/及格率/高分率/低分率/标准差（旧数据仅均分，其余
-    # 键缺省 null；校名次为文件自带值，仅入库备查不下发）
+    # 键缺省 null；校名次与班名次单独下发在 official_*_ranks，不混入 totals）
     totals: Dict[str, Optional[dict]] = Field(default_factory=dict)
-    # 班型内排名：按 class_type 分组（平行班/实验班各自 1..n，同分同名次）
+    # 班型内排名：按 class_type 分组（平行班/实验班各自 1..n，同分同名次，系统计算）
     total_ranks: Dict[str, Optional[int]] = Field(default_factory=dict)
+    # 官方原表排名（原表提供校名次/班名次时下发，与系统班型内排名、页面排序严格区分）
+    official_total_ranks: Dict[str, Optional[int]] = Field(default_factory=dict)
+    official_class_ranks: Dict[str, Optional[int]] = Field(default_factory=dict)
+    # 同科/总分实考人数（原表未提供时为空字典，绝不以班名册或他科人数代替）
+    subject_counts: Dict[str, Optional[int]] = Field(default_factory=dict)
+    total_counts: Dict[str, Optional[int]] = Field(default_factory=dict)
+    paper_type: Optional[str] = None
 
 
 class HomeroomClassAveragesResponse(BaseModel):
@@ -116,6 +137,9 @@ class HomeroomClassAveragesResponse(BaseModel):
     grade: int
     subjects: List[str] = Field(default_factory=list)
     total_types: List[str] = Field(default_factory=list)
+    class_types: List[str] = Field(default_factory=list)
+    full_scores: Dict[str, Optional[float]] = Field(default_factory=dict)
+    source_metadata: Dict[str, Any] = Field(default_factory=dict)
     # 当前班主任绑定行政班班号（前端用于高亮本班；作用域解析失败无绑定班时为 None）
     current_class_num: Optional[int] = None
     rows: List[HomeroomClassAverageRow] = Field(default_factory=list)
@@ -170,6 +194,9 @@ class HomeroomRankBandsResponse(BaseModel):
     current_class_num: Optional[int] = None
     classes: List[HomeroomRankBandClass] = Field(default_factory=list)
     grade_bands: List[dict] = Field(default_factory=list)
+    source_label: str = "学校导入名次段表（官方切线）"
+    cutline_source: str = "学校原表名次段切线"
+    population_scope: str = "全年级（按原表各班人数合计，可追溯至对应班级行）"
 
 
 class FocusBandConfig(BaseModel):
@@ -340,6 +367,9 @@ class BandsResponse(BaseModel):
     bands: List[BandEntry] = Field(default_factory=list)
     # metric=total 时回显所统计的 total_type；score 模式恒 null
     total_type: Optional[str] = None
+    cutline_source: str = "系统分析配置段位切线（AnalysisConfig，按本班明细有效名次计算）"
+    denominator: Optional[int] = None
+    cohort_size: Optional[int] = None
     coverage: Optional[ScoreCoverage] = None
 
 
@@ -357,6 +387,12 @@ class TeachingExamStatsResponse(BaseModel):
     avg: Optional[float] = None
     max: Optional[float] = None
     min: Optional[float] = None
+    median: Optional[float] = None
+    q1: Optional[float] = None
+    q3: Optional[float] = None
+    stddev: Optional[float] = None
+    full_score: Optional[float] = None
+    quantile_method: Optional[str] = None
     valid_count: int = 0
     missing_count: int = 0
     rank_min: Optional[int] = None
@@ -409,7 +445,18 @@ class ClassCompareEntry(BaseModel):
     teaching_class_id: int
     class_label: str
     member_count: int = 0
+    expected_count: Optional[int] = None
+    missing_count: int = 0
     subject_avg: Optional[float] = None
+    median: Optional[float] = None
+    q1: Optional[float] = None
+    q3: Optional[float] = None
+    max: Optional[float] = None
+    min: Optional[float] = None
+    stddev: Optional[float] = None
+    small_sample: bool = False
+    full_score: Optional[float] = None
+    quantile_method: Optional[str] = None
     score_basis: str = "raw"
     source: str = "estimated"
 
@@ -419,6 +466,9 @@ class ClassCompareResponse(BaseModel):
     # （任一班 valid_count < 5 即 true）
     classes: List[ClassCompareEntry] = Field(default_factory=list)
     small_sample: bool = False
+    has_population_overlap: bool = False
+    sample_summary: Optional[Dict[str, Any]] = None
+    warnings: List[str] = Field(default_factory=list)
 
 
 class TeachingScoreBand(BaseModel):
@@ -445,7 +495,11 @@ class TeachingScoreBandClass(BaseModel):
     max: Optional[float] = None
     min: Optional[float] = None
     avg: Optional[float] = None
+    median: Optional[float] = None
+    q1: Optional[float] = None
+    q3: Optional[float] = None
     stddev: Optional[float] = None
+    quantile_method: Optional[str] = None
     bands: List[TeachingScoreBand] = Field(default_factory=list)
     coverage: Optional[ScoreCoverage] = None
 
