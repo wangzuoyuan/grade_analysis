@@ -56,6 +56,7 @@ import {
 } from '@/lib/api-v1'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
+import { parsePositiveInt, resolveHomeroomUrlScope } from '@/lib/follow-up-sync'
 import { displayStudentId } from '@/lib/student-id'
 import { analysisScopeQuery } from '@/components/scores/shared'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
@@ -169,8 +170,34 @@ function trendLineColor(keys: string[], key: string): string {
 export function HomeroomProfileView() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const { filter, scope, scopeError, generation, switching, mode } = useWorkspace()
-  const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
+  const { filter, setFilter, scope, scopeError, generation, switching, mode } = useWorkspace()
+  const urlAcademicYearId = parsePositiveInt(searchParams.get('academic_year_id'))
+  const urlClassId = parsePositiveInt(searchParams.get('class_id'))
+  const resolvedUrlScope = useMemo(
+    () => resolveHomeroomUrlScope(filter, urlAcademicYearId, urlClassId),
+    [filter.academic_year_id, filter.class_id, filter.term_id, urlAcademicYearId, urlClassId],
+  )
+  const lastSyncedUrlScopeRef = useRef<string>('')
+  useEffect(() => {
+    if (mode !== 'homeroom') return
+    if (urlAcademicYearId === undefined && urlClassId === undefined) return
+    const key = `${urlAcademicYearId ?? ''}:${urlClassId ?? ''}`
+    if (lastSyncedUrlScopeRef.current === key) return
+    if (resolvedUrlScope.filterPatch) {
+      setFilter(resolvedUrlScope.filterPatch)
+    } else {
+      lastSyncedUrlScopeRef.current = key
+    }
+  }, [mode, urlAcademicYearId, urlClassId, resolvedUrlScope.filterPatch, setFilter])
+  const scopeQ = useMemo(() => {
+    const base = analysisScopeQuery(filter)
+    return {
+      ...base,
+      academic_year_id: resolvedUrlScope.academic_year_id,
+      class_id: resolvedUrlScope.class_id,
+      term_id: resolvedUrlScope.term_id,
+    }
+  }, [filter, resolvedUrlScope])
 
   // 名册状态
   const [students, setStudents] = useState<WorkspaceStudent[] | null>(null)

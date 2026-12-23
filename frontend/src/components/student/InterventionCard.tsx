@@ -34,6 +34,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { localTodayIso, notifyFollowUpChanged } from '@/lib/follow-up-sync'
 import { cn } from '@/lib/utils'
 import {metricUnit, buildTargetPayload, type TargetDraft} from './intervention-targets'
 
@@ -77,9 +78,7 @@ const BASELINE_PLACEHOLDER: Record<MetricUnit, string> = {
 }
 
 function todayStr(offsetDays = 0) {
-  const d = new Date()
-  d.setDate(d.getDate() + offsetDays)
-  return d.toISOString().slice(0, 10)
+  return localTodayIso(offsetDays)
 }
 
 function isIntervention(note: StudentNote): boolean {
@@ -283,6 +282,7 @@ export default function InterventionCard({mode, personId, scopeQ: scopeInput = D
       if (editing) await patchFollowUp(mode, editing.id, payload, scopeQ)
       else await createFollowUp(mode, personId, {...payload, date: todayStr(), category: '谈话',
         follow_up: form.review_date ? `复查：${form.review_date}` : null, force}, scopeQ)
+      notifyFollowUpChanged()
       setForm(emptyForm()); setEditing(null); setDuplicates(null); setShowForm(false); setExpanded(new Set()); await load()
     } catch (err: unknown) {
       if (err instanceof ApiV1Error && err.code === 'duplicate_follow_up') {
@@ -291,10 +291,11 @@ export default function InterventionCard({mode, personId, scopeQ: scopeInput = D
       } else setFormError(err instanceof Error ? err.message : '保存失败，请稍后重试')
     } finally {setSaving(false)}
   }
-  async function closeTarget(note: StudentNote, metric: string | null, status: 'done' | 'dismissed') {
+  async function closeTarget(note: StudentNote, metric: string | null, status: 'open' | 'done' | 'dismissed') {
     setSaving(true); setFormError(null)
     try {
       await patchFollowUp(mode, note.id, metric === null ? {status} : {targets: noteTargets(note).map(t => ({metric: t.metric, status: t.metric === metric ? status : t.status}))}, scopeQ)
+      notifyFollowUpChanged()
       setExpanded(new Set()); await load()
     } catch (err: unknown) {setFormError(err instanceof Error ? err.message : '更新失败')}
     finally {setSaving(false)}
@@ -349,7 +350,7 @@ export default function InterventionCard({mode, personId, scopeQ: scopeInput = D
             {t.status === 'open' && <div className="flex flex-wrap gap-1"><Button size="sm" variant="outline" disabled={saving} aria-label={`${metricLabel(t.metric)}完成跟进`} onClick={() => closeTarget(n, t.metric, 'done')}><CalendarCheck className="mr-1 h-3 w-3"/>完成跟进</Button><Button size="sm" variant="ghost" disabled={saving} aria-label={`${metricLabel(t.metric)}不再跟进`} onClick={() => closeTarget(n, t.metric, 'dismissed')}>不再跟进</Button></div>}
           </div>)}
           {targets.length === 0 && n.status === 'open' && <div className="flex gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'done')}>标记完成并关闭</Button><Button size="sm" variant="ghost" disabled={saving} onClick={() => closeTarget(n, null, 'dismissed')}>不再跟进</Button></div>}
-          <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => edit(n)}>编辑干预</Button>{targets.length > 0 && <Button size="sm" variant="ghost" onClick={() => toggleExpand(n.id)}>{expanded.has(n.id) ? '收起复查对照' : '查看复查对照'}</Button>}</div>
+          <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => edit(n)}>编辑干预</Button>{n.status !== 'open' && <Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'open')}>重新打开</Button>}{targets.length > 0 && <Button size="sm" variant="ghost" onClick={() => toggleExpand(n.id)}>{expanded.has(n.id) ? '收起复查对照' : '查看复查对照'}</Button>}</div>
           {expanded.has(n.id) && <ContrastPanel mode={mode} noteId={n.id} scopeQ={scopeQ} />}
         </div>
       })}<p className="text-[11px] text-slate-400">复查对照只呈现数据事实，不自动判定干预成功或失败；结合班级近况由教师自行研判。</p></div>}

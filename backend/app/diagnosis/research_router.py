@@ -162,16 +162,27 @@ def homeroom_focus_outcome(cohort: str, from_exam: str, to_exam: str, metric: st
 
 @router.get('/homeroom/diagnosis/research/follow-ups')
 @domain_endpoint
-def homeroom_research_follow_ups(academic_year_id: Optional[int] = None, class_id: Optional[int] = None,
-                                db: Session = Depends(get_db)) -> dict:
+def homeroom_research_follow_ups(
+    academic_year_id: Optional[int] = None,
+    class_id: Optional[int] = None,
+    filter: Optional[str] = None,
+    kind: Optional[str] = None,
+    db: Session = Depends(get_db),
+) -> dict:
     ctx = _resolve_ctx(db, current_teacher_id(db), 'homeroom', academic_year_id, class_id=class_id)
-    return follow_ups(db, ctx)
+    return follow_ups(db, ctx, filter_key=filter or "all", kind=kind or "all")
 
 
 @router.get('/teaching/diagnosis/research/follow-ups')
 @domain_endpoint
-def teaching_research_follow_ups(academic_year_id: Optional[int] = None, teaching_class_id: Optional[int] = None,
-                                subject: Optional[str] = None, db: Session = Depends(get_db)) -> dict:
+def teaching_research_follow_ups(
+    academic_year_id: Optional[int] = None,
+    teaching_class_id: Optional[int] = None,
+    subject: Optional[str] = None,
+    filter: Optional[str] = None,
+    kind: Optional[str] = None,
+    db: Session = Depends(get_db),
+) -> dict:
     ctx = _resolve_ctx(db, current_teacher_id(db), 'teaching', academic_year_id,
                        teaching_class_id=teaching_class_id, subject=subject)
-    return follow_ups(db, ctx)
+    return follow_ups(db, ctx, filter_key=filter or "all", kind=kind or "all")

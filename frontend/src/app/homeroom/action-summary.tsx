@@ -31,6 +31,11 @@ import {
 } from 'lucide-react'
 
 import type { WorkspaceMode } from '@/lib/api-v1'
+import {
+  buildHomeroomReviewHref,
+  subscribeFollowUpChanged,
+  type FollowUpSectionSummary,
+} from '@/lib/follow-up-sync'
 import { useWorkspace } from '@/lib/workspace'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -40,7 +45,7 @@ import type { DiagnosisTypes } from '@/components/student/DiagnosisCard'
 /* 契约 §3 JSON 形状                                                    */
 /* ------------------------------------------------------------------ */
 
-/** GET /api/v1/homeroom/diagnosis/action-summary 的响应（契约 §3）。 */
+/** GET /api/v1/homeroom/diagnosis/action-summary 的响应（契约 §3 + Issue #6 统一跟进摘要）。 */
 export interface ActionSummary {
   calc_version: string
   as_of: string
@@ -56,7 +61,7 @@ export interface ActionSummary {
     trend_changes: { improving_n: number; declining_n: number }
     structure: { band_counts: { high_score: number; critical: number; weak: number } }
     homework: { risk_n: number; missing_30d_total: number }
-    follow_ups: { open_n: number; due_this_week: number }
+    follow_ups: FollowUpSectionSummary
   }
 }
 
@@ -86,6 +91,7 @@ export async function fetchActionSummary(
   if (typeof q.class_id === 'number') params.set('class_id', String(q.class_id))
   const res = await fetch(`${ACTION_SUMMARY_ENDPOINT}?${params.toString()}`, {
     headers: { Accept: 'application/json' },
+    cache: 'no-store',
     signal,
   })
   const body = (await res.json().catch(() => null)) as Record<string, unknown> | null
@@ -103,8 +109,15 @@ export function HomeroomActionSummaryProvider({ children }: { children: ReactNod
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [loadedKey, setLoadedKey] = useState<string | null>(null)
+  const [syncNonce, setSyncNonce] = useState(0)
   const reqRef = useRef(0)
-  const requestKey = `${mode}:${filter.academic_year_id ?? ''}:${filter.class_id ?? ''}:${generation}:${scope?.as_of ?? ''}:${scope?.member_person_ids.join(',') ?? ''}`
+  const requestKey = `${mode}:${filter.academic_year_id ?? ''}:${filter.class_id ?? ''}:${generation}:${syncNonce}:${scope?.as_of ?? ''}:${scope?.member_person_ids.join(',') ?? ''}`
+
+  useEffect(() => {
+    return subscribeFollowUpChanged(() => {
+      setSyncNonce((n) => n + 1)
+    })
+  }, [])
 
   useEffect(() => {
     if (mode !== 'homeroom') return
@@ -169,18 +182,19 @@ export interface ActionSectionRow {
 
 const DASH = '—'
 
-/** 四段摘要卡的跳转目标（2026-10-22 需求①）：趋势→成绩页「重点关注」
- * 标签（进退步标注在此）；结构→成绩页「段位分布」标签（高/临界/薄弱
- * 三段阈值口径）；作业→作业跟进「作业管理」标签（预警+按日汇总同屏）；
- * 待办→本页「本周关注」卡锚点（同页滚动，不换页）。 */
+/** 四段摘要卡的跳转目标：趋势→成绩页「重点关注」标签；结构→成绩页「段位分布」
+ * 标签；作业→作业跟进「作业管理」标签；待办→关注回看「已建档跟进复查」并带统一筛选参数。 */
 const ACTION_SECTION_HREFS: Record<ActionSectionRow['key'], string> = {
   trend_changes: '/homeroom/scores?tab=focus',
   structure: '/homeroom/scores?tab=duanwei',
   homework: '/homeroom/homework?tab=overview',
-  follow_ups: '#weekly-focus',
+  follow_ups: '/homeroom/research?tab=reviews&filter=due',
 }
 
-export function actionSectionRows(sections: ActionSummary['sections'] | null): ActionSectionRow[] {
+export function actionSectionRows(
+  sections: ActionSummary['sections'] | null,
+  scope: { academic_year_id?: number; class_id?: number } = {},
+): ActionSectionRow[] {
   if (!sections) {
     return (
       [
@@ -195,6 +209,7 @@ export function actionSectionRows(sections: ActionSummary['sections'] | null): A
   const bands = sections.structure.band_counts
   const homework = sections.homework
   const follow = sections.follow_ups
+  const dueCount = follow.due_n ?? follow.due_this_week
   return [
     {
       key: 'trend_changes',
@@ -217,8 +232,8 @@ export function actionSectionRows(sections: ActionSummary['sections'] | null): A
     {
       key: 'follow_ups',
       label: '待办',
-      href: ACTION_SECTION_HREFS.follow_ups,
-      value: `未关闭跟进 ${follow.open_n} 项 · 本周关注 ${follow.due_this_week} 项`,
+      href: buildHomeroomReviewHref('due', scope),
+      value: `未关闭跟进 ${follow.open_n} 条 · 到期未关闭 ${dueCount} 条`,
     },
   ]
 }
@@ -247,10 +262,15 @@ function ActionSummarySkeleton() {
 }
 
 export function HomeroomActionSummaryCard() {
-  const { mode, scope } = useWorkspace()
+  const { mode, filter, scope } = useWorkspace()
   const { summary, loading, error } = useSharedActionSummary()
 
-  const rows = actionSectionRows(summary?.sections ?? null)
+  const scopeQ = {
+    academic_year_id: typeof filter.academic_year_id === 'number' ? filter.academic_year_id : undefined,
+    class_id: typeof filter.class_id === 'number' ? filter.class_id : undefined,
+  }
+  const rows = actionSectionRows(summary?.sections ?? null, scopeQ)
+  const follow = summary?.sections.follow_ups ?? null
   const priority = summary?.priority_persons ?? []
   const cohortSize = scope?.member_person_ids?.length ?? 0
   // 卡片级折叠（状态本地记忆）；优先关注列表默认 4 条，超出走 MoreToggle
@@ -389,9 +409,94 @@ export function HomeroomActionSummaryCard() {
               })}
             </div>
 
+            {/* 统一复查直达条（首页各数字与复查页共用同一筛选与作用域参数） */}
+            {follow ? (
+              <div
+                data-testid="homeroom-followup-links"
+                className="space-y-2 rounded-lg border border-sky-100 bg-sky-50/40 px-3 py-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-medium text-slate-600">复查直达：</span>
+                  <Link
+                    data-testid="home-followup-link-due"
+                    href={buildHomeroomReviewHref('due', scopeQ)}
+                    className="rounded-full bg-amber-100 px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-200/80"
+                  >
+                    到期未关闭 {follow.due_n} 条
+                  </Link>
+                  <Link
+                    data-testid="home-followup-link-due_ready"
+                    href={buildHomeroomReviewHref('due_ready', scopeQ)}
+                    className="rounded-full bg-emerald-100 px-2.5 py-1 font-medium text-emerald-800 hover:bg-emerald-200/80"
+                  >
+                    已有新结果 {follow.due_ready_n} 条
+                  </Link>
+                  <Link
+                    data-testid="home-followup-link-due_pending"
+                    href={buildHomeroomReviewHref('due_pending', scopeQ)}
+                    className="rounded-full bg-slate-200/80 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-200"
+                  >
+                    暂不可评 {follow.due_pending_n} 条
+                  </Link>
+                  <span className="text-slate-300">|</span>
+                  <Link
+                    data-testid="home-followup-link-overdue"
+                    href={buildHomeroomReviewHref('overdue', scopeQ)}
+                    className="rounded-full border border-rose-200 bg-white px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                  >
+                    已逾期 {follow.overdue_n}
+                  </Link>
+                  <Link
+                    data-testid="home-followup-link-today"
+                    href={buildHomeroomReviewHref('today', scopeQ)}
+                    className="rounded-full border border-amber-200 bg-white px-2 py-0.5 text-amber-800 hover:bg-amber-50"
+                  >
+                    今天 {follow.today_n}
+                  </Link>
+                  <Link
+                    data-testid="home-followup-link-next_7d"
+                    href={buildHomeroomReviewHref('next_7d', scopeQ)}
+                    className="rounded-full border border-sky-200 bg-white px-2 py-0.5 text-brand-700 hover:bg-sky-50"
+                  >
+                    未来 7 天 {follow.next_7d_n}
+                  </Link>
+                  <Link
+                    data-testid="home-followup-link-open"
+                    href={buildHomeroomReviewHref('open', scopeQ)}
+                    className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-slate-700 hover:bg-slate-50"
+                  >
+                    全部未关闭 {follow.open_n}
+                  </Link>
+                  {follow.undated_n > 0 ? (
+                    <Link
+                      data-testid="home-followup-link-undated"
+                      href={buildHomeroomReviewHref('undated', scopeQ)}
+                      className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-slate-500 hover:bg-slate-50"
+                    >
+                      未设复查日 {follow.undated_n}
+                    </Link>
+                  ) : null}
+                  <span className="text-slate-300">|</span>
+                  <Link
+                    data-testid="home-followup-link-past_7d_due"
+                    href={buildHomeroomReviewHref('past_7d_due', scopeQ)}
+                    className="rounded-full border border-dashed border-slate-300 bg-white px-2 py-0.5 text-slate-600 hover:bg-slate-50"
+                    title="独立回顾筛选（不与已逾期/今天/未来 7 天重复合计）"
+                  >
+                    独立回顾·过去 7 天到期 {follow.past_7d_due_n}
+                  </Link>
+                </div>
+                {follow.units ? (
+                  <p className="text-[11px] text-slate-500">
+                    按记录 ID 去重：普通提醒 {follow.units.reminders.open_n} 条 · 干预记录 {follow.units.interventions.open_n} 条 · 进行中子目标 {follow.units.targets.open_n}/{follow.units.targets.total_n} 项 · 涉及 {follow.units.persons.open_n} 人（过去 7 天到期仅作独立回顾，不与主排期重复合计）。
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
             <p className="text-[11px] text-slate-400">
               摘要与优先关注由班级诊断特征（B1）与学生类型（B2）同源生成；排序：综合风险 &gt; 持续下滑
-              &gt; 临界下滑 &gt; 作业风险 &gt; 短期下滑。「本周关注」为近 7 天记录且未关闭的跟进（到期日字段上线前按记录日近似）。
+              &gt; 临界下滑 &gt; 作业风险 &gt; 短期下滑。待办与复查列表共用同一查询（按记录 ID 去重，兼容旧文本提醒与结构化干预）。
               相关性观察与风险标注不构成因果或提分保证。
             </p>
           </>

@@ -1,3 +1,8 @@
+import type {
+  FollowUpCounts,
+  FollowUpDateWindows,
+  FollowUpUnits,
+} from '@/lib/follow-up-sync'
 import type {InterventionTarget, ReviewContrast} from "@/lib/api-v1"
 export interface FocusCohort {
   cohort: string; kind: 'focus'; type_name: string; exam_name: string | null
@@ -30,22 +35,42 @@ export interface FocusOutcome {
 interface ContrastValue {value: number; unit: string; exam_name: string | null; exam_date: string | null}
 export interface FollowUpRecord {
   id: number; person_id: number; name: string | null; in_current_roster: boolean
-  problem: string | null; measures: string | null; subject: string | null
-  start_date: string; review_date: string | null; record_status: string; due: boolean
+  record_kind?: 'intervention' | 'reminder'
+  source_mode?: 'structured' | 'legacy_text' | 'hybrid'
+  problem: string | null; measures: string | null; follow_up?: string | null; content?: string | null; subject: string | null
+  start_date: string; review_date: string | null; record_status: string; is_open?: boolean; due: boolean
+  overdue?: boolean; due_today?: boolean; upcoming_7d?: boolean; past_7d_due?: boolean
+  schedule_bucket?: 'overdue' | 'today' | 'next_7d' | 'later' | 'undated'
+  days_until_due?: number | null
   metric: string | null; metric_label: string; priority: number
   targets?: InterventionTarget[]
+  target_summary?: {total_n: number; open_n: number; done_n?: number; dismissed_n?: number; ready_n: number; pending_n: number} | null
   contrast: {results?: ReviewContrast["results"]; status: 'ready' | 'pending'; reason?: string; note: string; baseline?: ContrastValue; latest?: ContrastValue
     unit?: string; change?: {value: number; smaller_is_better: boolean}}
 }
-export interface FollowUps {calc_version: string; as_of: string; records: FollowUpRecord[]; summary: {total_n: number; due_n: number; ready_n: number; pending_n: number}; limitations: string[]}
+export interface FollowUps {
+  calc_version: string
+  as_of: string
+  timezone?: string
+  active_filter?: string
+  active_kind?: string
+  matched_n?: number
+  records: FollowUpRecord[]
+  summary: {total_n: number; due_n: number; ready_n: number; pending_n: number}
+  counts?: FollowUpCounts
+  units?: FollowUpUnits
+  date_windows?: FollowUpDateWindows
+  limitations: string[]
+}
 export type ScopeQuery = {academic_year_id?: number; class_id?: number}
 export const COHORTS_ENDPOINT = '/api/v1/homeroom/diagnosis/research/focus/cohorts'
 export const OUTCOME_ENDPOINT = '/api/v1/homeroom/diagnosis/research/focus/outcome'
 export const FOLLOW_UPS_ENDPOINT = '/api/v1/homeroom/diagnosis/research/follow-ups'
+export const TEACHING_FOLLOW_UPS_ENDPOINT = '/api/v1/teaching/diagnosis/research/follow-ups'
 export async function researchGet<T>(endpoint: string, q: Record<string, string | number | undefined>, signal?: AbortSignal): Promise<T> {
   const params = new URLSearchParams()
   Object.entries(q).forEach(([key, value]) => {if (value !== undefined) params.set(key, String(value))})
-  const response = await fetch(`${endpoint}?${params}`, {signal, headers: {Accept: 'application/json'}})
+  const response = await fetch(`${endpoint}?${params}`, {signal, cache: 'no-store', headers: {Accept: 'application/json'}})
   const body = await response.json().catch(() => null)
   if (!response.ok) throw new Error(typeof body?.detail === 'string' ? body.detail : `请求失败（${response.status}）`)
   return body as T
@@ -62,4 +87,13 @@ export function formatChange(value: number | null | undefined, unit: string): st
   if (unit === 'percentile') return `相对位置${value < 0 ? '上升' : '下降'} ${magnitude} 个百分点`
   return `${value < 0 ? '下降' : '上升'} ${magnitude} 分`
 }
-export function profileHref(personId: number): string {return `/homeroom/profile?person_id=${personId}`}
+export function profileHref(personId: number, scope?: ScopeQuery): string {
+  const params = new URLSearchParams({person_id: String(personId)})
+  if (typeof scope?.academic_year_id === 'number') {
+    params.set('academic_year_id', String(scope.academic_year_id))
+  }
+  if (typeof scope?.class_id === 'number') {
+    params.set('class_id', String(scope.class_id))
+  }
+  return `/homeroom/profile?${params.toString()}`
+}

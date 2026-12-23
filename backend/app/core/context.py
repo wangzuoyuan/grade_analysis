@@ -13,8 +13,10 @@ teaching：教学班列表由调用方提交（须属于当前学年），任教
 """
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone, tzinfo
+import os
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_
 
@@ -30,6 +32,40 @@ from app.db.workspace_models import (
 
 VALID_MODES = ("homeroom", "teaching")
 _HOMEROOM_BINDING_FIELDS = {1: "target_class_high1", 2: "target_class_high2", 3: "target_class_high3"}
+TIMEZONE_ENV = "EXAM_TRACKER_TIMEZONE"
+
+
+def resolve_timezone(tz_name: str | None = None) -> tuple[tzinfo, str]:
+    """统一业务时区解析：显式参数 > EXAM_TRACKER_TIMEZONE 环境变量 > 系统本地时区。"""
+    raw = (tz_name or os.environ.get(TIMEZONE_ENV) or "").strip()
+    if raw:
+        try:
+            tz = ZoneInfo(raw)
+        except ZoneInfoNotFoundError as exc:
+            raise InvalidScopeParam(
+                "invalid timezone", details={"param": "timezone", "timezone": raw}
+            ) from exc
+        return tz, raw
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    label = getattr(local_tz, "key", None) or str(local_tz)
+    return local_tz, label
+
+
+def today_in_timezone(tz_name: str | None = None, now: datetime | None = None) -> date:
+    """在统一时区下计算自然日，避免 UTC 与本地时区跨零点漂移。
+
+    未显式指定时区/时间戳且未配置 EXAM_TRACKER_TIMEZONE 时，沿用 date.today()
+    （遵循本地系统时区，同时兼容测试对 app.core.context.date 的冻结替换）。
+    """
+    raw = (tz_name or os.environ.get(TIMEZONE_ENV) or "").strip()
+    if now is None and not raw:
+        return date.today()
+    tz, _ = resolve_timezone(tz_name)
+    if now is None:
+        return datetime.now(tz).date()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(tz).date()
 
 
 @dataclass(frozen=True)
@@ -51,7 +87,7 @@ class WorkspaceContext:
     class_ids: tuple[int, ...] = field(default_factory=tuple)
     subject: str | None = None
     member_person_ids: tuple[int, ...] = field(default_factory=tuple)
-    as_of: date = field(default_factory=date.today)
+    as_of: date = field(default_factory=today_in_timezone)
     # 未换届自动延续：class_ids 实际来自更早学年（目标学年尚无本班）时记录
     # 来源学年 id；供 /shared/scope 与界面提示「延续自 X 学年」。
     carried_from_academic_year_id: int | None = None
@@ -65,11 +101,22 @@ def _as_int(value: Any, name: str) -> int:
 
 def _parse_as_of(params: dict[str, Any]) -> date:
     raw = params.get("as_of")
-    if raw is None or isinstance(raw, date):
-        return raw if isinstance(raw, date) and not isinstance(raw, datetime) else date.today()
+    tz_name = params.get("timezone") or params.get("tz")
+    if raw is None:
+        return today_in_timezone(tz_name)
+    if isinstance(raw, datetime):
+        return today_in_timezone(tz_name, now=raw)
+    if isinstance(raw, date):
+        return raw
     if isinstance(raw, str):
+        text = raw.strip()
         try:
-            return date.fromisoformat(raw)
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+        try:
+            parsed_dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return today_in_timezone(tz_name, now=parsed_dt)
         except ValueError as exc:
             raise InvalidScopeParam("as_of must be an ISO date (YYYY-MM-DD)") from exc
     raise InvalidScopeParam("as_of must be an ISO date (YYYY-MM-DD)")
