@@ -56,6 +56,7 @@ import {
 } from '@/lib/api-v1'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
+import { parsePositiveInt, resolveHomeroomUrlScope } from '@/lib/follow-up-sync'
 import { displayStudentId } from '@/lib/student-id'
 import { analysisScopeQuery } from '@/components/scores/shared'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
@@ -166,44 +167,37 @@ function trendLineColor(keys: string[], key: string): string {
   return TREND_LINE_COLORS[keys.indexOf(key) % TREND_LINE_COLORS.length]
 }
 
-function parsePositiveScopeInt(raw: string | null): number | undefined {
-  if (!raw) return undefined
-  const n = Number(raw)
-  return Number.isInteger(n) && n > 0 ? n : undefined
-}
-
 export function HomeroomProfileView() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const { filter, setFilter, scope, scopeError, generation, switching, mode } = useWorkspace()
-  const urlAcademicYearId = parsePositiveScopeInt(searchParams.get('academic_year_id'))
-  const urlClassId = parsePositiveScopeInt(searchParams.get('class_id'))
+  const urlAcademicYearId = parsePositiveInt(searchParams.get('academic_year_id'))
+  const urlClassId = parsePositiveInt(searchParams.get('class_id'))
+  const resolvedUrlScope = useMemo(
+    () => resolveHomeroomUrlScope(filter, urlAcademicYearId, urlClassId),
+    [filter.academic_year_id, filter.class_id, filter.term_id, urlAcademicYearId, urlClassId],
+  )
   const lastSyncedUrlScopeRef = useRef<string>('')
   useEffect(() => {
     if (mode !== 'homeroom') return
     if (urlAcademicYearId === undefined && urlClassId === undefined) return
     const key = `${urlAcademicYearId ?? ''}:${urlClassId ?? ''}`
     if (lastSyncedUrlScopeRef.current === key) return
-    lastSyncedUrlScopeRef.current = key
-    const patch: { academic_year_id?: number; class_id?: number } = {}
-    if (urlAcademicYearId !== undefined && filter.academic_year_id !== urlAcademicYearId) {
-      patch.academic_year_id = urlAcademicYearId
+    if (resolvedUrlScope.filterPatch) {
+      setFilter(resolvedUrlScope.filterPatch)
+    } else {
+      lastSyncedUrlScopeRef.current = key
     }
-    if (urlClassId !== undefined && filter.class_id !== urlClassId) {
-      patch.class_id = urlClassId
-    }
-    if (Object.keys(patch).length > 0) {
-      setFilter(patch)
-    }
-  }, [mode, urlAcademicYearId, urlClassId, filter.academic_year_id, filter.class_id, setFilter])
+  }, [mode, urlAcademicYearId, urlClassId, resolvedUrlScope.filterPatch, setFilter])
   const scopeQ = useMemo(() => {
     const base = analysisScopeQuery(filter)
     return {
       ...base,
-      academic_year_id: urlAcademicYearId ?? base.academic_year_id,
-      class_id: urlClassId ?? base.class_id,
+      academic_year_id: resolvedUrlScope.academic_year_id,
+      class_id: resolvedUrlScope.class_id,
+      term_id: resolvedUrlScope.term_id,
     }
-  }, [filter, urlAcademicYearId, urlClassId])
+  }, [filter, resolvedUrlScope])
 
   // 名册状态
   const [students, setStudents] = useState<WorkspaceStudent[] | null>(null)

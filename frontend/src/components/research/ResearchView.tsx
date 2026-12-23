@@ -3,7 +3,12 @@ import {useEffect, useMemo, useRef, useState} from 'react'
 import {usePathname, useRouter, useSearchParams} from 'next/navigation'
 import {FlaskConical, AlertTriangle} from 'lucide-react'
 import {useWorkspace} from '@/lib/workspace'
-import {parseFollowUpFilter, type FollowUpFilterKey} from '@/lib/follow-up-sync'
+import {
+  parseFollowUpFilter,
+  parsePositiveInt,
+  resolveHomeroomUrlScope,
+  type FollowUpFilterKey,
+} from '@/lib/follow-up-sync'
 import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
 import {FocusResults} from './FocusResults'
 import {FollowUpReview} from './FollowUpReview'
@@ -25,11 +30,6 @@ export function LimitationBanner() {
     <AlertTriangle className="h-4 w-4 shrink-0"/>前后变化用于回看与跟进，不能证明某项措施有效或无效。
   </div>
 }
-function parsePositiveInt(raw: string | null): number | undefined {
-  if (!raw) return undefined
-  const n = Number(raw)
-  return Number.isInteger(n) && n > 0 ? n : undefined
-}
 export function ResearchView() {
   const router = useRouter()
   const pathname = usePathname()
@@ -39,8 +39,12 @@ export function ResearchView() {
   const urlFilter = parseFollowUpFilter(searchParams.get('filter'), 'actionable')
   const urlAcademicYearId = parsePositiveInt(searchParams.get('academic_year_id'))
   const urlClassId = parsePositiveInt(searchParams.get('class_id'))
-  const academicYearId = urlAcademicYearId ?? filter.academic_year_id
-  const classId = urlClassId ?? filter.class_id
+  const resolvedUrlScope = useMemo(
+    () => resolveHomeroomUrlScope(filter, urlAcademicYearId, urlClassId),
+    [filter.academic_year_id, filter.class_id, filter.term_id, urlAcademicYearId, urlClassId],
+  )
+  const academicYearId = resolvedUrlScope.academic_year_id
+  const classId = resolvedUrlScope.class_id
   const scopeQ = useMemo(() => ({academic_year_id: academicYearId, class_id: classId}), [academicYearId, classId])
   const lastSyncedUrlScopeRef = useRef<string>('')
   useEffect(() => {
@@ -48,18 +52,12 @@ export function ResearchView() {
     if (urlAcademicYearId === undefined && urlClassId === undefined) return
     const key = `${urlAcademicYearId ?? ''}:${urlClassId ?? ''}`
     if (lastSyncedUrlScopeRef.current === key) return
-    lastSyncedUrlScopeRef.current = key
-    const patch: {academic_year_id?: number; class_id?: number} = {}
-    if (urlAcademicYearId !== undefined && filter.academic_year_id !== urlAcademicYearId) {
-      patch.academic_year_id = urlAcademicYearId
+    if (resolvedUrlScope.filterPatch) {
+      setFilter(resolvedUrlScope.filterPatch)
+    } else {
+      lastSyncedUrlScopeRef.current = key
     }
-    if (urlClassId !== undefined && filter.class_id !== urlClassId) {
-      patch.class_id = urlClassId
-    }
-    if (Object.keys(patch).length > 0) {
-      setFilter(patch)
-    }
-  }, [mode, urlAcademicYearId, urlClassId, filter.academic_year_id, filter.class_id, setFilter])
+  }, [mode, urlAcademicYearId, urlClassId, resolvedUrlScope.filterPatch, setFilter])
   const [tab, setTab] = useState<'focus'|'reviews'>(urlTab)
   useEffect(() => {
     setTab(urlTab)

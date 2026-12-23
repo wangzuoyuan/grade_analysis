@@ -99,6 +99,91 @@ export function localTodayIso(offsetDays = 0): string {
   return `${y}-${m}-${day}`
 }
 
+/** 校验 URL 或参数传入的正整数 ID，非法值返回 undefined。 */
+export function parsePositiveInt(raw: string | null | undefined): number | undefined {
+  if (!raw) return undefined
+  const n = Number(raw)
+  return Number.isInteger(n) && n > 0 ? n : undefined
+}
+
+export interface HomeroomScopeFilterInput {
+  academic_year_id?: number
+  class_id?: number
+  term_id?: number
+}
+
+export interface HomeroomScopeFilterPatch {
+  academic_year_id?: number
+  class_id?: number | undefined
+  term_id?: number | undefined
+}
+
+export interface ResolvedHomeroomUrlScope {
+  academic_year_id?: number
+  class_id?: number
+  term_id?: number
+  filterPatch: HomeroomScopeFilterPatch | null
+}
+
+/**
+ * 统一解析班主任深链 URL 中的学年/班级范围（ResearchView 与 HomeroomProfileView 共用）。
+ *
+ * - 跨学年且 URL 省略 class_id：显式清空旧 class_id 与旧 term_id，交由新学年重新解析绑定班，
+ *   避免将上学年的 class_id 带入新学年触发 404 resource_out_of_scope；
+ * - 显式携带 academic_year_id 与 class_id：同时采用两者，跨学年时清理旧 term_id；
+ * - 同学年且 URL 省略 class_id：保留当前工作台已解析的 class_id 与 term_id；
+ * - URL 未指定学年与班级：原样沿用工作台 filter（filterPatch 为 null）。
+ */
+export function resolveHomeroomUrlScope(
+  filter: HomeroomScopeFilterInput,
+  urlAcademicYearId: number | undefined,
+  urlClassId: number | undefined,
+): ResolvedHomeroomUrlScope {
+  if (urlAcademicYearId === undefined && urlClassId === undefined) {
+    return {
+      academic_year_id: filter.academic_year_id,
+      class_id: filter.class_id,
+      term_id: filter.term_id,
+      filterPatch: null,
+    }
+  }
+
+  const academicYearId = urlAcademicYearId ?? filter.academic_year_id
+  const yearChanged =
+    urlAcademicYearId !== undefined && filter.academic_year_id !== urlAcademicYearId
+
+  const classId =
+    urlClassId !== undefined
+      ? urlClassId
+      : yearChanged
+        ? undefined
+        : filter.class_id
+  const termId = yearChanged ? undefined : filter.term_id
+
+  const patch: HomeroomScopeFilterPatch = {}
+  let changed = false
+
+  if (academicYearId !== filter.academic_year_id) {
+    patch.academic_year_id = academicYearId
+    changed = true
+  }
+  if (classId !== filter.class_id) {
+    patch.class_id = classId
+    changed = true
+  }
+  if (termId !== filter.term_id) {
+    patch.term_id = termId
+    changed = true
+  }
+
+  return {
+    academic_year_id: academicYearId,
+    class_id: classId,
+    term_id: termId,
+    filterPatch: changed ? patch : null,
+  }
+}
+
 /** 校验 URL 或参数传入的筛选键，非法值安全回退默认筛选。 */
 export function parseFollowUpFilter(
   raw: string | null | undefined,
