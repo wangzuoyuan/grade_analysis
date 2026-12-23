@@ -89,7 +89,7 @@ test('跨栈：后端 score-bands 口径（左闭右开/累计自高向下/总�
   assert.match(backend, /cumulative \+= counts\[i\]/, '累计自高分段向下')
   assert.match(backend, /sum\(\(s - mean\) \*\* 2 for s in valid\) \/ len\(valid\)/, '总体标准差 σ（除以 N）')
   assert.match(backend, /score is not None\]/, '缺考 NULL 不进段与计量')
-  assert.match(backend, /_teaching_member_rows\(db, ctx, \[tc_id\], subject, exam_name, member_ids\)/, '成员口径与 stats/students 同源（F08/F09），绝不扩到其他班')
+  assert.match(backend, /val\.evaluate_exam_availability\([\s\S]*?class_ids=\[tc_id\]/, '成员口径与 stats/students 同源（A1/F08/F09），绝不扩到其他班')
   assert.match(backendSchema, /class TeachingScoreBandsResponse/, '响应模型必须在场')
   assert.match(backendSchema, /class TeachingScoreBandClass/, '列模型（班级列/合并列）必须在场')
 })

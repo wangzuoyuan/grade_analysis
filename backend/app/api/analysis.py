@@ -61,6 +61,7 @@ from app.api.analysis_schemas import (
     HomeroomSubjectStat,
     HomeroomTotalStat,
     HomeroomWeeklyFocusResponse,
+    ScoreCoverage,
     WeeklyFocusStudent,
     TeachingAnalysisStudent,
     TeachingExamStatsResponse,
@@ -93,6 +94,7 @@ from app.db.workspace_models import (
 )
 from app.analysis import class_compare_stats as ccs
 from app.analysis import definitions as defs
+from app.analysis import validity as val
 from app.analysis.config import (
     PROGRESS_RANK_THRESHOLD,
     SUBJECT_WEAKNESS_PCT_DIFF,
@@ -396,11 +398,11 @@ def homeroom_exam_stats(
         raise ResourceOutOfScope(
             "exam not found in homeroom domain", details={"exam_name": exam_name}
         )
-    # F08：按考试发生时名册解析成员（考后离班/入班不改写历史人群）；
-    # F09：统一可读事实口径（本域事实 + 经门投影行；冲突保留本域值，
-    # T-only 科目经投影进入 subjects）。
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
+    # A1 统一口径：沿用 exam_event_id、根事件去重、readable_facts 权限与
+    # F08 考试时点成员；屏蔽缺考残留值及非法原始分/名次/百分位。
+    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name)
+    member_ids = list(scope.applicable_member_ids)
+    entries = list(scope.entries)
     facts = [e.fact for e in entries]
     # 2026-10-22 列序拍板：学科/总分按规范序输出（年级取该考试事件的
     # grade；事件年级不可得 → 总分回退字母序）。
@@ -415,9 +417,22 @@ def homeroom_exam_stats(
 
     subjects = []
     totals = []
+    subject_avails = {}
+    total_avails = {}
     small_sample = False
+    xueji_map = _xueji_map(db, member_ids)
     for subject in defs.order_subjects(by_subject):
-        valid = [f.score for f in by_subject[subject] if f.score is not None]
+        avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            subject=subject,
+            metric_kind="raw_score",
+            scope=scope,
+            xueji_map=xueji_map,
+        )
+        subject_avails[subject] = avail
+        valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
         dist = ccs.compute_distribution_stats(valid)
         if len(valid) < 5:
             small_sample = True
@@ -435,24 +450,32 @@ def homeroom_exam_stats(
                 small_sample=len(valid) < 5,
                 quantile_method=ccs.QUANTILE_METHOD if valid else None,
                 valid_count=len(valid),
-                missing_count=len(by_subject[subject]) - len(valid),
+                missing_count=avail.coverage["absent_count"],
                 score_basis="raw",
+                coverage=ScoreCoverage(**avail.coverage),
             )
         )
-    xueji_map = _xueji_map(db, [f.identity_id for f in facts])
     for total_type in defs.order_totals(by_total, exam_grade):
-        valid = [f.score for f in by_total[total_type] if f.score is not None]
+        avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            total_type=total_type,
+            metric_kind="total_rank",
+            scope=scope,
+            xueji_map=xueji_map,
+        )
+        total_avails[total_type] = avail
+        valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
         dist = ccs.compute_distribution_stats(valid)
         if len(valid) < 5:
             small_sample = True
         ranks = [
-            defs.resolve_year_rank(
-                f.xueji_rank, f.grade_rank, xueji_map.get(f.identity_id)
-            )
-            for f in by_total[total_type]
-            if f.score is not None
+            fv.year_rank
+            for fv in avail.by_person.values()
+            if fv.is_valid and fv.year_rank is not None
         ]
-        ranks = [r for r in ranks if r is not None]
+        cov_model = ScoreCoverage(**avail.coverage)
         totals.append(
             HomeroomTotalStat(
                 total_type=total_type,
@@ -469,18 +492,23 @@ def homeroom_exam_stats(
                 valid_count=len(valid),
                 rank_min=min(ranks) if ranks else None,
                 rank_max=max(ranks) if ranks else None,
+                coverage=cov_model,
             )
         )
+    overall_coverage = ScoreCoverage(
+        **val.build_exam_overall_coverage(scope, member_ids, subject_avails, total_avails)
+    )
     return HomeroomExamStatsResponse(
         metadata=_analysis_metadata(
             ctx,
-            "exam",
+            scope.membership_basis,
             fact_revisions=[f.data_revision for f in facts],
         ),
         subjects=subjects,
         totals=totals,
         cohort_size=len(member_ids),
         small_sample=small_sample,
+        coverage=overall_coverage,
     )
 
 
@@ -712,13 +740,23 @@ def homeroom_exam_students(
         raise ResourceOutOfScope(
             "exam not found in homeroom domain", details={"exam_name": exam_name}
         )
-    # F08：行集合（成员）按考试发生时名册解析；姓名/别名仍是展示投影，
-    # 不受成员时点影响。F09：事实走统一可读口径（冲突注记随本域行返回）。
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
+    # A1 统一口径：按考试时点成员 + readable_facts 权限取数，经有效性公共函数
+    # 屏蔽缺考/非法行的残留百分位、等级分与排名，同时透出 statuses 供查缺考/未选。
+    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name)
+    member_ids = list(scope.applicable_member_ids)
+    entries = list(scope.entries)
     # 空态：该场本班无任何可读行 → students=[]（契约 §2.1/任务书）
     if not entries:
-        return HomeroomExamStudentsResponse(metadata=_analysis_metadata(ctx, "exam"), students=[])
+        empty_cov = val.build_coverage_summary(
+            (val.evaluate_fact_validity(None, grade=scope.exam_grade) for _ in member_ids),
+            expected_status=scope.expected_status,
+            expected_note=scope.expected_note,
+        )
+        return HomeroomExamStudentsResponse(
+            metadata=_analysis_metadata(ctx, scope.membership_basis),
+            students=[],
+            coverage=ScoreCoverage(**empty_cov),
+        )
 
     # 2026-10-22 列序拍板：scores/grade_scores/percentiles/totals/ranks 的
     # 键序按规范序输出（学科语数英+六选科；总分按事件年级的口径序）。
@@ -730,27 +768,38 @@ def homeroom_exam_students(
         _exam_grade_of_facts(db, [e.fact for e in entries]),
     )
     xueji_map = _xueji_map(db, member_ids)
-    by_person: Dict[int, Dict[str, Optional[float]]] = {}
-    totals_by_person: Dict[int, Dict[str, Optional[float]]] = {}
-    grade_scores_by_person: Dict[int, Dict[str, Optional[float]]] = {}
-    percentiles_by_person: Dict[int, Dict[str, Optional[float]]] = {}
-    ranks_by_person: Dict[int, Dict[str, Optional[int]]] = {}
-    for e in entries:
-        if e.fact.total_type is None:
-            by_person.setdefault(e.person_id, {})[e.fact.subject] = e.fact.score
-            if e.fact.grade_score is not None:
-                grade_scores_by_person.setdefault(e.person_id, {})[e.fact.subject] = e.fact.grade_score
-            if e.fact.grade_percentile is not None:
-                percentiles_by_person.setdefault(e.person_id, {})[e.fact.subject] = e.fact.grade_percentile
-        else:
-            totals_by_person.setdefault(e.person_id, {})[e.fact.total_type] = e.fact.score
-            if e.fact.grade_percentile is not None:
-                percentiles_by_person.setdefault(e.person_id, {})[e.fact.total_type] = e.fact.grade_percentile
-            rank = defs.resolve_year_rank(
-                e.fact.xueji_rank, e.fact.grade_rank, xueji_map.get(e.person_id)
-            )
-            if rank is not None:
-                ranks_by_person.setdefault(e.person_id, {})[e.fact.total_type] = rank
+    by_person: Dict[int, Dict[str, Optional[float]]] = defaultdict(dict)
+    totals_by_person: Dict[int, Dict[str, Optional[float]]] = defaultdict(dict)
+    grade_scores_by_person: Dict[int, Dict[str, Optional[float]]] = defaultdict(dict)
+    percentiles_by_person: Dict[int, Dict[str, Optional[float]]] = defaultdict(dict)
+    ranks_by_person: Dict[int, Dict[str, Optional[int]]] = defaultdict(dict)
+    statuses_by_person: Dict[int, Dict[str, str]] = defaultdict(dict)
+
+    subject_avails = {}
+    for subject in subject_keys:
+        avail = val.evaluate_exam_availability(
+            db, ctx, exam_name, subject=subject, metric_kind="raw_score",
+            scope=scope, xueji_map=xueji_map,
+        )
+        subject_avails[subject] = avail
+        for pid, fv in avail.by_person.items():
+            by_person[pid][subject] = fv.score
+            grade_scores_by_person[pid][subject] = fv.grade_score
+            percentiles_by_person[pid][subject] = fv.grade_percentile
+            statuses_by_person[pid][subject] = fv.status
+
+    total_avails = {}
+    for total_type in total_keys:
+        avail = val.evaluate_exam_availability(
+            db, ctx, exam_name, total_type=total_type, metric_kind="total_rank",
+            scope=scope, xueji_map=xueji_map,
+        )
+        total_avails[total_type] = avail
+        for pid, fv in avail.by_person.items():
+            totals_by_person[pid][total_type] = fv.score
+            percentiles_by_person[pid][total_type] = fv.grade_percentile
+            ranks_by_person[pid][total_type] = fv.year_rank
+            statuses_by_person[pid][total_type] = fv.status
 
     alias_map = q.aliases_for(db, member_ids, "homeroom", ctx.academic_year_id)
     name_map = q.names_for(db, member_ids)
@@ -784,16 +833,26 @@ def homeroom_exam_students(
                 total_type: ranks_by_person.get(person_id, {}).get(total_type)
                 for total_type in total_keys
             },
+            statuses={
+                key: statuses_by_person.get(person_id, {}).get(key, val.STATUS_UNIMPORTED)
+                for key in [*subject_keys, *total_keys]
+            },
         )
         students.append(entry)
+
+    # 整场覆盖摘要：按人汇总全科/总分有效事实（与科目列顺序无关，至少一科实考者不计全场缺考）
+    summary_cov = val.build_exam_overall_coverage(
+        scope, member_ids, subject_avails, total_avails
+    )
 
     return HomeroomExamStudentsResponse(
         metadata=_analysis_metadata(
             ctx,
-            "exam",
+            scope.membership_basis,
             fact_revisions=[e.fact.data_revision for e in entries],
         ),
         students=students,
+        coverage=ScoreCoverage(**summary_cov),
     )
 
 
@@ -866,45 +925,61 @@ def homeroom_rank_frequency(
     revisions = []
     exam_rows = []
     rank_keys = set()
-    xueji_map: Dict[int, Optional[int]] = {}
-    for exam_name in selected_names:
+    coverages = []
+    distinct_valid_pids = set()
+    from app.api import exam_events as events
+
+    # 先在当前授权范围内把唯一当前名、已归并旧名与 event:<id> 解析到同一稳定根键再去重，
+    # 同名异日等歧义名称由 resolve_stable_exam_key 立即拒绝。
+    canonical_selected = list(
+        dict.fromkeys(
+            events.resolve_stable_exam_key(db, ctx, name) for name in selected_names
+        )
+    )
+    for exam_name in canonical_selected:
         if not _exam_exists_for_homeroom(db, ctx, exam_name):
             raise ResourceOutOfScope(
                 "exam not found in homeroom domain", details={"exam_name": exam_name}
             )
-        member_ids = _exam_member_ids(db, ctx, exam_name)
-        entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
-        xueji_map.update(_xueji_map(db, [e.person_id for e in entries]))
+        avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            subject=None if meta["kind"] == "total_rank" else meta["key"],
+            total_type=meta["key"] if meta["kind"] == "total_rank" else None,
+            metric_kind=meta["kind"],
+        )
+        coverages.append(avail.coverage)
+        entries = list(avail.scope.entries)
         exam_rows.append(
             HomeroomRankFrequencyExam(
-                exam_name=q.exam_label(db, exam_name),
+                exam_name=avail.scope.exam_label,
                 exam_date=next(
                     (q.display_exam_date(entry.fact) for entry in entries if q.display_exam_date(entry.fact)),
                     None,
                 ),
             )
         )
-        for entry in entries:
-            fact = entry.fact
+        for pid, fv in avail.by_person.items():
+            if not fv.is_valid:
+                continue  # A1：缺考/非法原始分残留值绝不进频次分箱
+            distinct_valid_pids.add(pid)
             key = None
-            if meta["kind"] == "total_rank" and fact.total_type == meta["key"]:
-                rank = defs.resolve_year_rank(
-                    fact.xueji_rank, fact.grade_rank, xueji_map.get(entry.person_id)
-                )
-                key = _rank_bin(rank)
+            if meta["kind"] == "total_rank":
+                key = _rank_bin(fv.year_rank)
                 if key:
                     rank_keys.add(key)
-            elif meta["kind"] == "subject_percentile" and fact.subject == meta["key"]:
-                key = _percentile_bin(fact.grade_percentile)
-            elif meta["kind"] == "subject_grade_score" and fact.subject == meta["key"]:
-                grade_score = _grade_score_of(fact)
-                rounded = int(round(grade_score)) if grade_score is not None else None
-                key = f"g{rounded}" if rounded in GRADE_SCORE_VALUES else None
+            elif meta["kind"] == "subject_percentile":
+                key = _percentile_bin(fv.grade_percentile)
+            elif meta["kind"] == "subject_grade_score":
+                key = defs.grade_score_bin(fv.grade_score)
             if key is None:
                 continue
-            rows[entry.person_id][key] += 1
-            person_ids.add(entry.person_id)
-            revisions.append(fact.data_revision)
+            rows[pid][key] += 1
+            person_ids.add(pid)
+            entry = avail.entries_by_person.get(pid)
+            if entry is not None:
+                revisions.append(entry.fact.data_revision)
 
     if meta["kind"] == "total_rank":
         bins = [
@@ -941,7 +1016,14 @@ def homeroom_rank_frequency(
         metric_note=(
             "单科按年级百分位五等分；选考科目按精确等级分统计；"
             "总分按名次每40名一档统计——学籍=1（闵中学籍）取学籍排名、"
-            "学籍非1只取年级排名、学籍未采集取学籍排名；名次缺失不计数。"
+            "学籍非1只取年级排名、学籍未采集取学籍排名；缺考及名次缺失不计数。"
+        ),
+        coverage=ScoreCoverage(
+            **val.merge_coverage_summaries(
+                coverages,
+                distinct_actual_count=len(distinct_valid_pids),
+                scope_label=meta["label"],
+            )
         ),
     )
 
@@ -1004,39 +1086,33 @@ def homeroom_rank_range(
         raise InvalidScopeParam(
             "invalid rank range", details={"rank_min": rank_min, "rank_max": rank_max}
         )
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
-    xueji_map = _xueji_map(db, member_ids)
+    avail = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_name,
+        subject=None if meta["kind"] == "total_rank" else meta["key"],
+        total_type=meta["key"] if meta["kind"] == "total_rank" else None,
+        metric_kind=meta["kind"],
+    )
+    member_ids = list(avail.scope.applicable_member_ids)
+    entries = list(avail.scope.entries)
     matched = []
     scores = []
-    for entry in entries:
-        fact = entry.fact
+    for pid, fv in avail.by_person.items():
+        if not fv.is_valid:
+            continue  # A1：缺考/非法原始分残留百分位、名次、等级分一律不进区间名单
+        scores.append((pid, fv.score))
         if meta["kind"] == "total_rank":
-            if fact.total_type != meta["key"]:
-                continue
-        else:
-            if fact.subject != meta["key"]:
-                continue
-        # P0-A1 不编造原则（共享口径）：筛选依据值（名次/百分位/等级分）
-        # 缺失即该生不进名单，绝不按其他字段推算。year_rank 对单科口径
-        # 仅作展示（fact 带真实校名次时照填，可为 None）。
-        year_rank = defs.resolve_year_rank(
-            fact.xueji_rank, fact.grade_rank, xueji_map.get(entry.person_id)
-        )
-        scores.append((entry.person_id, fact.score))
-        if meta["kind"] == "total_rank":
-            if year_rank is not None and rank_min <= year_rank <= rank_max:
-                matched.append((entry.person_id, fact.score, year_rank, year_rank))
+            if fv.year_rank is not None and rank_min <= fv.year_rank <= rank_max:
+                matched.append((pid, fv.score, fv.year_rank, fv.year_rank))
         elif meta["kind"] == "subject_percentile":
-            percentile = defs.normalized_percentile(fact.grade_percentile)
-            pct = round(percentile * 100, 1) if percentile is not None else None
+            pct = round(fv.grade_percentile * 100, 1) if fv.grade_percentile is not None else None
             if pct is not None and rank_min <= pct <= rank_max:
-                matched.append((entry.person_id, fact.score, year_rank, pct))
+                matched.append((pid, fv.score, fv.year_rank, pct))
         else:
-            grade_score = _grade_score_of(fact)
-            if grade_score is not None and rank_min <= grade_score <= rank_max:
+            if fv.grade_score is not None and rank_min <= fv.grade_score <= rank_max:
                 matched.append(
-                    (entry.person_id, fact.score, year_rank, int(round(grade_score)))
+                    (pid, fv.score, fv.year_rank, int(round(fv.grade_score)))
                 )
     class_ranks = _rank_map(scores)
     names = q.names_for(db, member_ids)
@@ -1070,9 +1146,9 @@ def homeroom_rank_range(
         students.sort(key=lambda student: (student.year_rank or 10**9, student.name or ""))
     return HomeroomRankRangeResponse(
         metadata=_analysis_metadata(
-            ctx, "exam", fact_revisions=[entry.fact.data_revision for entry in entries]
+            ctx, avail.scope.membership_basis, fact_revisions=[entry.fact.data_revision for entry in entries]
         ),
-        exam_name=q.exam_label(db, exam_name),
+        exam_name=avail.scope.exam_label,
         metric=metric,
         metric_label=meta["label"],
         metric_kind=meta["kind"],
@@ -1080,6 +1156,7 @@ def homeroom_rank_range(
         rank_max=rank_max,
         students=students,
         metric_note=_RANK_RANGE_NOTES[meta["kind"]],
+        coverage=ScoreCoverage(**avail.coverage),
     )
 
 
@@ -1104,23 +1181,32 @@ def homeroom_rank_distribution(
         )
     grade = _homeroom_grade(db, ctx)
     total_types = _distribution_total_types(grade)
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
+    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name)
+    member_ids = list(scope.applicable_member_ids)
+    entries = list(scope.entries)
     xueji_map = _xueji_map(db, member_ids)
     counts = {total_type: defaultdict(int) for total_type in total_types}
+    coverage_by_total: Dict[str, ScoreCoverage] = {}
     max_rank = 0
-    for entry in entries:
-        fact = entry.fact
-        if fact.total_type not in counts:
-            continue
-        rank = defs.resolve_year_rank(
-            fact.xueji_rank, fact.grade_rank, xueji_map.get(entry.person_id)
+    for total_type in total_types:
+        avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            total_type=total_type,
+            metric_kind="total_rank",
+            scope=scope,
+            xueji_map=xueji_map,
         )
-        key = _rank_bin(rank)
-        if key is None:
-            continue
-        counts[fact.total_type][key] += 1
-        max_rank = max(max_rank, int(rank))
+        coverage_by_total[total_type] = ScoreCoverage(**avail.coverage)
+        for fv in avail.by_person.values():
+            if not fv.is_valid or fv.year_rank is None:
+                continue  # A1：缺考/非法总分残留名次绝不进名次分布
+            key = _rank_bin(fv.year_rank)
+            if key is None:
+                continue
+            counts[total_type][key] += 1
+            max_rank = max(max_rank, int(fv.year_rank))
     bin_rows = []
     if max_rank > 0:
         for start in range(1, ((max_rank - 1) // 40 + 1) * 40 + 1, 40):
@@ -1128,9 +1214,9 @@ def homeroom_rank_distribution(
             bin_rows.append(HomeroomRankFrequencyBin(key=key, label=f"{start}–{start + 39}名"))
     return HomeroomRankDistributionResponse(
         metadata=_analysis_metadata(
-            ctx, "exam", fact_revisions=[entry.fact.data_revision for entry in entries]
+            ctx, scope.membership_basis, fact_revisions=[entry.fact.data_revision for entry in entries]
         ),
-        exam_name=q.exam_label(db, exam_name),
+        exam_name=scope.exam_label,
         grade=grade,
         bins=bin_rows,
         series=[
@@ -1140,7 +1226,8 @@ def homeroom_rank_distribution(
             )
             for total_type in total_types
         ],
-        metric_note="按名次每40名一档——学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名；缺少名次的总分口径保留图例但不生成柱子。",
+        metric_note="按名次每40名一档——学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名；缺考与缺少名次的总分口径保留图例但不生成柱子。",
+        coverage_by_total=coverage_by_total,
     )
 
 
@@ -1165,10 +1252,20 @@ def homeroom_exam_focus(
             "exam not found in homeroom domain", details={"exam_name": exam_name}
         )
 
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
+    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name)
+    member_ids = list(scope.applicable_member_ids)
+    entries = list(scope.entries)
     history_entries = q.readable_facts(db, ctx, None, member_ids=member_ids)
     xueji_map = _xueji_map(db, member_ids)
+    main3_avail = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_name,
+        total_type="主三门",
+        metric_kind="total_rank",
+        scope=scope,
+        xueji_map=xueji_map,
+    )
     facts_by_person: Dict[int, List[ScoreFact]] = {}
     for entry in entries:
         facts_by_person.setdefault(entry.person_id, []).append(entry.fact)
@@ -1176,20 +1273,26 @@ def homeroom_exam_focus(
     band = get_band_config(db)
     names = q.names_for(db, member_ids)
     aliases = q.aliases_for(db, member_ids, "homeroom", ctx.academic_year_id)
+    roots = q.canonical_map(db, ctx.academic_year_id)
+    target_key = scope.exam_key
     focus: List[HomeroomFocusStudent] = []
     for person_id in member_ids:
         facts = facts_by_person.get(person_id, [])
         total = next((f for f in facts if f.total_type == "主三门"), None)
         if total is None:
             continue
-        # P0-A1 共享口径（2026-10-24 起按学籍代码选列）：不可得 → None 不落段
-        rank = defs.resolve_year_rank(
-            total.xueji_rank, total.grade_rank, xueji_map.get(person_id)
+        person_xueji = xueji_map.get(person_id)
+        total_fv = val.evaluate_fact_validity(
+            total, xueji=person_xueji, grade=scope.exam_grade, total_type="主三门"
         )
+        # A1 统一口径：主三门缺考/原始分非法 → 屏蔽残留名次与百分位，不触发任何关注提醒
+        if not total_fv.is_valid:
+            continue
+        rank = total_fv.year_rank
         issues: List[str] = []
 
         historical_totals = {
-            q.fact_key(db, e.fact): e.fact
+            q.fact_key(db, e.fact, roots): e.fact
             for e in history_entries
             if e.person_id == person_id and e.fact.total_type == "主三门"
         }
@@ -1198,24 +1301,27 @@ def homeroom_exam_focus(
             key=lambda fact: (
                 q.display_exam_date(fact) is not None,
                 q.display_exam_date(fact) or "",
-                fact.exam_name,
+                q.fact_key(db, fact, roots),
             ),
         )
         selected_index = next(
-            (i for i, fact in enumerate(ordered_totals) if fact.exam_name == exam_name or q.fact_key(db, fact) == exam_name),
+            (
+                i
+                for i, fact in enumerate(ordered_totals)
+                if q.fact_key(db, fact, roots) == target_key or fact.exam_name == exam_name
+            ),
             None,
         )
         if selected_index is not None:
             ordered_totals = ordered_totals[: selected_index + 1]
-        # 名次缺失（缺考/未导入）的那一场不进名次序列：不转 0、不残留
-        # 上次名次、不伪造连续性（共享口径与 trends 一致）
-        ranks = [
-            defs.resolve_year_rank(
-                fact.xueji_rank, fact.grade_rank, xueji_map.get(person_id)
+        # 缺考/非法原始分/名次缺失的场次不进名次序列：不转 0、不取残留值
+        ranks = []
+        for fact in ordered_totals:
+            hist_fv = val.evaluate_fact_validity(
+                fact, xueji=person_xueji, total_type="主三门"
             )
-            for fact in ordered_totals
-        ]
-        ranks = [value for value in ranks if value is not None]
+            if hist_fv.is_valid and hist_fv.year_rank is not None:
+                ranks.append(hist_fv.year_rank)
         previous_rank = ranks[-2] if len(ranks) >= 2 else None
         rank_change = previous_rank - rank if previous_rank is not None and rank is not None else None
         rank_range = max(ranks) - min(ranks) if ranks else None
@@ -1228,13 +1334,18 @@ def homeroom_exam_focus(
             issues.append(defs.ISSUE_VOLATILE)
         issues.extend(defs.band_issues(rank, band))
 
+        # 单科缺考/非法行屏蔽残留百分位；同场其他实考学科不受影响
+        valid_subject_pcts = []
+        for f in facts:
+            if f.subject and f.total_type is None:
+                sfv = val.evaluate_fact_validity(
+                    f, xueji=person_xueji, grade=scope.exam_grade, subject=f.subject
+                )
+                if sfv.is_valid and sfv.grade_percentile is not None:
+                    valid_subject_pcts.append((f.subject, sfv.grade_percentile))
         weak_subjects: List[str] = defs.subject_weakness_subjects(
-            [
-                (f.subject, f.grade_percentile)
-                for f in facts
-                if f.subject and f.total_type is None
-            ],
-            total.grade_percentile,
+            valid_subject_pcts,
+            total_fv.grade_percentile,
         )
         issues.extend(f"严重偏科（{subject}）" for subject in weak_subjects)
         if (
@@ -1249,7 +1360,7 @@ def homeroom_exam_focus(
                     person_id=person_id,
                     name=names.get(person_id),
                     alias=aliases.get(person_id),
-                    total_score=total.score,
+                    total_score=total_fv.score,
                     xueji_rank=rank,
                     issues=issues,
                     weak_subjects=weak_subjects,
@@ -1270,10 +1381,10 @@ def homeroom_exam_focus(
     return HomeroomFocusResponse(
         metadata=_analysis_metadata(
             ctx,
-            "exam",
+            scope.membership_basis,
             fact_revisions=[entry.fact.data_revision for entry in entries],
         ),
-        exam_name=q.exam_label(db, exam_name),
+        exam_name=scope.exam_label,
         config=FocusBandConfig(
             high_score_max=band["high_score_max"],
             critical_min=band["critical_min"],
@@ -1284,6 +1395,7 @@ def homeroom_exam_focus(
             volatility_rank_threshold=VOLATILITY_RANK_THRESHOLD,
         ),
         students=focus,
+        coverage=ScoreCoverage(**main3_avail.coverage),
     )
 
 
@@ -1310,8 +1422,10 @@ def homeroom_trends(
             "person not in current homeroom scope", details={"person_id": person_id}
         )
 
-    # 按人取 H 域全部学年事实（个人成绩史；identity 唯一锁定本人，无他人数据）
-    facts = (
+    # 按人取 H 域全部学年事实（个人成绩史；identity 唯一锁定本人，无他人数据）；
+    # 按学年解析根事件去重（已归并事件不重计，同名异日考试分开），且按 A1 屏蔽
+    # 缺考/非法行的残留名次、百分位与等级分。
+    raw_facts = (
         db.query(ScoreFact)
         .filter(
             ScoreFact.data_domain == "homeroom",
@@ -1319,40 +1433,61 @@ def homeroom_trends(
         )
         .all()
     )
+    roots_by_year = {
+        ay_id: q.canonical_map(db, ay_id)
+        for ay_id in {f.academic_year_id for f in raw_facts}
+    }
+    deduped_facts: Dict[tuple, Tuple[str, ScoreFact]] = {}
+    for f in sorted(raw_facts, key=lambda row: -row.id):
+        key = q.fact_key(db, f, roots_by_year.get(f.academic_year_id))
+        dedup_key = (f.academic_year_id, f.subject or "", f.total_type or "", key)
+        if dedup_key not in deduped_facts:
+            deduped_facts[dedup_key] = (key, f)
+
     identity = db.get(WsStudentIdentity, person_id)
     person_xueji = identity.xueji if identity is not None else None
 
-    def _point(f: ScoreFact) -> TrendExamPoint:
-        # 来源年级百分位（0–1）的百分数表示（0–100），单科与总分统一下发
-        # （2026-10-25 雷达图「总分」轴定位用）；缺失 → null，不用分数推算
-        percentile_raw = defs.normalized_percentile(f.grade_percentile)
-        percentile = round(percentile_raw * 100, 2) if percentile_raw is not None else None
+    def _point(key: str, f: ScoreFact) -> TrendExamPoint:
+        fv = val.evaluate_fact_validity(
+            f,
+            xueji=person_xueji,
+            subject=f.subject,
+            total_type=f.total_type,
+        )
+        # 来源年级百分位（0–1）的百分数表示（0–100）；缺考/非法已由 fv 屏蔽为 None
+        percentile = round(fv.grade_percentile * 100, 2) if fv.grade_percentile is not None else None
         if f.total_type is not None:
-            # 总分：有效名次（共享口径，按学籍代码选列）；缺失 → null
-            rank = defs.resolve_year_rank(f.xueji_rank, f.grade_rank, person_xueji)
+            rank = fv.year_rank
             rank_basis = "school" if rank is not None else None
         else:
-            # 单科：rank 即百分位的百分数表示（0–100），明确标注 grade_percentile
-            # 依据；缺失 → null，不残留上次百分位、不用分数推算（P0-A1 保留）
             rank = percentile
             rank_basis = "grade_percentile" if rank is not None else None
         return TrendExamPoint(
-            exam_name=f.exam_name,
+            exam_name=q.exam_label(db, key) if f.exam_event_id else f.exam_name,
             exam_date=q.display_exam_date(f),
-            score=f.score,
-            grade_score=_grade_score_of(f),
+            score=fv.score,
+            grade_score=fv.grade_score,
             rank=rank,
             rank_basis=rank_basis,
             percentile=percentile,
         )
 
+    ordered_items = sorted(
+        deduped_facts.values(),
+        key=lambda item: (
+            q.display_exam_date(item[1]) is None,
+            q.display_exam_date(item[1]) or "",
+            item[0],
+            item[1].id,
+        ),
+    )
     years_raw: Dict[int, dict] = {}
-    for f in facts:
+    for key, f in ordered_items:
         group = years_raw.setdefault(f.academic_year_id, {"subjects": {}, "totals": {}})
         if f.total_type is None:
-            group["subjects"].setdefault(f.subject, []).append(_point(f))
+            group["subjects"].setdefault(f.subject, []).append(_point(key, f))
         else:
-            group["totals"].setdefault(f.total_type, []).append(_point(f))
+            group["totals"].setdefault(f.total_type, []).append(_point(key, f))
 
     ay_rows = (
         db.query(AcademicYear)
@@ -1502,20 +1637,19 @@ def homeroom_bands(
             "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
         )
 
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = q.readable_facts(db, ctx, exam_name, member_ids=member_ids)
-    xueji_map = _xueji_map(db, member_ids)
-    ranked = []
-    for entry in entries:
-        fact = entry.fact
-        if fact.total_type != subject:
-            continue
-        # 共享口径（2026-10-24 起按学籍代码选列）；缺名次不落段
-        rank = defs.resolve_year_rank(
-            fact.xueji_rank, fact.grade_rank, xueji_map.get(entry.person_id)
-        )
-        if rank is not None:
-            ranked.append((entry.person_id, rank))
+    avail = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_name,
+        total_type=subject,
+        metric_kind="total_rank",
+    )
+    entries = list(avail.scope.entries)
+    ranked = [
+        (pid, fv.year_rank)
+        for pid, fv in avail.by_person.items()
+        if fv.is_valid and fv.year_rank is not None
+    ]
     if not ranked:
         raise BandsNotComputable(
             "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
@@ -1560,13 +1694,14 @@ def homeroom_bands(
     return BandsResponse(
         metadata=_analysis_metadata(
             ctx,
-            "exam",
+            avail.scope.membership_basis,
             fact_revisions=[entry.fact.data_revision for entry in entries],
         ),
         total_type=subject,
         bands=bands,
         denominator=len(ranked),
-        cohort_size=len(member_ids),
+        cohort_size=len(avail.scope.applicable_member_ids),
+        coverage=ScoreCoverage(**avail.coverage),
     )
 
 
@@ -1628,20 +1763,29 @@ def teaching_exam_stats(
         raise ResourceOutOfScope(
             "exam not found in teaching domain", details={"exam_name": exam_name}
         )
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    rows = _teaching_member_rows(db, ctx, class_ids, subject, exam_name, member_ids)
-    valid = [score for _, score, _, _, _ in rows if score is not None]
+    avail = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_name,
+        subject=subject,
+        metric_kind="raw_score",
+        class_ids=class_ids,
+    )
+    valid = [fv.score for fv in avail.by_person.values() if fv.is_valid and fv.score is not None]
     dist = ccs.compute_distribution_stats(valid)
     rank_values = [
         rank
-        for rank in _rank_map([(pid, score) for pid, score, _, _, _ in rows]).values()
+        for rank in _rank_map(
+            [(pid, fv.score if fv.is_valid else None) for pid, fv in avail.by_person.items()]
+        ).values()
         if rank is not None
     ]
     return TeachingExamStatsResponse(
         metadata=_analysis_metadata(
             ctx,
-            "exam",
+            avail.scope.membership_basis,
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
+            fact_revisions=[e.fact.data_revision for e in avail.scope.entries],
         ),
         subject=subject,
         avg=_avg(valid),
@@ -1653,13 +1797,14 @@ def teaching_exam_stats(
         stddev=dist["stddev"],
         full_score=_teaching_exam_full_score(db, ctx.academic_year_id, subject, exam_name),
         quantile_method=ccs.QUANTILE_METHOD if valid else None,
-        valid_count=len(valid),
-        missing_count=len(rows) - len(valid),
+        valid_count=avail.coverage["actual_count"],
+        missing_count=avail.coverage["absent_count"],
         rank_min=min(rank_values) if rank_values else None,
         rank_max=max(rank_values) if rank_values else None,
         score_basis="raw",
-        cohort_size=len(member_ids),
+        cohort_size=len(avail.scope.applicable_member_ids),
         small_sample=len(valid) < 5,
+        coverage=ScoreCoverage(**avail.coverage),
     )
 
 
@@ -1687,28 +1832,52 @@ def teaching_exam_students(
         raise ResourceOutOfScope(
             "exam not found in teaching domain", details={"exam_name": exam_name}
         )
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    entries = _teaching_member_entries(db, ctx, class_ids, exam_name, member_ids)
-    ranks = _rank_map([(e.person_id, e.fact.score) for e in entries])
+    avail = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_name,
+        subject=subject,
+        metric_kind="raw_score",
+        class_ids=class_ids,
+    )
+    entries = list(avail.scope.entries)
+    validities = {
+        e.person_id: avail.by_person.get(e.person_id)
+        or val.evaluate_fact_validity(e.fact, grade=avail.scope.exam_grade, subject=subject)
+        for e in entries
+    }
+    ranks = _rank_map([(e.person_id, validities[e.person_id].score) for e in entries])
     name_map = q.names_for(db, [e.person_id for e in entries])
-    labels = _class_labels(db, class_ids)
+    labels = _class_labels(db, avail.scope.applicable_class_ids or class_ids)
     from app.ingest.teaching_platform import GRADE_LABELS
-    students = [
-        TeachingAnalysisStudent(
-            person_id=e.person_id, name=name_map.get(e.person_id),
-            class_label=labels.get(e.class_ref_id), score=e.fact.score,
-            grade_score=_grade_score_of(e.fact), grade_label=GRADE_LABELS.get(e.fact.grade_score),
-            xueji_rank=e.fact.xueji_rank, grade_percentile=e.fact.grade_percentile,
-            rank=ranks[e.person_id], source_domain=e.source_domain,
-        ) for e in entries
-    ]
+    students = []
+    for e in entries:
+        fv = validities[e.person_id]
+        students.append(
+            TeachingAnalysisStudent(
+                person_id=e.person_id,
+                name=name_map.get(e.person_id),
+                class_label=labels.get(e.class_ref_id),
+                score=fv.score,
+                grade_score=fv.grade_score,
+                grade_label=GRADE_LABELS.get(fv.grade_score),
+                xueji_rank=fv.xueji_rank,
+                grade_percentile=fv.grade_percentile,
+                rank=ranks[e.person_id],
+                source_domain=e.source_domain,
+            )
+        )
     students.sort(key=lambda s: (s.rank is None, s.rank or 0, s.person_id))
     return TeachingExamStudentsResponse(
         metadata=_analysis_metadata(
-            ctx, "exam",
+            ctx,
+            avail.scope.membership_basis,
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
+            fact_revisions=[e.fact.data_revision for e in entries],
         ),
-        grade=_teaching_exam_grade(db, entries, class_ids), students=students,
+        grade=avail.scope.exam_grade if avail.scope.exam_grade is not None else _teaching_exam_grade(db, entries, class_ids),
+        students=students,
+        coverage=ScoreCoverage(**avail.coverage),
     )
 
 
@@ -1729,16 +1898,18 @@ def _score_band_edges(width: int) -> List[float]:
 def _score_band_class(
     teaching_class_id: Optional[int],
     class_label: str,
-    rows: List[Tuple[int, Optional[float], Optional[float], str, Optional[str]]],
+    validities: Sequence[val.FactValidity],
     width: int,
+    coverage: Optional[dict] = None,
 ) -> TeachingScoreBandClass:
     """单列（一个教学班或当前范围合并）的分数段统计。段口左闭右开：
     90 入顶段 [90,+∞)、89.5 入 [80,90)、0 入 [0,10)（0 分计入段与
-    均分，E02）；累计自高分段向下；σ 为总体标准差；缺考（score NULL）
-    不计入任何段与计量，单独 missing_count。"""
+    均分，E02）；累计自高分段向下；σ 为总体标准差；缺考/非法原始分
+    不计入任何段与计量，缺考单独计 missing_count。"""
     edges = _score_band_edges(width)
     idx_of = {edge: i for i, edge in enumerate(edges)}
-    valid = [score for _, score, _, _, _ in rows if score is not None]
+    valid = [fv.score for fv in validities if fv.is_valid and fv.score is not None]
+    absent_count = sum(1 for fv in validities if fv.is_absent)
     counts = [0] * len(edges)
     for score in valid:
         if score >= edges[0]:
@@ -1771,7 +1942,7 @@ def _score_band_class(
         teaching_class_id=teaching_class_id,
         class_label=class_label,
         valid_count=len(valid),
-        missing_count=len(rows) - len(valid),
+        missing_count=absent_count,
         max=max(valid) if valid else None,
         min=min(valid) if valid else None,
         avg=_avg(valid),
@@ -1781,6 +1952,7 @@ def _score_band_class(
         stddev=stddev,
         quantile_method=ccs.QUANTILE_METHOD if valid else None,
         bands=bands,
+        coverage=ScoreCoverage(**coverage) if coverage is not None else None,
     )
 
 
@@ -1797,11 +1969,9 @@ def teaching_exam_score_bands(
     term_id: Optional[int] = None,
     db: Session = Depends(get_db),
 ) -> TeachingScoreBandsResponse:
-    """分数段分析：当前范围每个教学班一列 + merged（当前范围合并）
+    """分数段分析：当前范围每个适用教学班一列 + merged（当前范围合并）
     一列，本段/累计/累计比例与 人数/最高/最低/均分/σ。成员与计量口径
-    同 stats/students（F08 考试时点名册 + F09 readable_facts，含 H 域
-    反向投影行）；仅本班口径，绝不提供年级/官方列（官方班级均分走
-    班级对比页）。"""
+    统一走 A1 可用性口径（排除其他年级教学班、屏蔽非法原始分）。"""
     if band_width not in SCORE_BAND_WIDTHS:
         raise InvalidScopeParam(
             f"band_width must be one of {SCORE_BAND_WIDTHS}",
@@ -1816,28 +1986,52 @@ def teaching_exam_score_bands(
         raise ResourceOutOfScope(
             "exam not found in teaching domain", details={"exam_name": exam_name}
         )
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    labels = _class_labels(db, class_ids)
+    merged_avail = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_name,
+        subject=subject,
+        metric_kind="raw_score",
+        class_ids=class_ids,
+    )
+    applicable_ids = list(merged_avail.scope.applicable_class_ids)
+    labels = _class_labels(db, applicable_ids)
     classes: List[TeachingScoreBandClass] = []
-    merged_rows: List[
-        Tuple[int, Optional[float], Optional[float], str, Optional[str]]
-    ] = []
     small_sample = False
-    for tc_id in class_ids:
-        rows = _teaching_member_rows(db, ctx, [tc_id], subject, exam_name, member_ids)
-        entry = _score_band_class(tc_id, labels.get(tc_id, ""), rows, band_width)
+    for tc_id in applicable_ids:
+        cls_avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            subject=subject,
+            metric_kind="raw_score",
+            class_ids=[tc_id],
+        )
+        entry = _score_band_class(
+            tc_id,
+            labels.get(tc_id, ""),
+            list(cls_avail.by_person.values()),
+            band_width,
+            coverage=cls_avail.coverage,
+        )
         if entry.valid_count < 5:
             small_sample = True
         classes.append(entry)
-        merged_rows.extend(rows)
-    merged = _score_band_class(None, "当前范围合并", merged_rows, band_width)
+    merged = _score_band_class(
+        None,
+        "当前范围合并",
+        list(merged_avail.by_person.values()),
+        band_width,
+        coverage=merged_avail.coverage,
+    )
     if merged.valid_count < 5:
         small_sample = True
     return TeachingScoreBandsResponse(
         metadata=_analysis_metadata(
             ctx,
-            "exam",
+            merged_avail.scope.membership_basis,
             teaching_class_id=class_ids[0] if teaching_class_id is not None else None,
+            fact_revisions=[e.fact.data_revision for e in merged_avail.scope.entries],
         ),
         subject=subject,
         band_width=band_width,
@@ -1845,6 +2039,7 @@ def teaching_exam_score_bands(
         classes=classes,
         merged=merged,
         small_sample=small_sample,
+        coverage=ScoreCoverage(**merged_avail.coverage),
     )
 
 
@@ -1868,9 +2063,10 @@ def _build_teaching_class_compare(
         raise ResourceOutOfScope(
             "exam not found in teaching domain", details={"exam_name": exam_name}
         )
-    exam_date = q.exam_date_for(db, ctx, exam_name)
-    member_ids = _exam_member_ids(db, ctx, exam_name)
-    labels = _class_labels(db, class_ids)
+    # A1 统一口径：排除非本场适用年级教学班，按有效原始分统计实考与缺考
+    scope = val.resolve_exam_applicable_scope(db, ctx, exam_name, class_ids=class_ids)
+    applicable_ids = list(scope.applicable_class_ids)
+    labels = _class_labels(db, applicable_ids)
     full_score = _teaching_exam_full_score(db, ctx.academic_year_id, subject, exam_name)
 
     classes = []
@@ -1879,17 +2075,26 @@ def _build_teaching_class_compare(
     has_overlap = False
     unique_scores: Dict[int, float] = {}
     ref_inputs = []
-    total_expected = 0
-    for tc_id in class_ids:
-        rows = _teaching_member_rows(db, ctx, [tc_id], subject, exam_name, member_ids)
-        class_members = (
-            q.members_at(db, "teaching", [tc_id], exam_date)
-            if exam_date is not None
-            else q.members_at(db, "teaching", [tc_id], date.today())
+    expected_counts: List[Optional[int]] = []
+    for tc_id in applicable_ids:
+        cls_avail = val.evaluate_exam_availability(
+            db,
+            ctx,
+            exam_name,
+            subject=subject,
+            metric_kind="raw_score",
+            class_ids=[tc_id],
         )
-        expected_count = len(class_members)
-        total_expected += expected_count
-        valid_pairs = [(pid, score) for pid, score, _, _, _ in rows if score is not None]
+        raw_expected = cls_avail.coverage.get("expected_count")
+        expected_count = int(raw_expected) if raw_expected is not None else None
+        raw_absent = cls_avail.coverage.get("absent_count")
+        missing_count = int(raw_absent) if raw_absent is not None else 0
+        expected_counts.append(expected_count)
+        valid_pairs = [
+            (pid, fv.score)
+            for pid, fv in cls_avail.by_person.items()
+            if fv.is_valid and fv.score is not None
+        ]
         valid = [score for _, score in valid_pairs]
         for pid, score in valid_pairs:
             if pid in seen_valid_persons:
@@ -1906,7 +2111,7 @@ def _build_teaching_class_compare(
             class_label=label,
             member_count=len(valid),
             expected_count=expected_count,
-            missing_count=len(rows) - len(valid),
+            missing_count=missing_count,
             subject_avg=_avg(valid),
             median=dist["median"],
             q1=dist["q1"],
@@ -1940,6 +2145,11 @@ def _build_teaching_class_compare(
         allow_weighted_without_aggregate=not has_overlap,
         is_full_grade_scope=False,
     )
+    total_expected = (
+        sum(c for c in expected_counts if c is not None)
+        if expected_counts and all(c is not None for c in expected_counts)
+        else None
+    )
     sample_summary = None
     if ref is not None:
         merged_dist = ccs.compute_distribution_stats(unique_scores.values())
@@ -1971,8 +2181,8 @@ def teaching_class_compare(
 ) -> ClassCompareResponse:
     """本班样本均分恒标 estimated（E04）：官方班均表未入库前不提供
     official，绝不拿班内样本冒充年级/官方口径。member_count 为该班
-    参与该场考试的有效成员数（非 NULL）。成员按考试时点名册解析
-    （F08 考试维度口径；响应为契约冻结结构、无 metadata 键）。"""
+    参与该场考试的有效成员数（非 NULL 且合法原始分），非本场适用年级
+    的教学班不计入应考。"""
     teacher_id = current_teacher_id(db)
     params, subject, class_ids = q.build_teaching_params(
         db, academic_year_id, None, None, term_id
@@ -2077,10 +2287,10 @@ def homeroom_weekly_focus(
     except Exception:
         logger.exception("weekly-focus 本周缺交激增信号计算失败")
 
-    # ③ 最近一次考试临界/薄弱/偏科
+    # ③ 最近一次考试临界/薄弱/偏科（按规范事件键定位，避免同名异日考试冲突）
     try:
         latest_exam_fact = (
-            db.query(ScoreFact.exam_name)
+            db.query(ScoreFact)
             .filter(
                 ScoreFact.data_domain == "homeroom",
                 ScoreFact.academic_year_id == ctx.academic_year_id,
@@ -2089,10 +2299,14 @@ def homeroom_weekly_focus(
             .order_by(ScoreFact.exam_date.desc(), ScoreFact.id.desc())
             .first()
         )
-        if latest_exam_fact and latest_exam_fact[0]:
-            exam_name = latest_exam_fact[0]
+        if latest_exam_fact is not None and latest_exam_fact.exam_name:
+            selector = (
+                q.fact_key(db, latest_exam_fact)
+                if latest_exam_fact.exam_event_id
+                else latest_exam_fact.exam_name
+            )
             focus_res = homeroom_exam_focus(
-                exam_name=q.exam_label(db, exam_name),
+                exam_name=selector,
                 academic_year_id=ctx.academic_year_id,
                 class_id=class_id_val,
                 term_id=term_id,

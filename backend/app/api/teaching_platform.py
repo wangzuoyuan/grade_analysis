@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
+from app.analysis import validity as val
 from app.api import _queries as q, current_teacher_id, domain_endpoint
 from app.core.errors import InvalidScopeParam, LinkVersionConflict, ResourceOutOfScope
 from app.core.context import resolve_workspace_context
@@ -318,6 +319,25 @@ async def preview(request: Request, db: Session=Depends(get_db)):
     students,_,_,_=merged_files(s)
     mapping,new,candidates=identities(db,s,students)
     p=plan(db,s,mapping,ctx)
+    existing_scores = {
+        row["alias"]: (existing.score if existing is not None else None)
+        for row, existing, _ in p["score_plans"]
+        if existing is not None
+    }
+    contradictions_all = []
+    for f in files:
+        if f.get("parsed_ok") and f.get("rows"):
+            c_list, c_warnings = val.inspect_import_row_contradictions(
+                f["rows"],
+                subject_fallback=subject,
+                existing_scores=existing_scores if operation == "supplement" else None,
+                operation=operation,
+            )
+            if c_warnings:
+                f["warnings"] = list(f.get("warnings") or []) + c_warnings
+            if c_list:
+                f["contradictions"] = c_list
+                contradictions_all.extend({**item, "file": f["filename"]} for item in c_list)
     s["state_digest"]=state(db,s,ctx)
     token=secrets.token_hex(24)
     expires=datetime.utcnow()+timedelta(minutes=30)
@@ -327,6 +347,7 @@ async def preview(request: Request, db: Session=Depends(get_db)):
     return {"token":token,"expires_at":expires.isoformat(),"scope":{k:s[k] for k in ("academic_year_id","grade","subject","exam_name","exam_date","operation")},
         "items":[{k:v for k,v in f.items() if k not in ("rows",)} | {"row_count":len(f["rows"])} for f in files],
         **{k:p[k] for k in ("changes","conflicts","errors","roster_changes")},
+        "contradictions":contradictions_all,
         "new_students":new,"identity_candidates":candidates,"exam_resolution":s["exam_resolution"]}
 
 
@@ -494,14 +515,21 @@ def list_exams(academic_year_id:int,grade:int,subject:str|None=None,db:Session=D
     return {"exams":list(exams.values())}
 
 
-def student_rows(db,exam,ctx,target=None):
+def student_rows(db,exam,ctx,target=None,*,return_coverage=False):
     from app.api.analysis import _rank_map
-    ids=[c.id for c in db.query(TeachingClass).filter_by(academic_year_id=exam.academic_year_id,subject=exam.subject,grade=exam.grade) if c.id in ctx.class_ids]
+    all_scope_classes = list(db.query(TeachingClass).filter(TeachingClass.id.in_(list(ctx.class_ids))).all()) if ctx.class_ids else []
+    ids=[c.id for c in all_scope_classes if c.academic_year_id==exam.academic_year_id and c.subject==exam.subject and c.grade==exam.grade]
+    other_grade_ids=[c.id for c in all_scope_classes if c.academic_year_id==exam.academic_year_id and c.subject==exam.subject and c.grade in (1,2,3) and c.grade!=exam.grade]
+    unknown_grade_ids=[c.id for c in all_scope_classes if c.academic_year_id==exam.academic_year_id and c.subject==exam.subject and c.grade is None]
     if target is not None:
         if target not in ids:
             raise ResourceOutOfScope("教学班不在该考试年级范围")
         ids=[target]
+        other_grade_ids=[]
+        unknown_grade_ids=[]
     if not ids:
+        if return_coverage:
+            return [], val.build_coverage_summary(())
         return []
     selector=f"event:{events.canonical_id(db, exam.exam_event_id)}" if exam.exam_event_id else exam.exam_name
     # 归并考试可跨多日：事实各自保留自己的 exam_date，绝不能把整场考试
@@ -525,21 +553,47 @@ def student_rows(db,exam,ctx,target=None):
         entries=[e for e in entries if e.fact.exam_date==exam.exam_date and
             (e.fact.teaching_exam_id==exam.id or e.source_domain=="homeroom") and
             e.person_id in members_by_date.get(exam.exam_date,())]
-    ranks=_rank_map([(e.person_id,e.fact.score) for e in entries])
+    validities={e.person_id: val.evaluate_fact_validity(e.fact, grade=exam.grade, subject=exam.subject) for e in entries}
+    ranks=_rank_map([(e.person_id,validities[e.person_id].score) for e in entries])
     names=q.names_for(db,[e.person_id for e in entries])
     labels={c.id:c.label for c in db.query(TeachingClass).filter(TeachingClass.id.in_(ids))}
-    return [{"person_id":e.person_id,"name":names.get(e.person_id),"class_id":e.class_ref_id,
-        "class_label":labels.get(e.class_ref_id),"score":e.fact.score,"grade_score":e.fact.grade_score,
-        "grade_label":GRADE_LABELS.get(e.fact.grade_score),"xueji_rank":e.fact.xueji_rank,
-        "grade_percentile":e.fact.grade_percentile,"rank":ranks.get(e.person_id),"source_domain":e.source_domain} for e in entries]
+    out=[{"person_id":e.person_id,"name":names.get(e.person_id),"class_id":e.class_ref_id,
+        "class_label":labels.get(e.class_ref_id),"score":validities[e.person_id].score,
+        "grade_score":validities[e.person_id].grade_score,
+        "grade_label":GRADE_LABELS.get(validities[e.person_id].grade_score),
+        "xueji_rank":validities[e.person_id].xueji_rank,
+        "grade_percentile":validities[e.person_id].grade_percentile,
+        "rank":ranks.get(e.person_id),"source_domain":e.source_domain,
+        "status":validities[e.person_id].status} for e in entries]
+    if not return_coverage:
+        return out
+    per_member_validities = [
+        validities.get(pid) or val.evaluate_fact_validity(None, grade=exam.grade, subject=exam.subject)
+        for pid in all_members
+    ]
+    other_members = set().union(*(q.members_at(db, "teaching", other_grade_ids, d) for d in fact_dates)) if other_grade_ids else set()
+    unknown_members = set().union(*(q.members_at(db, "teaching", unknown_grade_ids, d) for d in fact_dates)) if unknown_grade_ids else set()
+    all_taught = set(all_members) | other_members | unknown_members
+    expected_status = val.EXPECTED_STATUS_NEEDS_CHECK if unknown_members else val.EXPECTED_STATUS_CONFIRMED
+    expected_note = "存在未设置年级的教学班，无法确认是否适用本场考试，应考人数待核对" if unknown_members else None
+    cov = val.build_coverage_summary(
+        per_member_validities,
+        metric_kind="raw_score",
+        expected_status=expected_status,
+        expected_note=expected_note,
+        other_grade_excluded_count=len(other_members - set(all_members)),
+        taught_total_count=len(all_taught),
+    )
+    return out, cov
 
 
 @router.get("/exams/{exam_id}/students")
 @domain_endpoint
 def students(exam_id:int,teaching_class_id:int|None=None,db:Session=Depends(get_db)):
     exam,ctx=checked_exam(db,exam_id)
-    rows=student_rows(db,exam,ctx,teaching_class_id)
+    rows,cov=student_rows(db,exam,ctx,teaching_class_id,return_coverage=True)
     return {"students":sorted(rows,key=lambda r:(r["rank"] is None,r["rank"] or 0,r["person_id"])),
+        "coverage":cov,
         "metadata":{"grade":exam.grade,"subject":exam.subject,"membership_basis":"exam","rank_basis":"selected_managed_classes"}}
 
 

@@ -52,6 +52,7 @@ import {
   type HomeroomStudentRow,
   type HomeroomTrendsResponse,
   type PersonId,
+  type ScoreCoverage,
 } from '@/lib/api-v1'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace } from '@/lib/workspace'
@@ -84,6 +85,7 @@ import {
 } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
 import { displayStudentId } from '@/lib/student-id'
+import { buildHomeroomStudentsCsv, formatCoverageLine } from '@/lib/score-export'
 import { sortHomeroomStudents, studentSubjectGroups, type StudentScoreSort } from '@/lib/homeroom-score-sort'
 import { ScoreSortButton } from './ScoreSortButton'
 import {
@@ -663,6 +665,7 @@ export function HomeroomScores() {
   // 当前考试的 stats + 学生表
   const [stats, setStats] = useState<HomeroomStatsResponse | null>(null)
   const [students, setStudents] = useState<HomeroomStudentRow[] | null>(null)
+  const [studentsCoverage, setStudentsCoverage] = useState<ScoreCoverage | null>(null)
   const [classAverages, setClassAverages] = useState<HomeroomClassAveragesResponse | null>(null)
   const [dataError, setDataError] = useState<string | null>(null)
   const [studentSort, setStudentSort] = useState<StudentScoreSort>({ kind: 'id' })
@@ -777,6 +780,7 @@ export function HomeroomScores() {
     const req = ++dataReqRef.current
     setStats(null)
     setStudents(null)
+    setStudentsCoverage(null)
     setClassAverages(null)
     setDataError(null)
     setStudentSort({ kind: 'id' })
@@ -792,12 +796,14 @@ export function HomeroomScores() {
         if (req !== dataReqRef.current) return
         setStats(s)
         setStudents(st.students ?? [])
+        setStudentsCoverage(st.coverage ?? s.coverage ?? null)
         setClassAverages(averages)
       })
       .catch((err: unknown) => {
         if (req !== dataReqRef.current) return
         setStats(null)
         setStudents(null)
+        setStudentsCoverage(null)
         setClassAverages(null)
         setDataError(apiErrorMessage(err))
       })
@@ -1055,6 +1061,51 @@ export function HomeroomScores() {
   const loadingExams = exams == null && examsError == null
   const hasExamData = selectedExam != null
 
+  function exportStudentsCsv() {
+    if (sortedStudents.length === 0) return
+    const csv = buildHomeroomStudentsCsv(sortedStudents, subjectCols, totalCols, classAverages?.grade)
+    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `${selectedExamLabel ?? '考试'}-学生成绩明细.csv`
+    anchor.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const studentsCoverageText = formatCoverageLine(
+    studentsCoverage
+      ? { ...studentsCoverage, scope_kind: studentsCoverage.scope_kind ?? 'exam' }
+      : null,
+  )
+  const frequencyCoverageText = formatCoverageLine(
+    frequency?.coverage
+      ? {
+          ...frequency.coverage,
+          scope_kind: 'multi_exam',
+          unit: '人次',
+          scope_label: frequency.coverage.scope_label ?? frequency.metric_label,
+        }
+      : null,
+  )
+  const rankRangeCoverageText = formatCoverageLine(
+    rankRange?.coverage
+      ? {
+          ...rankRange.coverage,
+          scope_kind: rankRange.coverage.scope_kind ?? 'metric',
+          scope_label: rankRange.coverage.scope_label ?? rankRange.metric_label,
+        }
+      : null,
+  )
+  const focusCoverageText = formatCoverageLine(
+    focus?.coverage
+      ? {
+          ...focus.coverage,
+          scope_kind: focus.coverage.scope_kind ?? 'metric',
+          scope_label: focus.coverage.scope_label ?? `${focus.total_type}总分`,
+        }
+      : null,
+  )
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -1210,13 +1261,20 @@ export function HomeroomScores() {
                       <Button variant="outline" size="sm" disabled={studentSort.kind === 'id'} onClick={() => setStudentSort({ kind: 'id' })}>
                         恢复学号升序
                       </Button>
+                      <Button variant="outline" size="sm" disabled={sortedStudents.length === 0} onClick={exportStudentsCsv}>
+                        <Download className="h-4 w-4" />导出明细
+                      </Button>
                     </div>
                   </div>
                   <CardDescription>
                     {stats ? `${selectedExamLabel} · 范围 ${String(stats.cohort_size)} 人 · ` : ''}
                     缺考显示「—」；学科与总分的百分位均为年级前%（越小越靠前）；班名次按本班同口径总分计算（同分同名次），名次来自导入明细——学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名；点击行可展开跨学年趋势。
                     {stats?.small_sample === true ? <Badge variant="warning" className="ml-2">样本&lt;5</Badge> : null}
+                    {studentsCoverage?.expected_status === 'needs_check' ? <Badge variant="warning" className="ml-2">应考待核对</Badge> : null}
                   </CardDescription>
+                  {studentsCoverageText ? (
+                    <p className="text-xs text-slate-500">{studentsCoverageText}</p>
+                  ) : null}
                 </CardHeader>
                 <CardContent>
                   {students == null ? (
@@ -1546,6 +1604,7 @@ export function HomeroomScores() {
                           </Table>
                         </div>
                       )}
+                      {frequencyCoverageText ? <p className="text-xs text-slate-500">{frequencyCoverageText}</p> : null}
                       {frequency ? <p className="text-xs text-slate-400">{frequency.metric_note}</p> : null}
                     </CardContent>
                   </Card>
@@ -1632,6 +1691,7 @@ export function HomeroomScores() {
                           </Table>
                         </div>
                       )}
+                      {rankRangeCoverageText ? <p className="text-xs text-slate-500">{rankRangeCoverageText}</p> : null}
                       {rankRange ? <p className="text-xs text-slate-400">{rankRange.metric_note}</p> : null}
                     </CardContent>
                   </Card>
@@ -1645,6 +1705,9 @@ export function HomeroomScores() {
                     主三门名次标注明显进退步、波动、临界段、薄弱段与稳定优秀（名次按学籍代码取列：学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；单科年级百分位较主三门落后 20 个百分点时标注严重偏科。
                     {focus ? ` 当前明显进退步阈值 ${String(focus.config.progress_rank_threshold)} 名，波动阈值 ${String(focus.config.volatility_rank_threshold)} 名；临界段 ${String(focus.config.critical_min)}–${String(focus.config.critical_max)} 名，薄弱段从 ${String(focus.config.weak_min)} 名起。` : ''}
                   </CardDescription>
+                  {focusCoverageText ? (
+                    <p className="text-xs text-slate-500">{focusCoverageText}</p>
+                  ) : null}
                 </CardHeader>
                 <CardContent>
                   {focusError ? (

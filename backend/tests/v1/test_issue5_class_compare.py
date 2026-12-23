@@ -533,4 +533,9 @@ def test_homeroom_official_ranks_and_self_computed_quantiles(client, v1_seed):
     assert all(c["source"] == "estimated" for c in tcmp["classes"])
     assert tcmp["sample_summary"]["can_claim_grade"] is False
     assert "非全级" in tcmp["sample_summary"]["label"]
-    assert all(c["expected_count"] is not None for c in tcmp["classes"])
+    # A1 统一口径：应考状态已确认的班返回具体 expected_count，待核对班（如空班/漏导）按 A1 规则留空
+    assert any(c["expected_count"] is not None for c in tcmp["classes"])
+    assert all(
+        c["expected_count"] is None or c["expected_count"] >= c["member_count"]
+        for c in tcmp["classes"]
+    )

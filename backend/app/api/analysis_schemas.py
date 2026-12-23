@@ -28,6 +28,32 @@ class AnalysisMetadata(Metadata):
 # ────────────────────── homeroom（§2.1） ──────────────────────
 
 
+class ScoreCoverage(BaseModel):
+    """A1 统一实考/缺考/覆盖数与排除原因摘要（保留原始来源值，读取期统一分母）。"""
+
+    scope_kind: Optional[str] = None  # exam | metric | multi_exam
+    scope_label: Optional[str] = None
+    unit: str = "人"  # 单场为「人」，多场累计（如排名频次）为「人次」
+    expected_count: Optional[int] = None
+    expected_status: str = "confirmed"  # confirmed | needs_check
+    expected_note: Optional[str] = None
+    actual_count: int = 0
+    real_zero_count: int = 0
+    absent_count: int = 0
+    partial_absent_count: int = 0
+    partial_unimported_count: int = 0
+    not_selected_count: int = 0
+    unimported_count: int = 0
+    stats_excluded_count: int = 0
+    invalid_score_count: int = 0
+    metric_missing_count: int = 0
+    masked_residual_count: int = 0
+    distinct_actual_count: Optional[int] = None
+    excluded_reasons: Dict[str, int] = Field(default_factory=dict)
+    other_grade_excluded_count: int = 0
+    taught_total_count: Optional[int] = None
+
+
 class HomeroomSubjectStat(BaseModel):
     """单科聚合行：本域事实必有原始分或 NULL，故 score_basis 恒 raw。"""
 
@@ -45,6 +71,7 @@ class HomeroomSubjectStat(BaseModel):
     valid_count: int = 0
     missing_count: int = 0
     score_basis: str = "raw"
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomTotalStat(BaseModel):
@@ -64,6 +91,7 @@ class HomeroomTotalStat(BaseModel):
     valid_count: int = 0
     rank_min: Optional[int] = None
     rank_max: Optional[int] = None
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomExamStatsResponse(BaseModel):
@@ -73,6 +101,7 @@ class HomeroomExamStatsResponse(BaseModel):
     cohort_size: int
     # §2.3：任一 subject/total 行 valid_count < 5 即 true（两域统一红线）
     small_sample: bool = False
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomClassAverageRow(BaseModel):
@@ -125,11 +154,13 @@ class HomeroomAnalysisStudent(BaseModel):
     percentiles: Dict[str, Optional[float]] = Field(default_factory=dict)
     totals: Dict[str, Optional[float]] = Field(default_factory=dict)
     ranks: Dict[str, Optional[int]] = Field(default_factory=dict)
+    statuses: Dict[str, str] = Field(default_factory=dict)
 
 
 class HomeroomExamStudentsResponse(BaseModel):
     metadata: AnalysisMetadata
     students: List[HomeroomAnalysisStudent] = Field(default_factory=list)
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomRankBandClass(BaseModel):
@@ -191,6 +222,7 @@ class HomeroomFocusResponse(BaseModel):
     basis: str = "school_rank_and_grade_percentile"
     config: FocusBandConfig
     students: List[HomeroomFocusStudent] = Field(default_factory=list)
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomRankMetric(BaseModel):
@@ -233,6 +265,7 @@ class HomeroomRankFrequencyResponse(BaseModel):
     bins: List[HomeroomRankFrequencyBin] = Field(default_factory=list)
     students: List[HomeroomRankFrequencyStudent] = Field(default_factory=list)
     metric_note: str
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomRankRangeStudent(BaseModel):
@@ -257,6 +290,7 @@ class HomeroomRankRangeResponse(BaseModel):
     rank_max: int
     students: List[HomeroomRankRangeStudent] = Field(default_factory=list)
     metric_note: str
+    coverage: Optional[ScoreCoverage] = None
 
 
 class HomeroomRankDistributionSeries(BaseModel):
@@ -271,6 +305,7 @@ class HomeroomRankDistributionResponse(BaseModel):
     bins: List[HomeroomRankFrequencyBin] = Field(default_factory=list)
     series: List[HomeroomRankDistributionSeries] = Field(default_factory=list)
     metric_note: str
+    coverage_by_total: Dict[str, ScoreCoverage] = Field(default_factory=dict)
 
 
 class TrendExamPoint(BaseModel):
@@ -327,6 +362,7 @@ class BandsResponse(BaseModel):
     cutline_source: str = "系统分析配置段位切线（AnalysisConfig，按本班明细有效名次计算）"
     denominator: Optional[int] = None
     cohort_size: Optional[int] = None
+    coverage: Optional[ScoreCoverage] = None
 
 
 # ────────────────────── teaching（§2.2） ──────────────────────
@@ -356,6 +392,7 @@ class TeachingExamStatsResponse(BaseModel):
     score_basis: str = "raw"
     cohort_size: int
     small_sample: bool = False
+    coverage: Optional[ScoreCoverage] = None
 
 
 class TeachingAnalysisStudent(BaseModel):
@@ -378,6 +415,7 @@ class TeachingExamStudentsResponse(BaseModel):
     metadata: AnalysisMetadata
     grade: Optional[int] = None
     students: List[TeachingAnalysisStudent] = Field(default_factory=list)
+    coverage: Optional[ScoreCoverage] = None
 
 
 class ClassCompareEntry(BaseModel):
@@ -444,6 +482,7 @@ class TeachingScoreBandClass(BaseModel):
     stddev: Optional[float] = None
     quantile_method: Optional[str] = None
     bands: List[TeachingScoreBand] = Field(default_factory=list)
+    coverage: Optional[ScoreCoverage] = None
 
 
 class TeachingScoreBandsResponse(BaseModel):
@@ -458,6 +497,7 @@ class TeachingScoreBandsResponse(BaseModel):
     classes: List[TeachingScoreBandClass] = Field(default_factory=list)
     merged: TeachingScoreBandClass
     small_sample: bool = False
+    coverage: Optional[ScoreCoverage] = None
 
 
 class WeeklyFocusStudent(BaseModel):

@@ -391,12 +391,17 @@ def _member_guard(snapshot: dict, person_id) -> Optional[dict]:
 
 
 def _format_exam_catalog(exams: list, limit: int = 10) -> str:
-    """候选/可用考试清单的模型可读文本（名字+日期，每行一条，最多 limit 条）。
-    exams 直接用 service 天然序（有日期按日期降序、无日期排后）。"""
-    return "\n".join(
-        f"- {e['exam_name']}（考试日期：{e.get('exam_date') or '未知'}）"
-        for e in exams[:limit]
-    )
+    """候选/可用考试清单的模型可读文本（名字+日期，同名多场附稳定 exam_key，
+    每行一条，最多 limit 条）。exams 直接用 service 天然序。"""
+    name_counts: Dict[str, int] = {}
+    for e in exams[:limit]:
+        name_counts[e["exam_name"]] = name_counts.get(e["exam_name"], 0) + 1
+    lines = []
+    for e in exams[:limit]:
+        key = e.get("exam_key")
+        suffix = f"，标识：{key}" if key and name_counts.get(e["exam_name"], 0) > 1 else ""
+        lines.append(f"- {e['exam_name']}（考试日期：{e.get('exam_date') or '未知'}{suffix}）")
+    return "\n".join(lines)
 
 
 def _exam_candidates(db, snapshot: dict, year_id: int) -> list:
@@ -468,9 +473,51 @@ def _resolve_exam_name(
             "detail": "exam_name 必填",
         }
     exams = _exam_candidates(db, snapshot, year_id)
-    if any(e["exam_name"] == raw for e in exams) or _exam_gate_in_year(
-        db, snapshot, year_id, raw
-    ):
+    # 1) 显式 exam_key（含已归并源 event:<id>）归并到规范根后精确命中：直接定位，绝不按名称混并
+    from app.api import exam_events as events
+    from app.db.workspace_models import WorkspaceExamEvent
+
+    raw_canon = events.canonical_selector(db, raw) if raw.startswith("event:") else raw
+    visible_keys = {e.get("exam_key") for e in exams if e.get("exam_key")}
+    if raw_canon in visible_keys:
+        return raw_canon, None, None
+    # 2) 同名异日多场考试：按纯名称调用必须拒绝并列出日期与 exam_key，禁止静默混并
+    exact_name_matches = [e for e in exams if e["exam_name"] == raw]
+    if len(exact_name_matches) > 1:
+        return None, None, {
+            "error": "invalid_scope_param",
+            "detail": (
+                f"考试名「{raw}」对应 {len(exact_name_matches)} 场不同日期的考试，"
+                f"请用对应考试标识（exam_key）重试：\n{_format_exam_catalog(exact_name_matches)}"
+            ),
+        }
+    if len(exact_name_matches) == 1:
+        # 唯一精确命中保留原名（兼容 exam_resolved 与旧调用方；下游分析端点再按
+        # resolve_stable_exam_key 统一归并去重）
+        return raw, None, None
+    # 2b) 已归并旧事件名称：仅当其规范根在当前可见考试清单内时解析到该根键
+    roots = events.canonical_map(db, year_id)
+    merged_root_keys = sorted(
+        {
+            f"event:{roots[row[0]]}"
+            for row in db.query(WorkspaceExamEvent.id)
+            .filter_by(academic_year_id=year_id, exam_name=raw)
+            .all()
+            if row[0] in roots and f"event:{roots[row[0]]}" in visible_keys
+        }
+    )
+    if len(merged_root_keys) == 1:
+        return merged_root_keys[0], None, None
+    if len(merged_root_keys) > 1:
+        matched_exams = [e for e in exams if e.get("exam_key") in set(merged_root_keys)]
+        return None, None, {
+            "error": "invalid_scope_param",
+            "detail": (
+                f"考试名「{raw}」对应 {len(merged_root_keys)} 场不同日期的考试，"
+                f"请用对应考试标识（exam_key）重试：\n{_format_exam_catalog(matched_exams)}"
+            ),
+        }
+    if _exam_gate_in_year(db, snapshot, year_id, raw):
         return raw, None, None
     matches = [e for e in exams if raw in e["exam_name"]]
     if len(matches) == 1:
@@ -772,7 +819,10 @@ def _exam_year_id_of(db, snapshot: dict, args: dict) -> Tuple[Optional[int], Opt
 
     def answerable(year: int) -> bool:
         try:
-            if any(e["exam_name"] == raw for e in _exam_candidates(db, snapshot, year)):
+            if any(
+                e["exam_name"] == raw or e.get("exam_key") == raw
+                for e in _exam_candidates(db, snapshot, year)
+            ):
                 return True
         except DomainError:
             return False
@@ -1193,23 +1243,24 @@ def _tool_get_scores_table(db, snapshot: dict, args: dict) -> dict:
         # 会话薄调它会扩成全部所教班。改按快照班级重建 ctx，经同一
         # readable_facts 门复刻端点装配（不自写 SQL、聚合前限制班级）；
         # 跨年由 _teaching_ctx_for_year 显式解析该学年同学科班集合。
+        from app.analysis import validity as val
         from app.api.schemas import TeachingScoreRow, TeachingScoresResponse
         from app.api.students import _metadata
 
         ctx = _teaching_ctx_for_year(db, snapshot, year_id)
         entries = q.readable_facts(db, ctx, exam_name)
-        rows = [
-            TeachingScoreRow(
-                person_id=e.person_id,
-                name=None,
-                subject=e.fact.subject,
-                score=e.fact.score,  # 缺考保持 null，绝不转 0
-                source_domain=e.source_domain,
+        rows = []
+        for e in sorted(entries, key=lambda x: (x.person_id, x.fact.subject or "")):
+            fv = val.evaluate_fact_validity(e.fact, subject=e.fact.subject)
+            rows.append(
+                TeachingScoreRow(
+                    person_id=e.person_id,
+                    name=None,
+                    subject=e.fact.subject,
+                    score=fv.score,  # 缺考/非法保持 null，绝不转 0
+                    source_domain=e.source_domain,
+                )
             )
-            for e in sorted(
-                entries, key=lambda x: (x.person_id, x.fact.subject or "")
-            )
-        ]
         all_ids = sorted({r.person_id for r in rows})
         name_map = q.names_for(db, all_ids)
         for r in rows:

@@ -592,6 +592,7 @@ def _preview_multipart(form, db: Session) -> ImportsPreviewResponse:
                     ImportIdentityCandidate(**c) for c in candidates
                 ],
                 warnings=warnings,
+                contradictions=parsed.contradictions,
             )
         )
         snapshot_files.append(
