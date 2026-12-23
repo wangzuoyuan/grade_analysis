@@ -1,3 +1,4 @@
+import { Suspense } from 'react'
 import { ResearchView } from '@/components/research/ResearchView'
 
 export const metadata = {
@@ -9,5 +10,9 @@ export const metadata = {
  * 按问题固定名单比较前后事实，或按每条跟进自身的基线复查。
  */
 export default function HomeroomResearchPage() {
-  return <ResearchView />
+  return (
+    <Suspense fallback={null}>
+      <ResearchView />
+    </Suspense>
+  )
 }

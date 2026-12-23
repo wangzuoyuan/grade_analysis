@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { CalendarCheck, Settings2 } from 'lucide-react'
 import { fetchTeachingAttention, createAttentionFollowUp, finishAttentionFollowUp,
   saveAttentionSettings, type AttentionScopeQuery } from '@/lib/api-v1'
+import { notifyFollowUpChanged, subscribeFollowUpChanged } from '@/lib/follow-up-sync'
 import { ATTENTION_TABS, attentionRows, type AttentionResponse, type AttentionSettings,
   type AttentionStudent, type AttentionFollowUp, type AttentionSnapshot, type AttentionTab } from '@/lib/attention'
 import { personalReason } from '@/lib/student-homework'
@@ -65,6 +66,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
   const fold = useCardFold('teaching:priority-attention')
   const year = scopeQuery.academic_year_id
   const classId = scopeQuery.teaching_class_id
+  useEffect(() => subscribeFollowUpChanged(() => setRefresh(n => n + 1)), [])
   useEffect(() => {
     let cancelled = false
     setData(null); setError('')
@@ -85,6 +87,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
     setSaving(true); setActionError('')
     try {
       await work()
+      notifyFollowUpChanged()
       setAction(null); setConfigOpen(false); setRefresh(n => n + 1)
     } catch (e) { setActionError(e instanceof Error ? e.message : '保存失败，请重试') }
     finally { setSaving(false) }

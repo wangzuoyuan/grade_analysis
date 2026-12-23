@@ -14,6 +14,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { localTodayIso, notifyFollowUpChanged } from '@/lib/follow-up-sync'
 import { cn } from '@/lib/utils'
 
 interface Note {
@@ -37,7 +38,7 @@ const CATEGORY_STYLE: Record<string, string> = {
 }
 
 function todayStr() {
-  return new Date().toISOString().slice(0, 10)
+  return localTodayIso()
 }
 
 /** 学生档案（P8-UXFIX：改接 /api/v1/{mode}/students/{person_id}/notes，域内按 person 存取）。 */
@@ -78,6 +79,7 @@ export default function StudentNotes({
         { date, category, content: content.trim(), follow_up: followUp || null },
         scopeQ,
       )
+      notifyFollowUpChanged()
       setContent('')
       setFollowUp('')
       setShowForm(false)
@@ -90,12 +92,14 @@ export default function StudentNotes({
   async function toggleFollowUp(note: Note) {
     const done = note.follow_up_done === 1 || note.follow_up_done === true
     await patchNote(mode, note.id, { follow_up_done: done ? 0 : 1 }, scopeQ)
+    notifyFollowUpChanged()
     await load()
   }
 
   async function remove(note: Note) {
     if (!confirm('删除这条档案记录？')) return
     await deleteNote(mode, note.id, scopeQ)
+    notifyFollowUpChanged()
     await load()
   }
 

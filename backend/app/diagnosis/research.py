@@ -196,46 +196,10 @@ def _metric_options(db: Session, ctx: WorkspaceContext) -> List[dict]:
 def _class_history_person_ids(
     db: Session, ctx: WorkspaceContext, candidates: Set[int]
 ) -> Set[int]:
-    """候选人中的「本班学年内合法历史成员」：Enrollment（homeroom）/
-    TeachingClassMember（teaching）有效期与本学年窗口重叠（F08 同源
-    口径：历史时点只看有效期覆盖，不按当前 status 过滤）。
-    学年无法解析 → 空集（保守：宁可不认历史成员，绝不放宽到他班）。"""
-    if not candidates or not ctx.class_ids or ctx.academic_year_id is None:
-        return set()
-    year = db.get(AcademicYear, ctx.academic_year_id)
-    if year is None:
-        return set()
-    if ctx.mode == "homeroom":
-        rows = (
-            db.query(Enrollment.identity_id)
-            .filter(
-                Enrollment.admin_class_id.in_(list(ctx.class_ids)),
-                Enrollment.identity_id.in_(sorted(candidates)),
-                Enrollment.valid_from <= year.end_date,
-                or_(
-                    Enrollment.valid_to.is_(None),
-                    Enrollment.valid_to >= year.start_date,
-                ),
-            )
-            .distinct()
-            .all()
-        )
-    else:
-        rows = (
-            db.query(TeachingClassMember.identity_id)
-            .filter(
-                TeachingClassMember.teaching_class_id.in_(list(ctx.class_ids)),
-                TeachingClassMember.identity_id.in_(sorted(candidates)),
-                TeachingClassMember.valid_from <= year.end_date,
-                or_(
-                    TeachingClassMember.valid_to.is_(None),
-                    TeachingClassMember.valid_to >= year.start_date,
-                ),
-            )
-            .distinct()
-            .all()
-        )
-    return {row[0] for row in rows}
+    """候选人中的「本班学年内合法历史成员」——与 interventions.class_history_person_ids 同源。"""
+    from app.diagnosis.interventions import class_history_person_ids
+
+    return class_history_person_ids(db, ctx, candidates)
 
 
 def _intervention_notes(db: Session, ctx: WorkspaceContext) -> List[WsStudentNote]:
@@ -243,16 +207,19 @@ def _intervention_notes(db: Session, ctx: WorkspaceContext) -> List[WsStudentNot
     记录，与模型注释同一判定）。
 
     N01 收口（档案行无班级列，按人的班级归属约束）：
-    - 域一致（data_domain == ctx.data_domain）；
+    - 域一致（data_domain == ctx.data_domain）且排除系统内部辅助行；
     - 人 ∈ 本班当前名册 ∪ 本班学年内合法历史成员（他班学生即使同域
       建档也不进入，且绝不被误记为「已离班」）；
     - 教学域另过滤 subject_scope：非空且 ≠ 任教学科的行属其他学科
       教学线（该生可能在多个教学班，此行不属于本班学科）。"""
+    from app.api.students_mgmt import _human_notes_filter
+
     notes = (
         db.query(WsStudentNote)
         .filter(
             WsStudentNote.data_domain == ctx.data_domain,
             WsStudentNote.status.in_(INTERVENTION_STATUSES),
+            _human_notes_filter(),
         )
         .order_by(WsStudentNote.date.asc(), WsStudentNote.id.asc())
         .all()

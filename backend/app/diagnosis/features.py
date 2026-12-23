@@ -368,10 +368,13 @@ def _fetch_student_base(db: Session, scope: WorkspaceContext, person_id: int):
     events, line_axis_map = _person_events(
         db, scope, person_id, academic_year_id=scope.academic_year_id, all_history=False
     )
+    from sqlalchemy.orm import selectinload
+
     from app.api.students_mgmt import _human_notes_filter
 
     note_rows = (
         db.query(WsStudentNote)
+        .options(selectinload(WsStudentNote.targets))
         .filter(
             WsStudentNote.data_domain == scope.data_domain,
             WsStudentNote.person_id == person_id,
@@ -391,15 +394,22 @@ def _fetch_class_bases(db: Session, scope: WorkspaceContext, members: List[int])
         facts_by_person[entry.person_id].append(entry)
     events_by_person = _person_events_for_members(db, scope, members, scope.academic_year_id)
 
+    from sqlalchemy.orm import selectinload
+
     from app.api.students_mgmt import _human_notes_filter
 
     notes_by_person = defaultdict(list)
     for start in range(0, len(members), 400):
-        notes = db.query(WsStudentNote).filter(
-            WsStudentNote.data_domain == scope.data_domain,
-            WsStudentNote.person_id.in_(members[start:start + 400]),
-            _human_notes_filter(),
-        ).all()
+        notes = (
+            db.query(WsStudentNote)
+            .options(selectinload(WsStudentNote.targets))
+            .filter(
+                WsStudentNote.data_domain == scope.data_domain,
+                WsStudentNote.person_id.in_(members[start:start + 400]),
+                _human_notes_filter(),
+            )
+            .all()
+        )
         for note in notes:
             notes_by_person[note.person_id].append(note)
 
@@ -459,7 +469,7 @@ def _compute_student(
     stability = _stability_indicator(exams, ordered, teaching)
     imbalance = _imbalance_indicator(exams, ordered, teaching)
     homework = _homework_from(scope.mode, events, line_axis_map, as_of)
-    attention = _attention_from(note_rows, as_of)
+    attention = _attention_from(note_rows, as_of, scope=scope)
     notes.extend(_data_quality_notes(exams, ordered, teaching, person_xueji))
 
     # 12.1：只计有有效成绩证据的考试（全缺考/仅登记行不算，绝不充当
@@ -989,9 +999,26 @@ def _homework_from(mode: str, events, line_axis_map, as_of: date) -> dict:
 # ── 指标 6：教师关注（follow_up / note，域内） ──
 
 
-def _attention_from(note_rows, as_of: date) -> dict:
-    """教师关注指标（纯装配：吃 _fetch_student_base 的共用档案行）。
-    as_of 时点纪律：晚于 as_of 的档案不参与（P3 锚点回看）。"""
+def _attention_from(
+    note_rows,
+    as_of: date,
+    *,
+    scope: Optional[WorkspaceContext] = None,
+    subject: Optional[str] = None,
+) -> dict:
+    """教师关注指标（纯装配：吃 _fetch_student_base / _fetch_class_bases 的共用档案行）。
+    as_of 时点纪律：晚于 as_of 的档案不参与（P3 锚点回看）。
+    跟进作用域与口径复用 interventions.follow_up_note_in_scope（覆盖仅旧文本、
+    仅结构化、两者并存、attention-v1 快照学年/班级交集与教学域学科隔离，
+    单人与整班批量路径零额外查库）。"""
+    from types import SimpleNamespace
+
+    from app.diagnosis.interventions import (
+        follow_up_note_in_scope,
+        follow_up_record_status,
+        is_follow_up_open,
+    )
+
     rows = [note for note in note_rows if note.date <= as_of]
     contacts = [note for note in rows if note.category in CONTACT_CATEGORIES]
     if contacts:
@@ -1001,19 +1028,29 @@ def _attention_from(note_rows, as_of: date) -> dict:
         last_contact = {"kind": None, "days_ago": None}
     start30 = _window_start(as_of, th.HOMEWORK_WINDOW_30D)
 
-    def _has_follow_up(note: WsStudentNote) -> bool:
-        return bool((note.follow_up or "").strip())
+    effective_scope = scope or SimpleNamespace(
+        mode="teaching" if subject else "homeroom",
+        data_domain="teaching" if subject else "homeroom",
+        subject=subject,
+        academic_year_id=None,
+        class_ids=(),
+        as_of=as_of,
+    )
 
-    open_follow_ups = sum(
-        1
-        for note in rows
-        if _has_follow_up(note) and (note.follow_up_done or 0) == 0
-    )
-    done_follow_ups_30d = sum(
-        1
-        for note in rows
-        if _has_follow_up(note) and note.follow_up_done == 1 and start30 <= note.date <= as_of
-    )
+    seen_ids = set()
+    open_follow_ups = 0
+    done_follow_ups_30d = 0
+    for note in rows:
+        if note.id is not None and note.id in seen_ids:
+            continue
+        if not follow_up_note_in_scope(note, effective_scope, as_of=as_of):
+            continue
+        if note.id is not None:
+            seen_ids.add(note.id)
+        if is_follow_up_open(note):
+            open_follow_ups += 1
+        elif follow_up_record_status(note) == "done" and start30 <= note.date <= as_of:
+            done_follow_ups_30d += 1
     return {
         "status": "ok",
         "missing_reason": None,
