@@ -47,7 +47,10 @@ def filter_exam(query, db, model, selector):
         name, day = selector[7:].rsplit("|", 1)
         query = query.filter(model.exam_name == name, model.exam_event_id.is_(None))
         if not day:
-            return query.filter(model.exam_date.is_(None))
+            query = query.filter(model.exam_date.is_(None))
+            if hasattr(model, "source_exam_date"):
+                query = query.filter(or_(model.source_exam_date.is_(None), model.source_exam_date == ""))
+            return query
         predicate = cast(model.exam_date, String) == day
         if hasattr(model, "source_exam_date"):
             predicate = or_(predicate, model.exam_date.is_(None) & (model.source_exam_date == day))
@@ -178,12 +181,11 @@ def resolve_stable_exam_key(db, ctx, selector, *, class_ids=None):
     - `event:<id>` → `event:<canonical_root_id>`；
     - `legacy:<name>|<date>` → 原样返回；
     - 普通名称（含当前根事件名与已归并旧名）→ 仅在当前域、学年与授权班级可见的
-      ScoreFact 内查找：
-      * 命中多个不同规范根事件（同名异日）或同时命中事件与独立无事件旧行 →
-        抛 InvalidScopeParam 拒绝歧义；
-      * 命中唯一规范根事件 → 返回 `event:<root_id>`；
-      * 未命中事件但命中唯一 legacy 键 → 返回 `legacy:<name>|<date>`；
-      * 其余（本班无行空态或无事件多日旧行）→ 原样返回，绝不泄露未授权班级事件。"""
+      ScoreFact 内查找全部稳定键（event:<root_id> 与 legacy:<name>|<date> 的并集）：
+      * 命中多个不同稳定键（同名异日，不论是否有 exam_event_id）→
+        抛 InvalidScopeParam 拒绝歧义并提示按日期与考试标识选择；
+      * 命中唯一稳定键 → 返回该稳定键（`event:<root_id>` 或 `legacy:<name>|<date>`）；
+      * 本班无行空态 → 原样返回，绝不泄露未授权班级事件。"""
     if not selector:
         return selector
     if selector.startswith("event:"):
@@ -226,19 +228,9 @@ def resolve_stable_exam_key(db, ctx, selector, *, class_ids=None):
     if not facts:
         return selector
 
-    event_keys = set()
-    legacy_keys = set()
-    for fact in facts:
-        key = fact_key(db, fact, roots)
-        if key.startswith("event:"):
-            event_keys.add(key)
-        else:
-            legacy_keys.add(key)
-
-    if len(event_keys) > 1 or (len(event_keys) == 1 and legacy_keys):
+    all_keys = {fact_key(db, fact, roots) for fact in facts}
+    if len(all_keys) > 1:
         raise InvalidScopeParam("同名考试对应多场记录，请按日期和考试标识选择")
-    if len(event_keys) == 1:
-        return next(iter(event_keys))
-    if len(legacy_keys) == 1:
-        return next(iter(legacy_keys))
+    if len(all_keys) == 1:
+        return next(iter(all_keys))
     return selector

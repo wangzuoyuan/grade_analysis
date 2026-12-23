@@ -1334,3 +1334,154 @@ def test_elective_missing_requires_evidence_otherwise_needs_check(
         assert avail.coverage["not_selected_count"] == 1
     finally:
         db.close()
+
+
+def test_legacy_same_name_diff_date_ambiguity_and_unique_legacy_dedup(
+    isolated_module_schema, client
+):
+    """第二轮复审意见（P1）：多个无 exam_event_id 旧库日期键同名时的歧义保护与唯一旧日期去重。
+
+    1. 授权班级内给同一学生建两条 exam_event_id=None 的「十月试验」旧成绩：
+       10 月 10 日数学 80 分（前 15%）、11 月 10 日语文缺考；
+       - 只传裸名「十月试验」调用 rank-frequency / stats / students / rank-range / /scores
+         及对话工具，均拒绝并提示按日期与考试标识选择（422 / invalid_scope_param）；
+       - 混传 `十月试验,legacy:十月试验|2025-10-10` 同样 422 拒绝（绝不翻倍）；
+       - 显式传两个日期键 `legacy:十月试验|2025-10-10,legacy:十月试验|2025-11-10` 返回 200，
+         两场分开、数学仅计 1 次（actual_count=1, distinct_actual_count=1）；
+       - 按单一日期键查 stats / students 各自返回对应日期场次；
+    2. 唯一旧日期考试「唯一旧考」（2025-10-15，exam_event_id=None）混传
+       `唯一旧考,legacy:唯一旧考|2025-10-15` 自动去重，仅计 1 场 1 次。"""
+    db = SessionLocal()
+    try:
+        db.merge(Teacher(id=1, name="旧库班主任", target_class_high1=6))
+        db.merge(HomeworkSetting(key="active_grade", value="1"))
+        ay = wm.AcademicYear(
+            name="2025-2026", start_date=date(2025, 9, 1), end_date=date(2026, 7, 15)
+        )
+        db.add(ay)
+        db.flush()
+        h6 = wm.AdministrativeClass(academic_year_id=ay.id, grade=1, class_num=6, label="高一6班")
+        db.add(h6)
+        db.flush()
+        stu = wm.WsStudentIdentity(data_domain="homeroom", display_name="旧库甲")
+        db.add(stu)
+        db.flush()
+        db.add(
+            wm.Enrollment(
+                admin_class_id=h6.id, identity_id=stu.id, status="active", valid_from=date(2025, 9, 1)
+            )
+        )
+        db.add_all(
+            [
+                # 同名异日旧库行（exam_event_id 均为空）
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="十月试验",
+                    exam_date=date(2025, 10, 10), exam_event_id=None, class_ref_id=h6.id,
+                    identity_id=stu.id, subject="数学", score=80.0, grade_percentile=0.15, source="legacy",
+                ),
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="十月试验",
+                    exam_date=date(2025, 11, 10), exam_event_id=None, class_ref_id=h6.id,
+                    identity_id=stu.id, subject="语文", score=None, grade_percentile=0.01, source="legacy",
+                ),
+                # 唯一旧日期考试（exam_event_id 为空）
+                wm.ScoreFact(
+                    data_domain="homeroom", academic_year_id=ay.id, exam_name="唯一旧考",
+                    exam_date=date(2025, 10, 15), exam_event_id=None, class_ref_id=h6.id,
+                    identity_id=stu.id, subject="数学", score=88.0, grade_percentile=0.12, source="legacy",
+                ),
+            ]
+        )
+        db.commit()
+        ay_id, h6_id = ay.id, h6.id
+    finally:
+        db.close()
+
+    params = {"academic_year_id": ay_id, "class_id": h6_id}
+    k_oct = "legacy:十月试验|2025-10-10"
+    k_nov = "legacy:十月试验|2025-11-10"
+    k_uniq = "legacy:唯一旧考|2025-10-15"
+
+    # 1) 同名两个旧日期：裸名在频次/统计/明细/区间/成绩查询均 422 拒绝
+    r_rf_bare = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={**params, "metric": "subject:数学", "exam_names": "十月试验"},
+    )
+    assert r_rf_bare.status_code == 422
+
+    r_rf_mix = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={**params, "metric": "subject:数学", "exam_names": f"十月试验,{k_oct}"},
+    )
+    assert r_rf_mix.status_code == 422
+
+    assert client.get(
+        f"{API}/homeroom/analysis/exams/{quote('十月试验')}/stats", params=params
+    ).status_code == 422
+    assert client.get(
+        f"{API}/homeroom/analysis/exams/{quote('十月试验')}/students", params=params
+    ).status_code == 422
+    assert client.get(
+        f"{API}/homeroom/analysis/exams/{quote('十月试验')}/rank-range",
+        params={**params, "metric": "subject:数学", "rank_min": 0, "rank_max": 20},
+    ).status_code == 422
+    assert client.get(
+        f"{API}/scores",
+        params={"mode": "homeroom", "academic_year_id": ay_id, "exam_name": "十月试验"},
+    ).status_code == 422
+
+    # 2) 显式传两个明确旧日期键：两场分开，数学仅计 1 次
+    r_rf_two = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={**params, "metric": "subject:数学", "exam_names": f"{k_oct},{k_nov}"},
+    )
+    assert r_rf_two.status_code == 200, r_rf_two.text
+    two = r_rf_two.json()
+    assert len(two["exams"]) == 2
+    assert two["students"][0]["counts"]["p0_20"] == 1
+    assert two["students"][0]["total_count"] == 1
+    assert two["coverage"]["actual_count"] == 1
+    assert two["coverage"]["distinct_actual_count"] == 1
+
+    # 按单一明确日期键查询统计与明细均正常分开，且 11 月缺考残留 0.01 被屏蔽
+    st_oct = client.get(
+        f"{API}/homeroom/analysis/exams/{quote(k_oct)}/stats", params=params
+    )
+    assert st_oct.status_code == 200 and st_oct.json()["subjects"][0]["subject"] == "数学"
+    st_nov = client.get(
+        f"{API}/homeroom/analysis/exams/{quote(k_nov)}/students", params=params
+    )
+    assert st_nov.status_code == 200
+    assert st_nov.json()["students"][0]["scores"] == {"语文": None}
+    assert st_nov.json()["students"][0]["percentiles"] == {"语文": None}
+
+    # 3) 唯一旧日期名称与日期键混传：去重只计 1 场 1 次
+    r_rf_uniq = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={**params, "metric": "subject:数学", "exam_names": f"唯一旧考,{k_uniq}"},
+    )
+    assert r_rf_uniq.status_code == 200, r_rf_uniq.text
+    uniq = r_rf_uniq.json()
+    assert len(uniq["exams"]) == 1
+    assert uniq["students"][0]["counts"]["p0_20"] == 1
+    assert uniq["students"][0]["total_count"] == 1
+    assert uniq["coverage"]["actual_count"] == 1
+
+    # 4) 对话工具同步拒绝同名两个旧日期裸名，且对唯一旧日期混传去重
+    db = SessionLocal()
+    try:
+        snap = chat_tools.resolve_scope_snapshot(
+            db, 1, "homeroom", academic_year_id=ay_id, class_id=h6_id
+        )
+        amb = chat_tools.execute_session_tool(
+            db, snap, "get_rank_frequency", {"exam_names": "十月试验", "metric": "subject:数学"}, teacher_id=1
+        )
+        assert amb["error"] == "invalid_scope_param"
+        assert k_oct in amb["detail"] and k_nov in amb["detail"]
+
+        dedup = chat_tools.execute_session_tool(
+            db, snap, "get_rank_frequency", {"exam_names": f"唯一旧考,{k_uniq}", "metric": "subject:数学"}, teacher_id=1
+        )
+        assert len(dedup["exams"]) == 1 and dedup["students"][0]["total_count"] == 1
+    finally:
+        db.close()
