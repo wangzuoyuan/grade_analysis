@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { MoreToggle } from '@/components/ui/more-toggle'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { CardFoldToggle, useCardFold } from './card-fold'
+import { UnifiedAttentionQueue } from './UnifiedAttentionQueue'
 
 const fieldClass = 'w-full rounded-md border border-slate-200 bg-white p-2 text-sm'
 const settingFields = [
@@ -66,15 +67,16 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
   const fold = useCardFold('teaching:priority-attention')
   const year = scopeQuery.academic_year_id
   const classId = scopeQuery.teaching_class_id
+  const subject = scopeQuery.subject
   useEffect(() => subscribeFollowUpChanged(() => setRefresh(n => n + 1)), [])
   useEffect(() => {
     let cancelled = false
     setData(null); setError('')
-    fetchTeachingAttention({ academic_year_id: year, teaching_class_id: classId })
+    fetchTeachingAttention({ academic_year_id: year, teaching_class_id: classId, subject })
       .then(value => { if (!cancelled) setData(value) })
       .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : '关注名单加载失败') })
     return () => { cancelled = true }
-  }, [year, classId, refresh])
+  }, [year, classId, subject, refresh])
   const rows = data ? attentionRows(data.students, tab) : []
   function startAction(student: AttentionStudent, followup?: AttentionFollowUp) {
     setAction({ student, followup }); setMeasures(''); setActionError('')
@@ -92,7 +94,17 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
     } catch (e) { setActionError(e instanceof Error ? e.message : '保存失败，请重试') }
     finally { setSaving(false) }
   }
-  return <Card data-testid="teaching-attention" className="overflow-hidden">
+  return <div className="space-y-4">
+  <UnifiedAttentionQueue
+    mode="teaching"
+    scopeQuery={{ academic_year_id: year, teaching_class_id: classId, subject }}
+    headerExtra={
+      <Button size="sm" variant="ghost" disabled={!data} onClick={() => { setActionError(''); setConfigOpen(true) }}>
+        <Settings2 className="mr-1 h-4 w-4" />关注规则
+      </Button>
+    }
+  />
+  <Card data-testid="teaching-attention" className="overflow-hidden">
     <CardHeader className="gap-3 sm:flex-row sm:items-start sm:justify-between">
       <div><CardTitle>优先跟进学生</CardTitle><CardDescription className="mt-1">根据学习变化、作业异常与复查事项选人，每人合并展示关注依据</CardDescription></div>
       <div className="flex shrink-0 items-center gap-1">
@@ -181,4 +193,5 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
       </DialogContent>
     </Dialog>
   </Card>
+  </div>
 }

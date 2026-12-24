@@ -443,7 +443,12 @@ def _pending(envelope: dict, reason: str, human: str) -> dict:
 def review_contrast(db, ctx, note, as_of=None):
     """Per-metric results plus a compatible representative at the root."""
     from types import SimpleNamespace
-    from app.diagnosis.interventions import classify_review_schedule, resolve_as_of, target_items
+    from app.diagnosis.interventions import (
+        classify_review_schedule,
+        recommended_action_for_reason,
+        resolve_as_of,
+        target_items,
+    )
 
     ref_date, _tz_label = resolve_as_of(ctx, as_of=as_of)
     schedule = classify_review_schedule(note.review_date, ref_date)
@@ -471,12 +476,44 @@ def review_contrast(db, ctx, note, as_of=None):
                                  'schedule_bucket': schedule['schedule_bucket']},
                       'status': 'pending', 'reason': 'unsupported_metric',
                       'note': '目标指标不适用于当前学段，请核对。'}
-        results.append(dict(result, metric=item['metric'], target_status=item['status'], closed_at=item['closed_at']))
+        if result.get('status') == 'pending':
+            result['recommended_action'] = recommended_action_for_reason(
+                result.get('reason'), ctx.mode
+            )
+        results.append(
+            dict(
+                result,
+                metric=item['metric'],
+                target_status=item['status'],
+                closed_at=item['closed_at'],
+                result_note=item.get('result_note'),
+                classroom_evidence=item.get('classroom_evidence'),
+                evidence_date=item.get('evidence_date'),
+                outcome_status=item.get('outcome_status'),
+            )
+        )
     if not results:
-        return _single_review_contrast(db, ctx, note, ref_date)
+        single = _single_review_contrast(db, ctx, note, ref_date)
+        if single.get('status') == 'pending':
+            single['recommended_action'] = recommended_action_for_reason(
+                single.get('reason'), ctx.mode
+            )
+        return single
     active = [r for r in results if r['target_status'] == 'open'] or results
     representative = next((r for r in active if r['status'] == 'ready'), active[0])
-    body = {k: v for k, v in representative.items() if k not in ('target_status', 'closed_at')}
+    body = {
+        k: v
+        for k, v in representative.items()
+        if k
+        not in (
+            'target_status',
+            'closed_at',
+            'result_note',
+            'classroom_evidence',
+            'evidence_date',
+            'outcome_status',
+        )
+    }
     body['results'] = results
     body['target_summary'] = dict(
         total_n=len(results),
@@ -485,5 +522,6 @@ def review_contrast(db, ctx, note, as_of=None):
         dismissed_n=sum(r['target_status'] == 'dismissed' for r in results),
         ready_n=sum(r['target_status'] == 'open' and r['status'] == 'ready' for r in results),
         pending_n=sum(r['target_status'] == 'open' and r['status'] == 'pending' for r in results),
+        classroom_evidence_n=sum(bool((r.get('classroom_evidence') or '').strip()) for r in results),
     )
     return body

@@ -901,7 +901,7 @@ StudentAlias = WsStudentAlias
 
 
 class WsInterventionTarget(Base):
-    """Each metric retains its own baseline and follow-up state."""
+    """Each metric retains its own baseline, follow-up state, and classroom/result evidence."""
     __tablename__ = "ws_intervention_target"
     id = Column(Integer, primary_key=True)
     note_id = Column(Integer, ForeignKey("ws_student_note.id", ondelete="CASCADE"), nullable=False)
@@ -909,7 +909,49 @@ class WsInterventionTarget(Base):
     baseline_value = Column(JSON, nullable=True)
     status = Column(String(16), nullable=False, default="open")
     closed_at = Column(DateTime, nullable=True)
+    # B3 (#10): per-target result & classroom evidence (independent of closing status)
+    result_note = Column(Text, nullable=True)
+    classroom_evidence = Column(Text, nullable=True)
+    evidence_date = Column(Date, nullable=True)
+    outcome_status = Column(String(24), nullable=True)
     __table_args__ = (
         UniqueConstraint("note_id", "metric", name="uq_intervention_target_metric"),
         CheckConstraint("status IN ('open','done','dismissed')", name="ck_intervention_target_status"),
+    )
+
+
+class WsAttentionQueueAction(Base):
+    """Unified attention queue teacher actions (B3 #10): manual_add, defer, verify, praise.
+
+    Strictly isolated by data_domain + academic_year_id (+ subject_scope in teaching).
+    """
+    __tablename__ = "ws_attention_queue_action"
+    id = Column(Integer, primary_key=True)
+    data_domain = Column(String(16), nullable=False)
+    academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
+    subject_scope = Column(String(32), nullable=True)
+    person_id = Column(Integer, ForeignKey("ws_student_identity.id"), nullable=False)
+    action_type = Column(String(24), nullable=False)  # manual_add | defer | verify | praise
+    reason = Column(Text, nullable=True)
+    defer_until = Column(Date, nullable=True)
+    evidence_key = Column(String(128), nullable=True)
+    active = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "data_domain IN ('homeroom', 'teaching')",
+            name="ck_attention_queue_action_domain",
+        ),
+        CheckConstraint(
+            "action_type IN ('manual_add', 'defer', 'verify', 'praise')",
+            name="ck_attention_queue_action_type",
+        ),
+        Index(
+            "idx_attention_queue_action_scope",
+            "data_domain",
+            "academic_year_id",
+            "person_id",
+        ),
     )

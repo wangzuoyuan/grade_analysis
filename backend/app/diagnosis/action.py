@@ -45,13 +45,16 @@ structure / homework / follow_ups）。
 本模块输出不构成因果判断，也不预测成绩（作业风险=已观察异常的描述）。
 """
 
-from datetime import date
-from typing import List, Optional
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.api import _queries as q
 from app.core.context import WorkspaceContext, today_in_timezone
-from app.core.errors import InvalidScopeParam
+from app.core.errors import InvalidScopeParam, ResourceOutOfScope
+from app.db.workspace_models import WsAttentionQueueAction, WsStudentNote
 from app.diagnosis import thresholds as th
 from app.diagnosis.features import class_features
 from app.diagnosis.interventions import query_follow_ups
@@ -59,6 +62,9 @@ from app.diagnosis.types import classify_student
 
 # 本波口径版本（契约 p2-contracts.md 开头：「本波版本号 p2-v1」）
 CALC_VERSION = "p2-v1"
+QUEUE_CALC_VERSION = "b3-queue-v1"
+QUEUE_ACTION_TYPES = ("manual_add", "defer", "verify", "praise", "clear")
+PRAISE_TYPES = ("持续进步型", "临界上升型", "稳定优秀型")
 
 # 优先关注排序（契约 §3）：值越小越靠前；作业风险型按契约括注以次标签身份
 # 参与（B2 insufficient_data 下也如实输出的那个次标签）。
@@ -335,11 +341,858 @@ def _follow_ups(db: Session, ctx: WorkspaceContext, cls: dict, as_of: date) -> d
     }
 
 
+# ────────────────────────── B3 (#10) 统一两侧关注队列 ──────────────────────────
+
+
+def _active_queue_actions(
+    db: Session, ctx: WorkspaceContext
+) -> Dict[int, List[WsAttentionQueueAction]]:
+    """读取当前域 + 当前学年（教学域含当前学科）的有效队列动作。"""
+    query = db.query(WsAttentionQueueAction).filter(
+        WsAttentionQueueAction.data_domain == ctx.data_domain,
+        WsAttentionQueueAction.academic_year_id == ctx.academic_year_id,
+        WsAttentionQueueAction.active == 1,
+    )
+    if ctx.mode == "teaching":
+        query = query.filter(WsAttentionQueueAction.subject_scope == ctx.subject)
+    else:
+        query = query.filter(WsAttentionQueueAction.subject_scope.is_(None))
+    rows = query.order_by(WsAttentionQueueAction.updated_at.desc(), WsAttentionQueueAction.id.desc()).all()
+    by_person: Dict[int, List[WsAttentionQueueAction]] = {}
+    for row in rows:
+        by_person.setdefault(row.person_id, []).append(row)
+    return by_person
+
+
+def _homeroom_change_window(features: dict) -> dict:
+    trend = ((features.get("indicators") or {}).get("trend")) or {}
+    last_change = trend.get("last_change") or {}
+    streak = trend.get("streak") or {}
+    direction = trend.get("direction_recent")
+    from_exam = last_change.get("from_exam")
+    to_exam = last_change.get("to_exam")
+    rank_change = last_change.get("rank_change")
+    parts: List[str] = []
+    if from_exam and to_exam:
+        parts.append(f"{from_exam} → {to_exam}")
+    if rank_change is not None:
+        val_int = int(rank_change)
+        if val_int < 0:
+            parts.append(f"名次前进 {abs(val_int)} 名")
+        elif val_int > 0:
+            parts.append(f"名次后退 {val_int} 名")
+        else:
+            parts.append("名次持平")
+    elif direction and direction not in ("无数据", "数据不足"):
+        parts.append(f"近方向{direction}")
+    streak_count = streak.get("count")
+    if streak_count is not None and int(streak_count) >= 2 and direction in ("进步", "退步"):
+        parts.append(f"连续{direction} {int(streak_count)} 次")
+    return {
+        "from_exam": from_exam,
+        "to_exam": to_exam,
+        "direction": direction,
+        "rank_change": rank_change,
+        "streak_count": streak_count,
+        "summary": " · ".join(parts) if parts else "暂无可比变化窗口",
+    }
+
+
+def _homework_facts_from_features(features: dict, suppressed: bool) -> dict:
+    if suppressed:
+        return {
+            "missing_30d": 0,
+            "current_streak_days": 0,
+            "summary": "已移出作业统计（豁免）",
+            "suppressed": True,
+        }
+    hw = ((features.get("indicators") or {}).get("homework_behavior")) or {}
+    missing = int(hw.get("missing_30d") or 0)
+    streak = int(hw.get("current_streak_days") or 0)
+    parts: List[str] = []
+    if missing > 0:
+        parts.append(f"近 30 天缺交 {missing} 次")
+    if streak > 0:
+        parts.append(f"连续缺交 {streak} 天")
+    return {
+        "missing_30d": missing,
+        "current_streak_days": streak,
+        "summary": " · ".join(parts) if parts else "近 30 天无缺交异常",
+        "suppressed": False,
+    }
+
+
+def _teaching_change_window(timeline: List[dict]) -> dict:
+    valid = [p for p in (timeline or []) if p.get("achievement") is not None and not p.get("reason")]
+    if len(valid) < 2:
+        if len(valid) == 1:
+            p = valid[0]
+            return {
+                "from_exam": None,
+                "to_exam": p.get("exam_name"),
+                "direction": None,
+                "rank_change": None,
+                "streak_count": None,
+                "summary": f"仅 1 场可比考试（{p.get('exam_name')}）",
+            }
+        return {
+            "from_exam": None,
+            "to_exam": None,
+            "direction": None,
+            "rank_change": None,
+            "streak_count": None,
+            "summary": "暂无可比变化窗口",
+        }
+    prev_p, curr_p = valid[-2], valid[-1]
+    diff = round(float(curr_p["achievement"]) - float(prev_p["achievement"]), 2)
+    unit = "个百分点" if curr_p.get("basis") == "grade_percentile" else "个等级分"
+    if diff > 0:
+        direction = "进步"
+        delta_text = f"提升 {abs(diff):g} {unit}"
+    elif diff < 0:
+        direction = "退步"
+        delta_text = f"下降 {abs(diff):g} {unit}"
+    else:
+        direction = "持平"
+        delta_text = "持平"
+    return {
+        "from_exam": prev_p.get("exam_name"),
+        "to_exam": curr_p.get("exam_name"),
+        "direction": direction,
+        "rank_change": None,
+        "streak_count": None,
+        "summary": f"{prev_p.get('exam_name')} → {curr_p.get('exam_name')} · {delta_text}",
+    }
+
+
+def _build_next_step(buckets: List[str], follow_info: dict, origin: str) -> str:
+    if "due_ready" in buckets:
+        n = follow_info.get("due_ready_count", 0)
+        return f"查看 {n} 条到期有结果复查，记录目标观察并决定是否结案"
+    if "due_pending" in buckets:
+        n = follow_info.get("due_pending_count", 0)
+        return f"核对 {n} 条到期待数据复查：可补录成绩、等待新考或先登记课堂证据"
+    if "new_check" in buckets:
+        if origin == "manual":
+            return "核对手动补选依据，补充跟进措施或计划复查日"
+        return "核对变化与作业证据，决定建立跟进、暂缓或核实关闭"
+    if "praise_worthy" in buckets:
+        return "记录表扬并给予正向反馈"
+    return "继续观察"
+
+
+def _resolve_exam_anchor(summaries: List[dict], exam_key: Optional[str]) -> Optional[dict]:
+    if not exam_key:
+        return None
+    matches = [
+        e for e in summaries if e.get("exam_key") == exam_key or e.get("exam_name") == exam_key
+    ]
+    if len(matches) != 1:
+        raise InvalidScopeParam(
+            "所选考试不在当前范围内",
+            details={"param": "exam_key", "exam_key": exam_key},
+        )
+    return matches[0]
+
+
+def attention_queue(
+    db: Session,
+    scope,
+    academic_year_id: int,
+    *,
+    exam_key: Optional[str] = None,
+    _cls_cache: Optional[dict] = None,
+    _excluded_ids: Optional[set] = None,
+    _unified_follow_ups: Optional[dict] = None,
+) -> dict:
+    """B3 (#10) 班主任与教学工作台统一关注队列。
+
+    - 四大可点击桶：due_ready（到期有结果）、due_pending（到期待数据）、
+      new_check（新增核查）、praise_worthy（值得表扬）；
+    - 按 person_id 合并来源：同人同时下降、作业异常、有多条跟进只占一行，
+      完整保留全部来源与跟进记录；
+    - 严格区分人数（person_count）与记录数（record_count），并与 A4 (#6)
+      query_follow_ups 的到期计数 1:1 可核对；
+    - 区分系统推荐（system）与教师手动补选（manual / both），并提供 B6 反馈插槽。
+    """
+    ctx = _as_context(scope)
+    if academic_year_id != ctx.academic_year_id:
+        raise InvalidScopeParam(
+            "academic_year_id does not match the resolved scope",
+            details={
+                "academic_year_id": academic_year_id,
+                "scope_academic_year_id": ctx.academic_year_id,
+            },
+        )
+    as_of = ctx.as_of
+    teaching = ctx.data_domain == "teaching" or ctx.mode == "teaching"
+    summaries = q.readable_exam_summaries(db, ctx)
+    anchor_entry = _resolve_exam_anchor(summaries, exam_key)
+    anchor_exam_name = anchor_entry["exam_name"] if anchor_entry else None
+
+    if _excluded_ids is None:
+        from app.api.homework import _stats_excluded_ids
+
+        excluded_ids = _stats_excluded_ids(db, ctx.data_domain, ctx.class_ids)
+    else:
+        excluded_ids = _excluded_ids
+
+    unified = (
+        _unified_follow_ups
+        if _unified_follow_ups is not None
+        else query_follow_ups(db, ctx, as_of=as_of)
+    )
+    all_follow_records: List[dict] = list(unified.get("records") or [])
+    records_by_person: Dict[int, List[dict]] = {}
+    for rec in all_follow_records:
+        records_by_person.setdefault(rec["person_id"], []).append(rec)
+
+    actions_by_person = _active_queue_actions(db, ctx)
+    members_set = set(ctx.member_person_ids)
+
+    # Collect per-person merged state
+    merged: Dict[int, Dict[str, Any]] = {}
+
+    def ensure_person(pid: int, name: Optional[str] = None) -> Dict[str, Any]:
+        if pid not in merged:
+            merged[pid] = {
+                "person_id": pid,
+                "name": name,
+                "in_current_roster": pid in members_set,
+                "sources": [],
+                "system_check": False,
+                "system_praise": False,
+                "manual_add": False,
+                "manual_praise": False,
+                "praise_records_count": 0,
+                "change_window": {
+                    "from_exam": None,
+                    "to_exam": None,
+                    "direction": None,
+                    "rank_change": None,
+                    "streak_count": None,
+                    "summary": "暂无可比变化窗口",
+                },
+                "homework_facts": {
+                    "missing_30d": 0,
+                    "current_streak_days": 0,
+                    "summary": "近 30 天无缺交异常",
+                    "suppressed": pid in excluded_ids,
+                },
+                "evidence_key": None,
+            }
+        elif name and not merged[pid]["name"]:
+            merged[pid]["name"] = name
+        return merged[pid]
+
+    # 1. System signals by domain
+    if not teaching:
+        cls = (
+            _cls_cache
+            if (_cls_cache is not None and anchor_exam_name is None)
+            else class_features(
+                db, ctx, academic_year_id, anchor_exam=anchor_exam_name
+            )
+        )
+        for row in cls.get("students") or []:
+            pid = row.get("person_id")
+            features = row.get("features")
+            if pid is None or not isinstance(features, dict):
+                continue
+            suppressed = pid in excluded_ids
+            effective_features = (
+                _homework_suppressed_features(features) if suppressed else features
+            )
+            types = classify_student(effective_features)
+            ranks = _qualifying_ranks(types)
+            hit_types = {types.get("main_type"), *(types.get("secondary_tags") or [])}
+            trend_dir = (((effective_features.get("indicators") or {}).get("trend")) or {}).get(
+                "direction_recent"
+            )
+            has_praise = (
+                any(t in PRAISE_TYPES for t in hit_types)
+                or (trend_dir == "进步" and not ranks)
+            )
+            has_risk = bool(ranks)
+            if not (has_risk or has_praise or pid in records_by_person or pid in actions_by_person):
+                continue
+            entry = ensure_person(pid, row.get("name"))
+            entry["change_window"] = _homeroom_change_window(effective_features)
+            entry["homework_facts"] = _homework_facts_from_features(
+                effective_features, suppressed
+            )
+            if has_risk:
+                entry["system_check"] = True
+                for rank in ranks:
+                    type_name = next(
+                        (n for n, r in PRIORITY_TYPE_ORDER.items() if r == rank), None
+                    )
+                    if type_name and type_name != "作业风险型":
+                        detail = type_name
+                        if type_name == "持续下滑型":
+                            decline = _decline_reason(effective_features)
+                            if decline:
+                                detail = f"{type_name}（{decline}）"
+                        entry["sources"].append(
+                            {
+                                "kind": "score_decline",
+                                "origin": "system",
+                                "label": type_name,
+                                "detail": detail,
+                                "record_id": None,
+                                "bucket": "new_check",
+                            }
+                        )
+                if "作业风险型" in hit_types:
+                    hw_parts = _homework_reason_parts(effective_features)
+                    entry["sources"].append(
+                        {
+                            "kind": "homework_risk",
+                            "origin": "system",
+                            "label": "作业异常",
+                            "detail": "；".join(hw_parts) if hw_parts else "作业风险型",
+                            "record_id": None,
+                            "bucket": "new_check",
+                        }
+                    )
+            if has_praise:
+                entry["system_praise"] = True
+                praise_label = next(
+                    (t for t in PRAISE_TYPES if t in hit_types), "近期进步"
+                )
+                entry["sources"].append(
+                    {
+                        "kind": "praise",
+                        "origin": "system",
+                        "label": praise_label,
+                        "detail": f"{praise_label}（{entry['change_window']['summary']}）",
+                        "record_id": None,
+                        "bucket": "praise_worthy",
+                    }
+                )
+    else:
+        from app.diagnosis.attention import attention_summary
+
+        att = attention_summary(db, ctx)
+        for stu in att.get("students") or []:
+            pid = stu["person_id"]
+            entry = ensure_person(pid, stu.get("name"))
+            entry["change_window"] = _teaching_change_window(stu.get("timeline") or [])
+            entry["evidence_key"] = stu.get("evidence_key")
+            hw_signals = [s for s in stu.get("signals") or [] if s.get("category") == "homework"]
+            if hw_signals:
+                entry["homework_facts"] = {
+                    "missing_30d": sum(int(s.get("severity") or 0) for s in hw_signals if s.get("code") == "missing"),
+                    "current_streak_days": max((int(s.get("severity") or 0) for s in hw_signals if s.get("code") == "missing"), default=0),
+                    "summary": "；".join(s.get("detail") or s.get("title") or "" for s in hw_signals),
+                    "suppressed": pid in excluded_ids,
+                }
+            for sig in stu.get("signals") or []:
+                cat = sig.get("category")
+                if cat == "review":
+                    continue  # follow-ups merged cleanly from query_follow_ups below
+                entry["system_check"] = True
+                entry["sources"].append(
+                    {
+                        "kind": "homework_risk" if cat == "homework" else "teaching_learning",
+                        "origin": "system",
+                        "label": sig.get("title") or "教学关注",
+                        "detail": sig.get("detail") or sig.get("title") or "",
+                        "record_id": None,
+                        "bucket": "new_check",
+                    }
+                )
+        # Teaching praise-worthy: check recent improvement on teaching subject (>=2 comparable exams)
+        from app.diagnosis.student_homework import _catalog, _observation
+        from collections import Counter
+
+        _classes, t_exams = _catalog(db, ctx, ctx.subject)
+        t_exams = [e for e in t_exams if e["date"] is None or e["date"] <= as_of]
+        if anchor_exam_name is not None:
+            anchor_idx = next(
+                (i for i, e in enumerate(t_exams) if e.get("exam_name") == anchor_exam_name),
+                None,
+            )
+            if anchor_idx is not None:
+                t_exams = t_exams[: anchor_idx + 1]
+        t_settings = att.get("settings") or {}
+        pct_th = float(t_settings.get("percentile_drop") or 5)
+        gs_th = float(t_settings.get("grade_score_drop") or 3)
+        t_names = q.names_for(db, list(members_set))
+        for pid in members_set:
+            relevant = [e for e in t_exams if pid in e["members"]]
+            if len(relevant) < 2:
+                continue
+            days = Counter(e["date"] for e in relevant if e["date"])
+            pts = []
+            for ex in relevant:
+                ex["window_days"] = 14
+                p = _observation(ex, pid, [], None, bool(ex["date"] and days[ex["date"]] > 1))
+                reason = None if p["pair_reason"] == "insufficient_homework" else p["pair_reason"]
+                if not reason and p["achievement"] is not None:
+                    pts.append(p)
+            if len(pts) < 2 or pts[-1]["grade"] != pts[-2]["grade"]:
+                continue
+            gain = float(pts[-1]["achievement"]) - float(pts[-2]["achievement"])
+            thresh = pct_th if pts[-1]["grade"] == 1 else gs_th
+            if gain + 1e-8 >= thresh:
+                entry = ensure_person(pid, t_names.get(pid))
+                unit = "个百分点" if pts[-1]["grade"] == 1 else "个等级分"
+                entry["change_window"] = _teaching_change_window(pts[-5:])
+                entry["system_praise"] = True
+                entry["sources"].append(
+                    {
+                        "kind": "praise",
+                        "origin": "system",
+                        "label": "学科显著进步",
+                        "detail": f"{ctx.subject}较上次提升 {gain:g} {unit}（{pts[-2]['exam_name']} → {pts[-1]['exam_name']}）",
+                        "record_id": None,
+                        "bucket": "praise_worthy",
+                    }
+                )
+
+    # 2. Merge follow-up records (strictly 1:1 with query_follow_ups!)
+    missing_name_ids = [
+        pid for pid in set(records_by_person) | set(actions_by_person) if pid not in merged
+    ]
+    extra_names = q.names_for(db, missing_name_ids) if missing_name_ids else {}
+    for pid, recs in records_by_person.items():
+        open_recs = [r for r in recs if r.get("is_open")]
+        if not open_recs and pid not in merged and pid not in actions_by_person:
+            continue
+        entry = ensure_person(pid, recs[0].get("name") or extra_names.get(pid))
+        for rec in open_recs:
+            is_due = bool(rec.get("due"))
+            c_status = (rec.get("contrast") or {}).get("status")
+            bucket = (
+                "due_ready"
+                if (is_due and c_status == "ready")
+                else "due_pending"
+                if is_due
+                else "follow_up"
+            )
+            label = (
+                "到期有结果"
+                if bucket == "due_ready"
+                else "到期待数据"
+                if bucket == "due_pending"
+                else "跟进中"
+            )
+            detail_parts = [
+                rec.get("problem") or rec.get("follow_up") or rec.get("content") or "跟进记录"
+            ]
+            if rec.get("review_date"):
+                detail_parts.append(f"复查日 {rec['review_date']}")
+            entry["sources"].append(
+                {
+                    "kind": "follow_up",
+                    "origin": "manual",
+                    "label": f"{label} #{rec['id']}",
+                    "detail": " · ".join(detail_parts),
+                    "record_id": rec["id"],
+                    "bucket": bucket,
+                }
+            )
+
+    # 3. Merge teacher queue actions (manual_add, defer, verify, praise)
+    deferred_person_count = 0
+    manual_person_count = 0
+    items: List[dict] = []
+
+    for pid, acts in actions_by_person.items():
+        if pid not in merged:
+            ensure_person(pid, extra_names.get(pid))
+
+    for pid, entry in merged.items():
+        acts = actions_by_person.get(pid) or []
+        defer_act = next(
+            (
+                a
+                for a in acts
+                if a.action_type == "defer"
+                and (a.defer_until is None or a.defer_until >= as_of)
+            ),
+            None,
+        )
+        verify_act = next((a for a in acts if a.action_type == "verify"), None)
+        manual_act = next((a for a in acts if a.action_type == "manual_add"), None)
+        praise_acts = [a for a in acts if a.action_type == "praise"]
+
+        if manual_act is not None:
+            entry["manual_add"] = True
+            entry["sources"].append(
+                {
+                    "kind": "manual",
+                    "origin": "manual",
+                    "label": "教师手动补选",
+                    "detail": manual_act.reason or "教师手动加入关注队列",
+                    "record_id": None,
+                    "bucket": "new_check",
+                }
+            )
+        if praise_acts:
+            entry["manual_praise"] = True
+            entry["praise_records_count"] = len(praise_acts)
+            for pa in praise_acts:
+                entry["sources"].append(
+                    {
+                        "kind": "praise",
+                        "origin": "manual",
+                        "label": "教师表扬",
+                        "detail": pa.reason or "已记录表扬",
+                        "record_id": None,
+                        "bucket": "praise_worthy",
+                    }
+                )
+
+        recs = records_by_person.get(pid) or []
+        open_recs = [r for r in recs if r.get("is_open")]
+        due_recs = [r for r in open_recs if r.get("due")]
+        due_ready_recs = [
+            r for r in due_recs if (r.get("contrast") or {}).get("status") == "ready"
+        ]
+        due_pending_recs = [
+            r for r in due_recs if (r.get("contrast") or {}).get("status") != "ready"
+        ]
+
+        # Determine buckets
+        buckets: List[str] = []
+        if due_ready_recs:
+            buckets.append("due_ready")
+        if due_pending_recs:
+            buckets.append("due_pending")
+
+        suppressed_new_check = defer_act is not None or (
+            verify_act is not None and manual_act is None
+        )
+        if (entry["system_check"] or entry["manual_add"]) and not suppressed_new_check:
+            buckets.append("new_check")
+
+        if entry["system_praise"] or entry["manual_praise"]:
+            buckets.append("praise_worthy")
+
+        if defer_act is not None:
+            deferred_person_count += 1
+
+        # Skip people who have no active buckets AND no open follow-ups AND no active defer
+        if not buckets and not open_recs and defer_act is None:
+            continue
+
+        # Determine origin: system vs manual vs both
+        has_sys = any(s.get("origin") == "system" for s in entry["sources"])
+        has_man = entry["manual_add"] or entry["manual_praise"] or bool(open_recs)
+        if entry["manual_add"] and not has_sys:
+            origin = "manual"
+        elif entry["manual_add"] and has_sys:
+            origin = "both"
+        elif has_sys:
+            origin = "system"
+        else:
+            origin = "manual"
+        if entry["manual_add"]:
+            manual_person_count += 1
+
+        last_measures = next(
+            (
+                (r.get("measures") or r.get("follow_up"))
+                for r in reversed(recs)
+                if (r.get("measures") or r.get("follow_up"))
+            ),
+            None,
+        )
+        follow_info = {
+            "open_record_count": len(open_recs),
+            "due_record_count": len(due_recs),
+            "due_ready_count": len(due_ready_recs),
+            "due_pending_count": len(due_pending_recs),
+            "records": [
+                {
+                    "id": r["id"],
+                    "record_kind": r.get("record_kind"),
+                    "record_status": r.get("record_status"),
+                    "problem": r.get("problem"),
+                    "measures": r.get("measures") or r.get("follow_up"),
+                    "start_date": r.get("start_date"),
+                    "review_date": r.get("review_date"),
+                    "due": bool(r.get("due")),
+                    "schedule_bucket": r.get("schedule_bucket"),
+                    "targets": r.get("targets") or [],
+                    "target_summary": r.get("target_summary"),
+                    "contrast": r.get("contrast"),
+                }
+                for r in open_recs
+            ],
+        }
+        manual_queue_state = None
+        if defer_act is not None:
+            manual_queue_state = {
+                "state": "deferred",
+                "defer_until": defer_act.defer_until.isoformat() if defer_act.defer_until else None,
+                "reason": defer_act.reason,
+                "updated_at": defer_act.updated_at.isoformat() if defer_act.updated_at else None,
+            }
+        elif verify_act is not None:
+            manual_queue_state = {
+                "state": "verified",
+                "defer_until": None,
+                "reason": verify_act.reason,
+                "updated_at": verify_act.updated_at.isoformat() if verify_act.updated_at else None,
+            }
+        elif manual_act is not None:
+            manual_queue_state = {
+                "state": "manual",
+                "defer_until": None,
+                "reason": manual_act.reason,
+                "updated_at": manual_act.updated_at.isoformat() if manual_act.updated_at else None,
+            }
+
+        source_kinds = sorted({s["kind"] for s in entry["sources"]})
+        items.append(
+            {
+                "person_id": pid,
+                "name": entry["name"],
+                "in_current_roster": entry["in_current_roster"],
+                "buckets": buckets,
+                "origin": origin,
+                "is_manual_added": entry["manual_add"],
+                "manual_queue_state": manual_queue_state,
+                "sources": entry["sources"],
+                "change_window": entry["change_window"],
+                "homework_facts": entry["homework_facts"],
+                "follow_up_summary": follow_info,
+                "last_measures": last_measures,
+                "next_step": _build_next_step(buckets, follow_info, origin),
+                "praise_records_count": entry["praise_records_count"],
+                "evidence_key": entry["evidence_key"],
+                "evidence_ref": {"types": not teaching, "features": True, "person_id": pid},
+                # B6 (#13) 反馈插槽元数据：供轻量评价预警有效性直接挂载
+                "feedback_slot": {
+                    "subject_type": "attention_queue_item",
+                    "mode": ctx.mode,
+                    "person_id": pid,
+                    "as_of": as_of.isoformat() if isinstance(as_of, date) else str(as_of),
+                    "source_kinds": source_kinds,
+                    "origin": origin,
+                    "buckets": buckets,
+                },
+            }
+        )
+
+    def _item_sort_key(it: dict):
+        b = it["buckets"]
+        rank = (
+            0
+            if "due_ready" in b
+            else 1
+            if "due_pending" in b
+            else 2
+            if "new_check" in b
+            else 3
+            if "praise_worthy" in b
+            else 4
+        )
+        return (rank, -len(it["sources"]), it["person_id"])
+
+    items.sort(key=_item_sort_key)
+
+    due_ready_persons = [it for it in items if "due_ready" in it["buckets"]]
+    due_pending_persons = [it for it in items if "due_pending" in it["buckets"]]
+    new_check_persons = [it for it in items if "new_check" in it["buckets"]]
+    praise_persons = [it for it in items if "praise_worthy" in it["buckets"]]
+
+    f_counts = unified.get("counts") or {}
+    buckets_summary = {
+        "due_ready": {
+            "person_count": len(due_ready_persons),
+            "record_count": int(f_counts.get("due_ready_n") or 0),
+        },
+        "due_pending": {
+            "person_count": len(due_pending_persons),
+            "record_count": int(f_counts.get("due_pending_n") or 0),
+        },
+        "new_check": {
+            "person_count": len(new_check_persons),
+            "record_count": sum(
+                len([s for s in it["sources"] if s.get("bucket") == "new_check"])
+                for it in new_check_persons
+            ),
+        },
+        "praise_worthy": {
+            "person_count": len(praise_persons),
+            "record_count": sum(
+                len([s for s in it["sources"] if s.get("bucket") == "praise_worthy"])
+                for it in praise_persons
+            ),
+        },
+    }
+
+    return {
+        "calc_version": QUEUE_CALC_VERSION,
+        "mode": ctx.mode,
+        "as_of": as_of.isoformat() if isinstance(as_of, date) else str(as_of),
+        "anchor_exam": (
+            {
+                "exam_key": anchor_entry.get("exam_key") or anchor_entry["exam_name"],
+                "exam_name": anchor_entry["exam_name"],
+                "exam_date": anchor_entry.get("exam_date"),
+            }
+            if anchor_entry
+            else None
+        ),
+        "exams": [
+            {
+                "exam_key": e.get("exam_key") or e["exam_name"],
+                "exam_name": e["exam_name"],
+                "exam_date": e.get("exam_date"),
+            }
+            for e in summaries
+        ],
+        "buckets": buckets_summary,
+        "totals": {
+            "person_count": len(items),
+            "record_count": sum(len(it["sources"]) for it in items),
+            "open_follow_up_records": int(f_counts.get("open_n") or 0),
+            "due_follow_up_records": int(f_counts.get("due_n") or 0),
+            "manual_person_count": manual_person_count,
+            "deferred_person_count": deferred_person_count,
+        },
+        "items": items,
+    }
+
+
+def apply_queue_action(
+    db: Session,
+    scope,
+    *,
+    person_id: int,
+    action_type: str,
+    reason: Optional[str] = None,
+    defer_until: Optional[str] = None,
+    evidence_key: Optional[str] = None,
+    clear_action_type: Optional[str] = None,
+) -> dict:
+    """持久化统一关注队列的教师处置：手动补选、暂缓、核实、记录表扬、清除状态。"""
+    ctx = _as_context(scope)
+    if action_type not in QUEUE_ACTION_TYPES:
+        raise InvalidScopeParam(
+            "unsupported queue action_type",
+            details={"param": "action_type", "allowed": list(QUEUE_ACTION_TYPES)},
+        )
+    if person_id not in ctx.member_person_ids:
+        raise ResourceOutOfScope(
+            "学生不在当前工作台名册范围内",
+            details={"person_id": person_id},
+        )
+    subject_scope = ctx.subject if ctx.mode == "teaching" else None
+    as_of = ctx.as_of
+    clean_reason = (reason or "").strip() or None
+
+    base_q = db.query(WsAttentionQueueAction).filter(
+        WsAttentionQueueAction.data_domain == ctx.data_domain,
+        WsAttentionQueueAction.academic_year_id == ctx.academic_year_id,
+        WsAttentionQueueAction.person_id == person_id,
+        WsAttentionQueueAction.active == 1,
+    )
+    if ctx.mode == "teaching":
+        base_q = base_q.filter(WsAttentionQueueAction.subject_scope == subject_scope)
+    else:
+        base_q = base_q.filter(WsAttentionQueueAction.subject_scope.is_(None))
+
+    if action_type == "clear":
+        target_types = (
+            [clear_action_type]
+            if clear_action_type in ("manual_add", "defer", "verify", "praise")
+            else ["manual_add", "defer", "verify"]
+        )
+        cleared = 0
+        for row in base_q.filter(WsAttentionQueueAction.action_type.in_(target_types)).all():
+            row.active = 0
+            row.updated_at = datetime.utcnow()
+            cleared += 1
+        db.commit()
+        return {"ok": True, "action_type": "clear", "person_id": person_id, "cleared": cleared}
+
+    parsed_defer: Optional[date] = None
+    if action_type == "defer":
+        if defer_until:
+            try:
+                parsed_defer = date.fromisoformat(defer_until.strip())
+            except ValueError as exc:
+                raise InvalidScopeParam(
+                    "defer_until must be YYYY-MM-DD",
+                    details={"param": "defer_until", "defer_until": defer_until},
+                ) from exc
+            if parsed_defer < as_of:
+                raise InvalidScopeParam(
+                    "暂缓日期不得早于今天",
+                    details={"param": "defer_until", "defer_until": defer_until},
+                )
+        else:
+            parsed_defer = as_of + timedelta(days=7)
+
+    # Mutually exclusive queue state transitions:
+    # - manual_add clears prior defer/verify so the student enters new_check immediately
+    # - defer/verify clears prior defer/verify of same type
+    if action_type == "manual_add":
+        for row in base_q.filter(
+            WsAttentionQueueAction.action_type.in_(("manual_add", "defer", "verify"))
+        ).all():
+            row.active = 0
+            row.updated_at = datetime.utcnow()
+    elif action_type in ("defer", "verify"):
+        for row in base_q.filter(
+            WsAttentionQueueAction.action_type.in_(("defer", "verify"))
+        ).all():
+            row.active = 0
+            row.updated_at = datetime.utcnow()
+
+    created_note_id: Optional[int] = None
+    if action_type == "praise":
+        praise_text = clean_reason or "学习进步或课堂表现优秀，予以表扬"
+        note = WsStudentNote(
+            data_domain=ctx.data_domain,
+            person_id=person_id,
+            date=as_of,
+            category="奖惩",
+            content=praise_text,
+            subject_scope=subject_scope,
+            source="attention_praise",
+            follow_up_done=0,
+        )
+        db.add(note)
+        db.flush()
+        created_note_id = note.id
+        clean_reason = praise_text
+
+    action_row = WsAttentionQueueAction(
+        data_domain=ctx.data_domain,
+        academic_year_id=ctx.academic_year_id,
+        subject_scope=subject_scope,
+        person_id=person_id,
+        action_type=action_type,
+        reason=clean_reason,
+        defer_until=parsed_defer,
+        evidence_key=(evidence_key or "").strip() or None,
+        active=1,
+    )
+    db.add(action_row)
+    db.commit()
+    return {
+        "ok": True,
+        "id": action_row.id,
+        "action_type": action_type,
+        "person_id": person_id,
+        "defer_until": parsed_defer.isoformat() if parsed_defer else None,
+        "reason": clean_reason,
+        "note_id": created_note_id,
+    }
+
+
 # ────────────────────────── 服务入口 ──────────────────────────
 
 
 def action_summary(db: Session, scope, academic_year_id: int) -> dict:
-    """教师行动首页摘要（契约 p2-contracts.md §3 响应形状的唯一实现）。"""
+    """教师行动首页摘要（契约 p2-contracts.md §3 响应形状的唯一实现 + B3 统一队列）。"""
     ctx = _as_context(scope)
     if academic_year_id != ctx.academic_year_id:
         raise InvalidScopeParam(
@@ -355,6 +1208,7 @@ def action_summary(db: Session, scope, academic_year_id: int) -> dict:
     excluded_ids = _stats_excluded_ids(db, ctx.data_domain, ctx.class_ids)  # ADR-023
     teaching = ctx.data_domain == "teaching" or ctx.mode == "teaching"
     as_of = ctx.as_of
+    unified = query_follow_ups(db, ctx, as_of=as_of)
     return {
         "calc_version": CALC_VERSION,
         "as_of": as_of.isoformat() if isinstance(as_of, date) else as_of,
@@ -368,6 +1222,10 @@ def action_summary(db: Session, scope, academic_year_id: int) -> dict:
             "trend_changes": _trend_changes(cls, teaching),
             "structure": _structure(cls, teaching),
             "homework": _homework(cls, excluded_ids),
-            "follow_ups": _follow_ups(db, ctx, cls, as_of),
+            "follow_ups": {
+                **unified["counts"],
+                "units": unified["units"],
+                "date_windows": unified["date_windows"],
+            },
         },
     }
