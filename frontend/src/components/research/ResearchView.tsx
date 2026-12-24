@@ -22,10 +22,15 @@ import {
   type FocusOutcome,
 } from './focus-api'
 
+// 关注问题的展示名：11 个历史类型名只作筛选的兼容口径（A5 / #7），优先用后端
+// cohorts 给的 type_label（事实口径名称），拿不到时用本地兜底文案。
 const PROBLEM_LABELS: Record<string,string> = {
-  明显偏科型: '偏科短板', 持续下滑型: '持续下滑', 短期下滑型: '短期下滑', 临界下滑型: '临界段下滑',
-  稳定临界型: '稳定临界', 临界上升型: '临界段上升', 作业风险型: '作业缺交', 综合风险型: '多项问题',
-  持续进步型: '持续进步', 稳定优秀型: '稳定优秀', 高位波动型: '高位波动',
+  明显偏科型: '相对偏弱', 持续下滑型: '持续下降', 短期下滑型: '短期下降', 临界下滑型: '临界段 + 下降',
+  稳定临界型: '临界段 + 稳定', 临界上升型: '临界段 + 进步', 作业风险型: '作业异常', 综合风险型: '多项风险（历史口径）',
+  持续进步型: '持续进步', 稳定优秀型: '高分段 + 稳定', 高位波动型: '高分段 + 波动',
+}
+export function problemLabel(problem: string, cohorts: FocusCohorts['cohorts']): string {
+  return cohorts.find(c => c.type_name === problem)?.type_label ?? PROBLEM_LABELS[problem] ?? problem
 }
 const TEACHING_PROBLEM_LABELS: Record<string, string> = {
   持续下滑: '持续下滑',
@@ -214,11 +219,12 @@ export function ResearchView() {
               setFromExam(examValueKey(start)); setToExam(examValueKey(data.exams[0]))
             }
           }} className={`rounded-full px-3 py-1.5 text-xs disabled:opacity-40 ${basis === value ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'}`}>{label}</button>)}</div>
-          <p className="text-xs leading-5 text-slate-500">{basis === 'exam_anchor' ? '按起点考试判定并固定名单，后续改善者仍保留；主类型和次标签都纳入。' : '按当前问题选人，回看这批学生的历史走势；不代表他们当时已有该问题。'}{!historicalPossible && ' 历史日期不足，暂不能还原当时名单。'}</p>
+          <p className="text-xs leading-5 text-slate-500">{basis === 'exam_anchor' ? '按起点考试判定并固定名单，后续改善者仍保留；按历史类型兼容口径选人，学生的任一历史类型命中即纳入（事实可并列）。' : '按当前问题选人，回看这批学生的历史走势；不代表他们当时已有该问题。'}{!historicalPossible && ' 历史日期不足，暂不能还原当时名单。'}</p>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <label className="space-y-1 text-xs text-slate-500"><span>关注问题</span><select aria-label="关注问题" className={selectClass} value={problem} onChange={e => {resetOutcome(); setProblem(e.target.value); setMetric(defaultMetric(e.target.value,data))}}>{Object.entries(problemLabels).map(([value,label]) => {
               const option = data.cohorts.find(c => c.type_name === value && c.membership_basis === basis && (basis !== 'exam_anchor' || (c.exam_key ?? c.exam_name) === fromExam || c.exam_name === fromExam))
-              return <option key={value} value={value}>{label}（{option?.student_count ?? 0} 人）</option>
+              const display = mode === 'teaching' ? label : problemLabel(value, data.cohorts)
+              return <option key={value} value={value}>{display}（{option?.student_count ?? 0} 人）</option>
             })}</select></label>
             <label className="space-y-1 text-xs text-slate-500"><span>从哪场考试看起</span><select aria-label="从哪场考试看起" className={selectClass} value={fromExam} onChange={e => {resetOutcome(); setFromExam(e.target.value); const idx=data.exams.findIndex(x => examValueKey(x) === e.target.value); if (!data.exams.slice(0,idx).some(x => examValueKey(x) === toExam)) setToExam(examValueKey(data.exams[0]))}}>{data.exams.filter((e,i) => i>0 && (basis !== 'exam_anchor' || e.historical_available)).map(e => <option key={examValueKey(e)} value={examValueKey(e)}>{examDisplayLabel(e)}</option>)}</select></label>
             <label className="space-y-1 text-xs text-slate-500"><span>回看到哪场考试</span><select aria-label="回看到哪场考试" className={selectClass} value={toExam} onChange={e => {resetOutcome(); setToExam(e.target.value)}}>{laterExams.map(e => <option key={examValueKey(e)} value={examValueKey(e)}>{examDisplayLabel(e)}</option>)}</select></label>
@@ -230,7 +236,7 @@ export function ResearchView() {
         </>}
       </div>
       {tab === 'reviews' && scopeQ && scope && !scopeError && <div id="research-panel-reviews" role="tabpanel" aria-labelledby="research-tab-reviews"><FollowUpReview key={generation} mode={mode} scopeQ={scopeQ} initialFilter={urlFilter} onFilterChange={updateReviewFilter}/></div>}
-      <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">口径与版本</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'}</p><p>沿用既有诊断标签、成绩变化分解和逐条复查，按当前工作台及学年解析范围。缺考、缺科不转零。</p><p>旧历史记录可能只有月份日期；无法证明时点时只提供当前问题学生的历史走势。</p></div></details>
+      <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">口径与版本</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'} · 规则版本 {outcome?.rules_version_detail?.facts ?? data?.rules_version_detail?.facts ?? '—'}</p><p>沿用历史类型兼容口径选人（学生的任一历史类型命中即纳入，事实可并列；「多项风险（历史口径）」只作筛选，不作为学生标签）、成绩变化分解和逐条复查，按当前工作台及学年解析范围。缺考、缺科不转零。</p><p>旧历史记录可能只有月份日期；无法证明时点时只提供当前问题学生的历史走势。</p></div></details>
     </CardContent>
   </Card>
 }

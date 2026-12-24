@@ -1,17 +1,17 @@
-"""P1-B2 可解释学生类型引擎测试（契约 docs/diagnosis-roadmap/p1-contracts.md §3/§4）。
+"""A5（#7）可查证事实引擎测试（原 P1-B2 类型引擎，契约 §3 的 11 类标签
+已还原为可并列的事实；历史类型名只作兼容投影与旧筛选口径）。
 
 三层覆盖：
-1. ``classify_student`` 纯函数单测——输入直接构造契约 §2 形状的 features
-   dict（B1 未合并，本分支无 features.py；dict 夹具以契约 §2 JSON 为准）。
-   覆盖 11 类型命中顺序、阈值边界、insufficient_data 门、缺失字段纪律、
-   evidence 可解释（引用具体字段值）。
-2. 阈值常量与契约 §4 同名同值（B1 合并前走 types.py 内的同构占位，
-   合并后自动切换为 app/diagnosis/thresholds.py，本断言两种形态都有效）。
-3. 端到端——ORM 直种合成数据走本任务的两个 types 端点，覆盖：全部
-   名次类类型的现算链路、缺考（缺名次场不残留上次值）、缺科（偏科连续
-   断链）、百分位方向与单位（百分数形态归一 + diff 负值=更弱）、同分
-   同判、跨学年隔离、范围隔离（教学域不读全科/总分）、稀疏历史
-   （<2 场 → insufficient_data）。
+1. ``classify_student`` 纯函数单测——输入直接构造 B1 features 形状的 dict。
+   覆盖：位置与变化分开列、一条下降事实、跨缺考不写连续、综合风险不再
+   升级为标签、相对弱科多场证据、作业事实并列、去重键与规则版本、
+   insufficient_data / not_computable 门、缺失字段纪律。
+2. 阈值常量与契约 §4 同名同值；A5 新增的规则版本与窗口常量。
+3. 端到端——ORM 直种合成数据走本任务的两个 types 端点，覆盖：名次类
+   事实的现算链路、缺考（缺名次场不残留上次值）、缺科（偏科连续断链）、
+   百分位方向与单位（百分数形态归一 + diff 正值=更弱）、同分同判、
+   跨学年隔离、范围隔离（教学域不读全科/总分）、稀疏历史（<2 场 →
+   insufficient_data，只显示本场位置）。
 
 样本全部为合成姓名（秦一～秦十、复用 v1_seed 的秦甲/秦甲·T），
 不使用任何真实学生数据。
@@ -42,32 +42,105 @@ TOTAL_MAIN3 = "主三门"
 
 # ────────────────────────── 1. classify_student 纯函数 ──────────────────────────
 
+STREAK_MIN, DIRECTION_MIN = 50, 80
 
-def _features(**overrides):
-    """构造契约 §2 形状的单生 features dict（数据充分的最小骨架）。"""
+
+def _comparisons(ranks, gaps=()):
+    """按名次序列构造 B1 新形状的 adjacent_changes（方向按 STREAK_MIN 判）。"""
+    rows = []
+    for index, (before, after) in enumerate(zip(ranks or (), (ranks or [])[1:])):
+        progress = before - after  # 正 = 进步
+        direction = (
+            "进步" if progress >= STREAK_MIN
+            else "退步" if progress <= -STREAK_MIN
+            else None
+        )
+        rows.append(
+            {
+                "from": f"考{index + 1}", "to": f"考{index + 2}",
+                "from_exam_key": f"e{index + 1}", "to_exam_key": f"e{index + 2}",
+                "from_rank": before, "to_rank": after, "rank_change": after - before,
+                "direction": direction, "consecutive": index not in gaps,
+                "gap_exams": [f"gap{index}"] if index in gaps else [],
+            }
+        )
+    return rows
+
+
+def _trend(ranks, gaps=()):
+    """由名次序列装配 B1 trend 指标（连击、连续考试连击、方向均按共享口径）；
+    ``ranks`` 为 None 表示只有一场（无相邻比较）。"""
+    rows = _comparisons(ranks, gaps)
+    if not rows:
+        return {
+            "status": "ok", "last_change": None, "direction_recent": "数据不足",
+            "streak": {"kind": None, "count": 0}, "consecutive_streak": {"kind": None, "count": 0},
+            "adjacent_changes": [], "long_term": "数据不足", "valid_exam_count": len(ranks or ()),
+            "valid_points": len(ranks or ()), "comparison_count": 0, "gap_comparisons": 0,
+            "direction_spans_gap": False, "window_n": 5,
+            "direction_threshold": DIRECTION_MIN, "streak_threshold": STREAK_MIN,
+        }
+    kind = rows[-1]["direction"] if rows else None
+    adjacent = consecutive = 0
+    for row in reversed(rows):
+        if row["direction"] != kind:
+            break
+        adjacent += 1
+    for row in reversed(rows):
+        if row["direction"] != kind or not row["consecutive"]:
+            break
+        consecutive += 1
+    changes = [row["from_rank"] - row["to_rank"] for row in rows]
+    net = sum(changes[-3:])
+    direction_recent = (
+        "进步" if net >= DIRECTION_MIN else "退步" if net <= -DIRECTION_MIN else "持平"
+    ) if changes else "数据不足"
+    latest = rows[-1] if rows else None
+    return {
+        "status": "ok",
+        "last_change": (
+            {key: latest[key] for key in ("from", "to", "from_exam_key", "to_exam_key", "rank_change")}
+            if latest else None
+        ),
+        "direction_recent": direction_recent,
+        "streak": {"kind": kind, "count": adjacent},
+        "consecutive_streak": {"kind": kind if consecutive else None, "count": consecutive},
+        "adjacent_changes": rows,
+        "long_term": "平稳",
+        "valid_exam_count": len(ranks),
+        "valid_points": len(ranks),
+        "comparison_count": len(rows),
+        "gap_comparisons": len(gaps),
+        "direction_spans_gap": bool(gaps),
+        "window_n": 5,
+        "direction_threshold": DIRECTION_MIN,
+        "streak_threshold": STREAK_MIN,
+    }
+
+
+def _features(ranks=None, gaps=(), **overrides):
+    """构造 B1 形状的单生 features dict。``ranks`` 给出主三门名次序列
+    （自动装配趋势）；其余用 ``a__b`` 路径覆盖。"""
     base = {
         "person_id": 9,
         "calc_version": "p1-v1",
         "indicators": {
             "current_level": {
                 "exam_name": "期末",
+                "exam_key": "期末",
                 "as_of": "2026-05-01",
                 "main3": {"rank": 200, "percentile": 0.30, "basis": "school", "missing_reason": None},
                 "subjects": [],
                 "bands": {"high_score": False, "critical": False, "weak": False},
+                "band_thresholds": {"high_score_max": 80, "critical_min": 400, "critical_max": 500, "weak_min": 501},
             },
-            "trend": {
-                "last_change": {"from": "期中", "to": "期末", "rank_change": 5},
-                "direction_recent": "持平",
-                "streak": {"kind": None, "count": 0},
-                "long_term": "平稳",
-                "valid_exam_count": 3,
-            },
+            "trend": _trend(ranks, gaps) if ranks else _trend(None),
             "stability": {
                 "window_n": 5, "statistic": "range",
-                "value": 0.02, "label": "稳定", "min_points": 3,
+                "value": 0.02, "label": "数据不足", "min_points": 3, "valid_points": 1,
+                "reversal_count": 0, "points": [],
             },
-            "imbalance": {"subjects": [], "severe": []},
+            "imbalance": {"subjects": [], "severe": [], "basis": "grade_percentile"},
             "homework_behavior": {
                 "missing_7d": 0, "missing_30d": 0,
                 "current_streak_days": 0, "trend": "持平",
@@ -79,7 +152,7 @@ def _features(**overrides):
                 "open_follow_ups": 0, "done_follow_ups_30d": 0,
             },
         },
-        "data_quality": {"valid_exam_count": 3, "notes": []},
+        "data_quality": {"valid_exam_count": len(ranks) if ranks else 3, "notes": []},
     }
     for path, value in overrides.items():
         target = base
@@ -90,11 +163,32 @@ def _features(**overrides):
     return base
 
 
-def test_thresholds_match_contract_section4():
-    """阈值常量与契约 §4 同名同值。
+NO_BANDS = {"high_score": False, "critical": False, "weak": False}
+HIGH = {"high_score": True, "critical": False, "weak": False}
+CRITICAL = {"high_score": False, "critical": True, "weak": False}
+WEAK = {"high_score": False, "critical": False, "weak": True}
 
-    B1 未合并时这些值来自 types.py 内的同构占位；合并后 import 自动切换
-    为 app/diagnosis/thresholds.py 的唯一定义，本断言两种形态都成立。"""
+
+def _stable(label="稳定"):
+    return {"value": 0.02, "label": label, "valid_points": 4, "reversal_count": 0, "points": []}
+
+
+def _volatile(label):
+    return {"value": 0.28, "label": label, "valid_points": 4, "reversal_count": 1, "points": []}
+
+
+def _codes(result):
+    return [fact["code"] for fact in result["facts"]]
+
+
+def _classify(features):
+    from app.diagnosis.types import classify_student
+
+    return classify_student(features)
+
+
+def test_thresholds_match_contract_section4():
+    """阈值常量与契约 §4 同名同值；A5 规则版本与窗口常量随事实输出。"""
     from app.diagnosis import types
 
     assert types.STABILITY_WINDOW_N == 5
@@ -105,320 +199,311 @@ def test_thresholds_match_contract_section4():
     assert types.HOMEWORK_RISK_STREAK_DAYS == 2
     assert types.IMBALANCE_MIN_CONSECUTIVE == 2
     assert types.CALC_VERSION == "p1-v1"
+    assert types.RULES_VERSION == "facts-v1"
+    assert types.th.EVIDENCE_WINDOW_N == 5
+    assert set(types.LEGACY_TYPE_ORDER) == {
+        "稳定优秀型", "高位波动型", "持续进步型", "短期下滑型", "持续下滑型",
+        "稳定临界型", "临界上升型", "临界下滑型", "明显偏科型", "作业风险型", "综合风险型",
+    }
 
 
-def test_rule_order_trend_beats_high_and_critical():
-    """命中顺序：3/4/5（趋势）→ 1/2（高位）→ 6/7/8（临界）；首个命中为主。"""
-    from app.diagnosis.types import classify_student
-
-    # 同时满足 规则3（连续进步）与 规则1（稳定优秀）→ 主类型=持续进步型
-    f = _features(
+def test_position_and_change_are_separate_facts_not_a_forced_main_type():
+    """高分段 + 持续进步 + 稳定：三条事实并列（位置、变化、跨度），没有
+    「首个命中为主类型」的强制唯一归类；兼容投影沿用历史展示序。"""
+    result = _classify(_features(
+        [300, 240, 180, 120],
         **{
-            "indicators__current_level__bands": {"high_score": True, "critical": False, "weak": False},
-            "indicators__trend__direction_recent": "进步",
-            "indicators__trend__streak": {"kind": "进步", "count": 2},
-        }
-    )
-    result = classify_student(f)
+            "indicators__current_level__bands": HIGH,
+            "indicators__current_level__main3": {"rank": 60, "percentile": 0.06},
+            "indicators__stability": _stable(),
+        },
+    ))
+    assert _codes(result) == ["position_high", "sustained_progress", "stable"]
+    assert result["classification_status"] == "classified"
+    assert result["legacy_types"] == ["持续进步型", "稳定优秀型"]
     assert result["main_type"] == "持续进步型"
     assert result["secondary_tags"] == ["稳定优秀型"]
-    assert result["classification_status"] == "classified"
-    assert [item["type"] for item in result["evidence"]] == ["持续进步型", "稳定优秀型"]
+    position = result["facts"][0]
+    assert position["kind"] == "position" and position["direction"] is None
+    assert "第 60 名" in position["detail"] and "前 80 名" in position["detail"]
+    change = result["facts"][1]
+    assert change["kind"] == "change" and change["direction"] == "进步"
+    assert "连续 3 场" in change["detail"] and "300→240→180→120" in change["detail"]
 
-    # 同时满足 规则5（连续退步）+ 规则8（临界下滑）+ 规则11（两个风险面）
-    f = _features(
+
+def test_critical_sustained_decline_is_one_decline_fact():
+    """临界 + 持续下滑：只有一条下降事实；临界是位置事实单列；不再产出
+    「临界下滑型」与「综合风险型」标签（旧实现给出 3 个标签）。"""
+    result = _classify(_features(
+        [100, 150, 420, 470],
         **{
-            "indicators__current_level__bands": {"high_score": False, "critical": True, "weak": False},
-            "indicators__trend__direction_recent": "退步",
-            "indicators__trend__streak": {"kind": "退步", "count": 3},
-        }
-    )
-    result = classify_student(f)
+            "indicators__current_level__bands": CRITICAL,
+            "indicators__current_level__main3": {"rank": 470, "percentile": 0.60},
+        },
+    ))
+    assert _codes(result) == ["position_critical", "sustained_decline"]
+    assert [f for f in result["facts"] if f["kind"] == "change"] == [result["facts"][1]]
+    assert result["facts"][1]["direction"] == "退步"
     assert result["main_type"] == "持续下滑型"
-    assert result["secondary_tags"] == ["临界下滑型", "综合风险型"]
+    assert result["secondary_tags"] == []
+    # 历史筛选口径仍可按「临界下滑型」找到该生，但它不再成为显示标签
+    assert result["legacy_types"] == ["持续下滑型", "临界下滑型"]
+    assert "综合风险型" not in result["legacy_types"]
 
-    # 退步已成方向但连击=1：规则5 不命中，规则4（短期下滑）优先于临界类
-    f = _features(
+
+def test_short_term_decline_variants():
+    """短期下降：单次显著下降、跨缺考的相邻有效连击、仅净变化达阈值——
+    都只有一条下降事实，且不写「连续 N 场」。"""
+    single = _classify(_features([300, 360]))
+    assert _codes(single) == ["short_term_decline"]
+    assert "下降 60 名（300→360）" in single["facts"][0]["detail"]
+
+    across_gap = _classify(_features([300, 200, 140], gaps=(0,)))
+    assert _codes(across_gap) == ["progress"]
+    detail = across_gap["facts"][0]["detail"]
+    assert "相邻 2 次有效比较" in detail and "不构成连续场次" in detail
+    assert "连续 2 场" not in detail
+
+    net_only = _classify(_features([200, 260, 300, 330]))
+    assert _codes(net_only) == ["short_term_decline"]
+    assert "净下降 130 名" in net_only["facts"][0]["detail"]
+
+
+def test_recovery_is_a_turn_from_decline_to_progress():
+    """100→300→180：最近一次由降转升 = 恢复事实（方向单列）。"""
+    result = _classify(_features([100, 300, 180]))
+    assert _codes(result) == ["recovery"]
+    assert result["facts"][0]["direction"] == "进步"
+    assert "由降转升" in result["facts"][0]["detail"]
+    assert "下降 200 名" in result["facts"][0]["detail"] and "进步 120 名" in result["facts"][0]["detail"]
+
+
+def test_composite_risk_is_no_longer_a_label():
+    """薄弱段 + 作业事实：两条事实并列；不再自动升级「综合风险型」。"""
+    result = _classify(_features(
+        None,
         **{
-            "indicators__current_level__bands": {"high_score": False, "critical": True, "weak": False},
-            "indicators__trend__direction_recent": "退步",
-            "indicators__trend__streak": {"kind": "退步", "count": 1},
-        }
-    )
-    result = classify_student(f)
-    assert result["main_type"] == "短期下滑型"
-    assert "临界下滑型" in result["secondary_tags"]
-
-
-def test_stable_excellent_requires_no_severe_and_not_declining():
-    from app.diagnosis.types import classify_student
-
-    base = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": True, "critical": False, "weak": False},
-            "indicators__stability__label": "稳定",
-        }
-    )
-    assert classify_student(base)["main_type"] == "稳定优秀型"
-
-    # 近 3 次方向=退步 → 规则1 不命中（退步 + 连击 1 → 短期下滑）
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": True, "critical": False, "weak": False},
-            "indicators__trend__direction_recent": "退步",
-            "indicators__trend__streak": {"kind": "退步", "count": 1},
-            "indicators__stability__label": "稳定",
-        }
-    )
-    assert classify_student(f)["main_type"] == "短期下滑型"
-
-    # 有严重偏科 → 规则1 让位于规则9
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": True, "critical": False, "weak": False},
-            "indicators__imbalance__severe": ["英语"],
-            "indicators__imbalance__subjects": [
-                {"subject": "英语", "diff_pct_point": -25.0, "consecutive_exams": 2}
-            ],
-        }
-    )
-    result = classify_student(f)
-    assert result["main_type"] == "明显偏科型"
-    assert "稳定优秀型" not in result["secondary_tags"]
-
-
-def test_high_volatile_and_critical_types():
-    from app.diagnosis.types import classify_student
-
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": True, "critical": False, "weak": False},
-            "indicators__stability__label": "高波动",
-            "indicators__stability__value": 0.31,
-        }
-    )
-    assert classify_student(f)["main_type"] == "高位波动型"
-
-    # 规则6：临界 + 稳定 + 持平/数据不足（两种方向都命中）
-    for direction in ("持平", "数据不足"):
-        f = _features(
-            **{
-                "indicators__current_level__bands": {"high_score": False, "critical": True, "weak": False},
-                "indicators__trend__direction_recent": direction,
-                "indicators__stability__label": "稳定",
-            }
-        )
-        result = classify_student(f)
-        assert result["main_type"] == "稳定临界型", direction
-
-    # 临界 + 稳定 + 进步 → 规则6 不命中，规则7 临界上升
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": False, "critical": True, "weak": False},
-            "indicators__trend__direction_recent": "进步",
-            "indicators__stability__label": "稳定",
-        }
-    )
-    assert classify_student(f)["main_type"] == "临界上升型"
-
-    # 临界 + 中等波动 + 数据不足方向 → 无类型命中 → classified 且 main=null
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": False, "critical": True, "weak": False},
-            "indicators__trend__direction_recent": "数据不足",
-            "indicators__stability__label": "中等波动",
-        }
-    )
-    result = classify_student(f)
-    assert result["main_type"] is None
-    assert result["classification_status"] == "classified"
-
-
-def test_imbalance_requires_min_consecutive():
-    """规则 9：severe 非空且连续 ≥IMBALANCE_MIN_CONSECUTIVE 场。"""
-    from app.diagnosis.types import classify_student
-
-    f = _features(
-        **{
-            "indicators__imbalance__severe": ["英语"],
-            "indicators__imbalance__subjects": [
-                {"subject": "英语", "diff_pct_point": -22.0, "consecutive_exams": 2}
-            ],
-        }
-    )
-    result = classify_student(f)
-    assert result["main_type"] == "明显偏科型"
-    assert "连续" in result["evidence"][0]["basis"]
-
-    # 连续仅 1 场 → 未达阈值，不判明显偏科
-    f = _features(
-        **{
-            "indicators__imbalance__severe": ["英语"],
-            "indicators__imbalance__subjects": [
-                {"subject": "英语", "diff_pct_point": -22.0, "consecutive_exams": 1}
-            ],
-        }
-    )
-    assert classify_student(f)["main_type"] is None
-
-    # B1 未带 consecutive_exams 信息时信任 severe 本身（不因输出形状误杀）
-    f = _features(**{"indicators__imbalance__severe": ["英语"]})
-    assert classify_student(f)["main_type"] == "明显偏科型"
-
-
-def test_composite_risk_faces_counting():
-    """规则 11：风险面 = {规则5, 规则8} ∪ bands.weak ∪ severe ∪ 作业风险。"""
-    from app.diagnosis.types import classify_student
-
-    # 薄弱段 + 作业风险（两个风险面，无其他类型命中）→ 综合风险为主
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": False, "critical": False, "weak": True},
+            "indicators__current_level__bands": WEAK,
             "indicators__homework_behavior__missing_30d": 3,
-        }
-    )
-    result = classify_student(f)
-    assert result["main_type"] == "综合风险型"
-    assert result["secondary_tags"] == ["作业风险型"]
-
-    # 单一风险面 → 不判综合风险
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": False, "critical": False, "weak": True},
-        }
-    )
-    result = classify_student(f)
-    assert "综合风险型" not in [result["main_type"], *result["secondary_tags"]]
-
-
-def test_homework_risk_thresholds_and_main_eligibility():
-    """规则 10：missing_30d≥3 或 current_streak_days≥2；数据充分且无其他
-    类型命中时可为主类型；描述已观察到的作业异常，不预测成绩。"""
-    from app.diagnosis.types import classify_student
-
-    f = _features(**{"indicators__homework_behavior__missing_30d": 3})
-    result = classify_student(f)
+            "indicators__homework_behavior__current_streak_days": 2,
+        },
+    ))
+    assert _codes(result) == ["position_weak", "homework_missing_30d", "homework_streak"]
     assert result["main_type"] == "作业风险型"
-    assert "缺交 3 次" in result["evidence"][0]["basis"]
+    assert "综合风险型" not in [result["main_type"], *result["secondary_tags"]]
+    # 历史筛选口径：两个风险面 → 旧「综合风险型」队列仍能选到该生
+    assert result["legacy_types"] == ["综合风险型", "作业风险型"]
 
-    f = _features(**{"indicators__homework_behavior__current_streak_days": 2})
-    assert classify_student(f)["main_type"] == "作业风险型"
 
-    # 边界下不命中：missing_30d=2 且 streak=1
-    f = _features(
-        **{
-            "indicators__homework_behavior__missing_30d": 2,
-            "indicators__homework_behavior__current_streak_days": 1,
+def test_stable_and_volatile_facts():
+    """稳定 = 跨度事实；波动 = 有方向反转证据；高位/临界只是位置。"""
+    high_stable = _classify(_features(
+        [50, 48, 52, 50],
+        **{"indicators__current_level__bands": HIGH, "indicators__stability": _stable()},
+    ))
+    assert _codes(high_stable) == ["position_high", "stable"]
+    assert high_stable["legacy_types"] == ["稳定优秀型"]
+
+    high_declining_stable = _classify(_features(
+        [50, 48, 120],
+        **{"indicators__current_level__bands": HIGH, "indicators__stability": _stable()},
+    ))
+    assert "稳定优秀型" not in high_declining_stable["legacy_types"]
+
+    high_volatile = _classify(_features(
+        [30, 30, 30],
+        **{"indicators__current_level__bands": HIGH, "indicators__stability": _volatile("高波动")},
+    ))
+    assert _codes(high_volatile) == ["position_high", "volatile"]
+    assert high_volatile["legacy_types"] == ["高位波动型"]
+
+    # 临界 + 中等波动 + 无变化事实：不凑任何历史类型（classified、主类型 null）
+    critical_moderate = _classify(_features(
+        None,
+        **{"indicators__current_level__bands": CRITICAL, "indicators__stability": _volatile("中等波动")},
+    ))
+    assert _codes(critical_moderate) == ["position_critical", "volatile"]
+    assert critical_moderate["legacy_types"] == []
+    assert critical_moderate["classification_status"] == "classified"
+    assert critical_moderate["main_type"] is None
+
+
+def test_critical_position_combines_with_direction_for_legacy_filter():
+    """历史类型兼容口径：临界 + 进步 = 临界上升型；临界 + 稳定 = 稳定临界型。"""
+    # 单次 +60 名 ≥ 50（默认连击阈值）才构成「进步」方向
+    rising = _classify(_features([480, 420], **{"indicators__current_level__bands": CRITICAL}))
+    assert _codes(rising) == ["position_critical", "progress"]
+    assert rising["legacy_types"] == ["临界上升型"]
+    assert rising["main_type"] == "临界上升型"  # 进步事实没有自己的类型名，保留组合名作兼容投影
+
+    stable_critical = _classify(_features(
+        None, **{"indicators__current_level__bands": CRITICAL, "indicators__stability": _stable()}
+    ))
+    assert stable_critical["legacy_types"] == ["稳定临界型"]
+
+
+def test_relative_weakness_needs_multi_exam_comparability():
+    """相对弱科：只采用同科连续 ≥2 场的 severe；单场（连续 1 场）不判。"""
+    def imbalance(consecutive):
+        return {
+            "subjects": [{"subject": "英语", "diff_pct_point": 25.0, "consecutive_exams": consecutive}],
+            "severe": ["英语"], "basis": "grade_percentile",
         }
-    )
-    assert classify_student(f)["main_type"] is None
 
-    # 数据充分 + 其他类型命中 → 作业风险退为次标签
-    f = _features(
+    single = _classify(_features(None, **{"indicators__imbalance": imbalance(1)}))
+    assert "relative_weakness" not in _codes(single)
+
+    repeated = _classify(_features(None, **{"indicators__imbalance": imbalance(2)}))
+    assert _codes(repeated) == ["relative_weakness"]
+    fact = repeated["facts"][0]
+    assert "英语" in fact["detail"] and "25" in fact["detail"] and "连续 2 场" in fact["detail"]
+    assert fact["thresholds"] == {"diff_pct_point": 20.0, "min_consecutive": 2}
+    assert repeated["legacy_types"] == ["明显偏科型"]
+
+    # B1 未带 consecutive_exams 信息时信任 severe 本身（不因输出形状差异误杀）
+    trust = _classify(_features(None, **{
+        "indicators__imbalance": {"subjects": [], "severe": ["英语"], "basis": "grade_percentile"},
+    }))
+    assert "relative_weakness" in _codes(trust)
+
+
+def test_homework_facts_thresholds_and_parallel():
+    """作业事实：missing_30d≥3 或 current_streak_days≥2；与成绩事实并列；
+    字段缺失（None）不判，不按 0 编造。"""
+    hit = _classify(_features(
+        [300, 240, 180],
+        **{"indicators__homework_behavior__missing_30d": 5, "indicators__homework_behavior__current_streak_days": 3},
+    ))
+    assert _codes(hit) == ["sustained_progress", "homework_missing_30d", "homework_streak"]
+    assert hit["facts"][1]["detail"] == "近 30 天缺交 5 次"
+    assert hit["facts"][2]["detail"] == "当前连续缺交 3 天"
+    assert hit["facts"][1]["thresholds"]["missing_30d"] == 3
+    assert hit["main_type"] == "持续进步型"
+    assert hit["secondary_tags"] == ["作业风险型"]
+
+    below = _classify(_features(
+        None, **{"indicators__homework_behavior__missing_30d": 2, "indicators__homework_behavior__current_streak_days": 1},
+    ))
+    assert _codes(below) == []
+
+    missing = _classify(_features(
+        None, **{"indicators__homework_behavior__missing_30d": None, "indicators__homework_behavior__current_streak_days": None},
+    ))
+    assert _codes(missing) == []
+
+
+def test_dedupe_key_rules_version_and_thresholds():
+    """去重：同一（学生、事件、指标、窗口、来源）只留一条，key 稳定；
+    规则版本与阈值随输出。"""
+    features = _features(
+        [100, 150, 420],
         **{
-            "indicators__trend__streak": {"kind": "进步", "count": 2},
-            "indicators__trend__direction_recent": "进步",
-            "indicators__homework_behavior__missing_30d": 5,
-        }
+            "indicators__current_level__bands": CRITICAL,
+            "indicators__homework_behavior__missing_30d": 3,
+        },
     )
-    result = classify_student(f)
-    assert result["main_type"] == "持续进步型"
-    assert result["secondary_tags"] == ["作业风险型"]
+    result = _classify(features)
+    keys = [fact["key"] for fact in result["facts"]]
+    assert len(keys) == len(set(keys))
+    assert all(fact["rules_version"] == "facts-v1" for fact in result["facts"])
+    assert result["rules_version"] == "facts-v1"
+    assert result["thresholds"]["trend_streak_rank_change"] == 50
+    assert result["thresholds"]["band"]["critical_min"] == 400
+    assert result["evidence_counts"]["trend_comparison_count"] == 2
+    # 同输入同 key（回看与反馈可引用）
+    assert [_f["key"] for _f in _classify(features)["facts"]] == keys
+    # 同一事件换学生 → key 不同（去重键含学生）
+    features["person_id"] = 10
+    assert [fact["key"] for fact in _classify(features)["facts"]] != keys
 
-    # 字段缺失（None）不判：绝不按 0 之外编造，也不误报风险
-    f = _features(
+
+def test_insufficient_data_gate_shows_position_only():
+    """valid_exam_count<2 → insufficient_data：不判变化/跨度/相对弱科；
+    有本场名次时只显示本场位置；作业事实以次标签如实呈现。"""
+    single = _classify(_features(
+        None,
         **{
-            "indicators__homework_behavior__missing_30d": None,
-            "indicators__homework_behavior__current_streak_days": None,
-        }
-    )
-    assert classify_student(f)["main_type"] is None
-
-
-def test_insufficient_data_gate_keeps_homework_as_secondary():
-    """valid_exam_count<2 → insufficient_data：主类型 null；作业风险仅次标签。"""
-    from app.diagnosis.types import classify_student
-
-    # 数据充分时本应判稳定优秀，但有效考试仅 1 场 → 门生效
-    f = _features(
-        **{
-            "indicators__current_level__bands": {"high_score": True, "critical": False, "weak": False},
             "data_quality__valid_exam_count": 1,
             "indicators__trend__valid_exam_count": 1,
-        }
-    )
-    result = classify_student(f)
-    assert result["classification_status"] == "insufficient_data"
-    assert result["main_type"] is None
-    assert result["secondary_tags"] == []
-    assert result["evidence"][-1]["type"] == "数据不足"
-    assert "有效考试" in result["evidence"][-1]["basis"]
+            "indicators__current_level__bands": HIGH,
+            "indicators__stability": _stable(),
+            "indicators__imbalance": {
+                "subjects": [{"subject": "英语", "diff_pct_point": 25.0, "consecutive_exams": 1}],
+                "severe": ["英语"], "basis": "grade_percentile",
+            },
+        },
+    ))
+    assert single["classification_status"] == "insufficient_data"
+    assert _codes(single) == ["position_high"]
+    assert single["main_type"] is None
+    assert single["secondary_tags"] == []
+    assert single["legacy_types"] == []  # 单场高分段不判稳定优秀型
+    assert single["evidence"][-1]["type"] == "数据不足"
+    assert "有效考试" in single["evidence"][-1]["basis"]
 
-    # 门内作业风险仍以次标签如实呈现（规则 10「仅次标签或数据充分可主」）
-    f = _features(
+    with_homework = _classify(_features(
+        None,
         **{
             "data_quality__valid_exam_count": 0,
             "indicators__homework_behavior__missing_30d": 4,
             "indicators__homework_behavior__current_streak_days": 2,
-        }
-    )
-    result = classify_student(f)
-    assert result["classification_status"] == "insufficient_data"
-    assert result["main_type"] is None
-    assert result["secondary_tags"] == ["作业风险型"]
-    assert result["evidence"][0]["type"] == "作业风险型"
+        },
+    ))
+    assert with_homework["classification_status"] == "insufficient_data"
+    assert with_homework["main_type"] is None
+    assert with_homework["secondary_tags"] == ["作业风险型"]
+    assert with_homework["evidence"][0]["type"] == "作业风险型"
 
     # valid_exam_count 字段整体缺失 → 无法验证充分性 → insufficient_data
-    f = _features()
-    del f["data_quality"]["valid_exam_count"]
-    del f["indicators"]["trend"]["valid_exam_count"]
-    result = classify_student(f)
+    features = _features(None)
+    del features["data_quality"]["valid_exam_count"]
+    result = _classify(features)
     assert result["classification_status"] == "insufficient_data"
 
     # 完全空 dict 也不抛异常，按数据不足处理
-    result = classify_student({})
+    result = _classify({})
     assert result["classification_status"] == "insufficient_data"
     assert result["main_type"] is None
+    assert result["facts"] == []
 
 
-def test_no_type_hits_returns_classified_null_main():
-    """中位稳定学生：无任何规则命中 → classified + main=null（不强行归类）。"""
-    from app.diagnosis.types import classify_student
-
-    result = classify_student(_features())
+def test_no_fact_hits_returns_classified_null_main():
+    """中位稳定学生：无任何事实 → classified、主类型 null（不强行归类）。"""
+    result = _classify(_features(None))
     assert result["classification_status"] == "classified"
     assert result["main_type"] is None
     assert result["secondary_tags"] == []
     assert result["evidence"] == []
+    assert result["facts"] == []
 
 
 def test_evidence_cites_concrete_field_values():
     """契约 §3「规则可解释」：每条 evidence 引用具体 B1 字段值。"""
-    from app.diagnosis.types import classify_student
-
-    f = _features(
-        **{
-            "person_id": 9,
-            "indicators__trend__streak": {"kind": "进步", "count": 3},
-            "indicators__trend__direction_recent": "进步",
-            "indicators__trend__last_change": {"from": "期中", "to": "期末", "rank_change": -9},
-            "indicators__homework_behavior__missing_30d": 5,
-            "indicators__homework_behavior__current_streak_days": 3,
-        }
-    )
-    result = classify_student(f)
+    result = _classify(_features(
+        [300, 240, 180],
+        **{"indicators__homework_behavior__missing_30d": 5, "indicators__homework_behavior__current_streak_days": 3},
+    ))
     assert result["person_id"] == 9
     assert result["calc_version"] == "p1-v1"
     main_ev = result["evidence"][0]
     assert main_ev["type"] == "持续进步型"
-    assert "连续进步 3 次" in main_ev["basis"] and "进步" in main_ev["basis"]
-    assert "-9" in main_ev["basis"]  # 引用 last_change.rank_change 具体值
+    assert "连续 2 场" in main_ev["basis"] and "进步" in main_ev["basis"]
+    # 变化事实的证据里保留逐次比较的具体变化（本次−上次，负 = 进步）
+    assert result["facts"][0]["evidence"]["comparisons"][-1]["rank_change"] == -60
     hw_ev = result["evidence"][1]
     assert hw_ev["type"] == "作业风险型"
     assert "缺交 5 次" in hw_ev["basis"]
-    assert "连缺 3 天" in hw_ev["basis"]
+    assert "连续缺交 3 天" in hw_ev["basis"]
     for item in result["evidence"]:
         assert item["type"] and item["basis"]
+
+
+def test_no_target_means_no_achievement_judgment():
+    """未设个人目标：事实里不出现任何「达标」判定。"""
+    import json as _json
+
+    result = _classify(_features([300, 240, 180]))
+    assert "达标" not in _json.dumps(result, ensure_ascii=False)
 
 
 # ────────────────────────── 3. 端到端（合成数据 + types 端点） ──────────────────────────
@@ -675,27 +760,38 @@ def _homeroom(client, ids, name):
 @pytest.mark.usefixtures("b2_seed")
 class TestHomeroomTypesEndpoint:
     def test_progress_type_and_same_score_determinism(self, client, v1_seed, b2_seed):
-        """连续进步 → 持续进步型；同分同判：秦七与秦一同分同型。"""
+        """连续进步 → 持续进步事实；同分同判：秦七与秦一同分同判。"""
         body = _homeroom(client, b2_seed.ids, "秦一")
         assert body["classification_status"] == "classified"
+        # 持续进步事实 + 跨度事实（百分位 0.50/0.52/0.48/0.51 跨度 0.04 ≤ 0.10）并列
+        assert [f["code"] for f in body["facts"]] == ["sustained_progress", "stable"]
         assert body["main_type"] == "持续进步型"
         main_ev = body["evidence"][0]
-        assert "连续进步 3 次" in main_ev["basis"]  # 300→260→230→200 三次 ≥20 名进步
-        assert "-30" in main_ev["basis"]  # 230→200：本次−上次为负 = 相对位置上升
-        assert "上升" in main_ev["basis"]
+        assert "连续 3 场相邻考试" in main_ev["basis"]  # 300→260→230→200 三次 ≥20 名进步
+        assert "300→260→230→200" in main_ev["basis"]
+        change = body["facts"][0]
+        assert change["evidence"]["consecutive_streak"] == 3
+        assert change["evidence"]["comparisons"][-1]["rank_change"] == -30  # 230→200：负 = 相对位置上升
         assert _homeroom(client, b2_seed.ids, "秦七")["main_type"] == "持续进步型"
 
-    def test_continuous_decline_with_critical_and_composite(self, client, v1_seed, b2_seed):
+    def test_continuous_decline_with_critical(self, client, v1_seed, b2_seed):
+        """临界 + 持续下滑：一条下降事实 + 临界位置事实，不再有综合风险标签。"""
         body = _homeroom(client, b2_seed.ids, "秦二")
+        assert [f["code"] for f in body["facts"]] == ["position_critical", "sustained_decline"]
         assert body["main_type"] == "持续下滑型"
-        assert body["secondary_tags"] == ["临界下滑型", "综合风险型"]
+        assert body["secondary_tags"] == []
+        assert "临界下滑型" in body["legacy_types"]  # 旧筛选仍可按历史类型选到
 
-    def test_imbalance_type(self, client, v1_seed, b2_seed):
-        """英语连续 3 场偏科（0.55 vs 0.30，差 0.25 ≥ 0.20）→ 明显偏科型。"""
+    def test_imbalance_fact(self, client, v1_seed, b2_seed):
+        """英语连续 3 场偏科（0.55 vs 0.30，差 25 个百分点）→ 相对偏弱事实。"""
         body = _homeroom(client, b2_seed.ids, "秦三")
+        # 跨度事实（百分位三场持平）与相对偏弱事实并列
+        assert [f["code"] for f in body["facts"]] == ["stable", "relative_weakness"]
         assert body["main_type"] == "明显偏科型"
         assert "英语" in body["evidence"][0]["basis"]
-        assert "连续" in body["evidence"][0]["basis"]
+        assert "连续 3 场" in body["evidence"][0]["basis"]
+        weakness = next(f for f in body["facts"] if f["code"] == "relative_weakness")
+        assert weakness["evidence"]["diff_pct_point"] == 25.0
 
     def test_insufficient_with_homework_risk_secondary(self, client, v1_seed, b2_seed):
         """稀疏历史（1 场）+ 连续缺交 → insufficient_data + 作业风险次标签。"""
@@ -709,18 +805,28 @@ class TestHomeroomTypesEndpoint:
         assert "有效考试" in body["evidence"][-1]["basis"]
 
     def test_high_band_and_critical_types(self, client, v1_seed, b2_seed):
-        assert _homeroom(client, b2_seed.ids, "秦五")["main_type"] == "稳定优秀型"
-        assert _homeroom(client, b2_seed.ids, "秦六")["main_type"] == "高位波动型"
+        """兼容投影（历史类型名）：高分稳定 / 高位波动 / 临界稳定 / 临界上升。"""
+        wu = _homeroom(client, b2_seed.ids, "秦五")
+        assert [f["code"] for f in wu["facts"]] == ["position_high", "stable"]
+        assert wu["main_type"] == "稳定优秀型"
+        liu = _homeroom(client, b2_seed.ids, "秦六")
+        assert [f["code"] for f in liu["facts"]] == ["position_high", "volatile"]
+        assert liu["facts"][1]["evidence"]["label"] == "高波动"
+        assert liu["main_type"] == "高位波动型"
         assert _homeroom(client, b2_seed.ids, "秦八")["main_type"] == "稳定临界型"
-        assert _homeroom(client, b2_seed.ids, "秦九")["main_type"] == "临界上升型"
+        jiu = _homeroom(client, b2_seed.ids, "秦九")
+        assert [f["code"] for f in jiu["facts"]] == ["position_critical", "progress"]
+        assert jiu["main_type"] == "临界上升型"
 
     def test_absent_exam_does_not_leave_stale_values(self, client, v1_seed, b2_seed):
-        """缺考（总分 NULL）：不转 0、不残留名次/百分位——名次序列直接跨过
-        缺考场（100→300 判短期下滑、连击=1），稳定性只剩 2 个有效点，
-        绝不把缺考场凑成第 3 点。"""
+        """缺考（总分 NULL）：不转 0、不残留名次/百分位——相邻有效比较
+        100→300 判短期下降，事实句注明中间隔着该生无有效名次的考试；稳定性
+        只剩 2 个有效点，绝不把缺考场凑成第 3 点。"""
         body = _homeroom(client, b2_seed.ids, "秦十")
         assert body["main_type"] == "短期下滑型"
-        assert "连续退步 1 次" in body["evidence"][0]["basis"]
+        detail = body["facts"][0]["detail"]
+        assert "下降 200 名（100→300）" in detail
+        assert "隔着该生无有效名次的考试（缺考、未导入或名次不可得）" in detail
 
     def test_cross_year_facts_do_not_leak(self, client, v1_seed, b2_seed):
         """跨学年隔离：秦五旧学年（2024-2025）的劣质百分位若泄漏进本学年

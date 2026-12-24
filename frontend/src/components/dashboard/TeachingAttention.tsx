@@ -106,7 +106,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
   />
   <Card data-testid="teaching-attention" className="overflow-hidden">
     <CardHeader className="gap-3 sm:flex-row sm:items-start sm:justify-between">
-      <div><CardTitle>优先跟进学生</CardTitle><CardDescription className="mt-1">根据学习变化、作业异常与复查事项选人，每人合并展示关注依据</CardDescription></div>
+      <div><CardTitle>优先跟进学生</CardTitle><CardDescription className="mt-1" title={data?.rules_version ? `规则版本 ${data.rules_version}${data.calc_version ? ` · 口径版本 ${data.calc_version}` : ''}` : undefined}>根据学习变化、作业异常与复查事项选人，每人合并展示关注依据</CardDescription></div>
       <div className="flex shrink-0 items-center gap-1">
         <Button size="sm" variant="ghost" disabled={!data} onClick={() => { setActionError(''); setConfigOpen(true) }}><Settings2 className="h-4 w-4" />关注规则</Button>
         <CardFoldToggle folded={fold.folded} onToggle={fold.toggle} />
@@ -164,6 +164,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
           <Link className="mt-2 inline-block text-xs text-brand-700" href="/upload?ws=teaching">前往成绩上传或补录 →</Link>
         </details> : null}
         <p className="text-xs text-slate-400">{data.note} <Link className="text-brand-700" href="/teaching/homework?tab=overview">查看作业概况 →</Link></p>
+        {data.rules_version ? <p className="text-[11px] text-slate-400">规则版本 {data.rules_version} · 按学生、事件、指标、窗口与事实来源去重，同一证据只计一次{data.rules?.learning_note ? `；${data.rules.learning_note}` : ''}</p> : null}
       </>}
     </CardContent>}
     <Dialog open={configOpen} onOpenChange={value => { if (!saving) setConfigOpen(value) }}>

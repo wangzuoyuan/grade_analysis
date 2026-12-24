@@ -1325,3 +1325,174 @@ def test_pr34_r2_p2_grade2_core_vs_elective_basis_unit_and_threshold(b3_env):
     p_row = next(it for it in pq["items"] if it["person_id"] == ps_id)
     assert "praise_worthy" in p_row["buckets"]
     assert any("个等级分" in s["detail"] for s in p_row["sources"] if s["kind"] == "praise")
+
+
+def test_pr34_r3_p1_homeroom_fixed_anchor_same_name_and_distinct_events(b3_env):
+    """PR #34 R3 P1 #1: 班主任固定起点复查全程按唯一 exam_key 索引（覆盖同名事件与不同名事件）。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, WorkspaceExamEvent
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    h_cls_id = b3_env["h_cls_id"]
+    h_ids = b3_env["h_ids"]
+    d3 = b3_env["d3"]
+
+    db = SessionLocal()
+    try:
+        ev1 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        ev2 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        ev3 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测乙")
+        db.add_all([ev1, ev2, ev3])
+        db.flush()
+        # recover 在周测1 下滑至 320 名，周测2 恢复至 120 名，周测乙 110 名
+        db.add(ScoreFact(data_domain="homeroom", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev1.id, exam_date=d3 + timedelta(days=1), class_ref_id=h_cls_id, identity_id=h_ids["recover"], total_type="主三门", score=220.0, xueji_rank=320, grade_rank=320, grade_percentile=0.64, source="synthetic"))
+        db.add(ScoreFact(data_domain="homeroom", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev2.id, exam_date=d3 + timedelta(days=2), class_ref_id=h_cls_id, identity_id=h_ids["recover"], total_type="主三门", score=270.0, xueji_rank=120, grade_rank=120, grade_percentile=0.24, source="synthetic"))
+        db.add(ScoreFact(data_domain="homeroom", academic_year_id=ay_id, exam_name="周测乙", exam_event_id=ev3.id, exam_date=d3 + timedelta(days=3), class_ref_id=h_cls_id, identity_id=h_ids["recover"], total_type="主三门", score=275.0, xueji_rank=110, grade_rank=110, grade_percentile=0.22, source="synthetic"))
+        k1, k2, k3 = f"event:{ev1.id}", f"event:{ev2.id}", f"event:{ev3.id}"
+        db.commit()
+    finally:
+        db.close()
+
+    cohorts_res = client.get(
+        "/api/v1/homeroom/diagnosis/research/focus/cohorts",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id},
+    )
+    assert cohorts_res.status_code == 200, cohorts_res.text
+    body = cohorts_res.json()
+    exam_keys = {e["exam_key"] for e in body["exams"]}
+    assert {k1, k2, k3}.issubset(exam_keys)
+
+    # 同名事件 ev1 / ev2 与不同名事件 ev3 均应有带 exam_key 的唯一 cohort
+    c1 = next(c for c in body["cohorts"] if c["cohort"] == f"focus:短期下滑型@{k1}")
+    c2 = next(c for c in body["cohorts"] if c["cohort"] == f"focus:短期下滑型@{k2}")
+    c3 = next(c for c in body["cohorts"] if c["cohort"] == f"focus:短期下滑型@{k3}")
+    assert c1["exam_key"] == k1 and c2["exam_key"] == k2 and c3["exam_key"] == k3
+    assert h_ids["recover"] in c1["person_ids"]
+    assert h_ids["recover"] not in c2["person_ids"]
+
+    # 全链路：手选 k1 -> k3 请求 outcome 应返回 200 且保留已改善者
+    out_res = client.get(
+        "/api/v1/homeroom/diagnosis/research/focus/outcome",
+        params={
+            "academic_year_id": ay_id,
+            "class_id": h_cls_id,
+            "cohort": c1["cohort"],
+            "from_exam": k1,
+            "to_exam": k3,
+            "metric": "total:主三门",
+        },
+    )
+    assert out_res.status_code == 200, out_res.text
+    rec_stu = next(s for s in out_res.json()["students"] if s["person_id"] == h_ids["recover"])
+    assert rec_stu["improved_preserved"] is True
+
+
+def test_pr34_r3_p1_verify_multiple_anomalies_preserves_prior_verifications(b3_env):
+    """PR #34 R3 P1 #2: 连续核实两次异常后分别回看均不重现，第三次新异常仍重新入列。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, TeachingExamScope, WorkspaceExamEvent
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    t_cls_id = b3_env["t_cls_id"]
+    t_ids = b3_env["t_ids"]
+    d3 = b3_env["d3"]
+
+    def add_weekly(day_offset: int, pct: float, raw: float):
+        db = SessionLocal()
+        try:
+            ev = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+            db.add(ev)
+            db.flush()
+            ex = TeachingExamScope(
+                academic_year_id=ay_id,
+                grade=1,
+                subject="物理",
+                exam_name="周测",
+                exam_event_id=ev.id,
+                exam_date=d3 + timedelta(days=day_offset),
+            )
+            db.add(ex)
+            db.flush()
+            db.add(
+                ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=ay_id,
+                    exam_name="周测",
+                    exam_event_id=ev.id,
+                    exam_date=ex.exam_date,
+                    class_ref_id=t_cls_id,
+                    teaching_exam_id=ex.id,
+                    identity_id=t_ids["manual"],
+                    subject="物理",
+                    score=raw,
+                    grade_percentile=pct,
+                    source="synthetic",
+                )
+            )
+            ev_id = ev.id
+            db.commit()
+            return f"event:{ev_id}"
+        finally:
+            db.close()
+
+    db = SessionLocal()
+    try:
+        sf = db.query(ScoreFact).filter(
+            ScoreFact.data_domain == "teaching",
+            ScoreFact.identity_id == t_ids["manual"],
+            ScoreFact.exam_name == "期末",
+        ).one()
+        sf.grade_percentile = 0.25
+        db.commit()
+    finally:
+        db.close()
+
+    _k1 = add_weekly(-10, 0.35, 78.0)
+    k2 = add_weekly(-8, 0.45, 70.0)
+    k3 = add_weekly(-6, 0.55, 62.0)
+
+    # 1. 核实周测 2
+    q2 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": k2},
+    ).json()
+    ev_key_2 = next(it["evidence_key"] for it in q2["items"] if it["person_id"] == t_ids["manual"])
+    assert client.post(
+        "/api/v1/teaching/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+        json={"person_id": t_ids["manual"], "action_type": "verify", "evidence_key": ev_key_2},
+    ).status_code == 200
+
+    # 2. 核实周测 3
+    q3 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": k3},
+    ).json()
+    ev_key_3 = next(it["evidence_key"] for it in q3["items"] if it["person_id"] == t_ids["manual"])
+    assert ev_key_3 != ev_key_2
+    assert client.post(
+        "/api/v1/teaching/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+        json={"person_id": t_ids["manual"], "action_type": "verify", "evidence_key": ev_key_3},
+    ).status_code == 200
+
+    # 3. 分别回看周测 2 和周测 3，均不得重现于 new_check！
+    for ek in (k2, k3):
+        q_chk = client.get(
+            "/api/v1/teaching/diagnosis/attention-queue",
+            params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": ek},
+        ).json()
+        row = next((it for it in q_chk["items"] if it["person_id"] == t_ids["manual"]), None)
+        assert row is None or "new_check" not in row["buckets"]
+
+    # 4. 新增周测 4（前 65%）：第三次新异常必须重新入列
+    _k4 = add_weekly(1, 0.65, 54.0)
+    q4 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    ).json()
+    row4 = next(it for it in q4["items"] if it["person_id"] == t_ids["manual"])
+    assert row4["evidence_key"] not in (ev_key_2, ev_key_3)
+    assert "new_check" in row4["buckets"]

@@ -48,12 +48,18 @@ import type { DiagnosisTypes } from '@/components/student/DiagnosisCard'
 /** GET /api/v1/homeroom/diagnosis/action-summary 的响应（契约 §3 + Issue #6 统一跟进摘要）。 */
 export interface ActionSummary {
   calc_version: string
+  /** A5 / #7：事实规则版本（优先关注按事实选人，与类型口径版本分开） */
+  rules_version?: string
+  /** 当前生效的规则阈值快照（随摘要输出，供查证） */
+  thresholds?: Record<string, unknown>
   as_of: string
   priority_persons: Array<{
     person_id: number
     /** 契约形状的追加键：B1 class_features 同源名单，供「姓名+理由」展示。 */
     name: string | null
+    /** 理由=事实句逐条并列（一条下降事实 + 作业事实），与 fact_codes 同序。 */
     reasons: string[]
+    fact_codes?: string[]
     evidence_ref: { types: boolean; features: boolean }
   }>
   class_types?: Array<{ person_id: number; types: DiagnosisTypes }>
@@ -288,7 +294,13 @@ export function HomeroomActionSummaryCard() {
             行动首页 · 优先关注与摘要
           </CardTitle>
           <CardDescription
-            title={summary?.calc_version ? `口径版本 ${summary.calc_version}` : undefined}
+            title={
+              summary?.rules_version
+                ? `规则版本 ${summary.rules_version} · 口径版本 ${summary.calc_version}`
+                : summary?.calc_version
+                  ? `口径版本 ${summary.calc_version}`
+                  : undefined
+            }
           >
             优先关注 + 趋势/结构/作业/待办摘要（与学生页诊断卡、AI 助手同一数据源）
             {summary?.as_of ? ` · 截至 ${summary.as_of}` : ''}
@@ -327,7 +339,7 @@ export function HomeroomActionSummaryCard() {
               </div>
               {priority.length === 0 ? (
                 <div className="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
-                  当前无综合风险/持续下滑/临界下滑/作业风险学生
+                  当前无成绩下滑或作业缺交的学生
                 </div>
               ) : (
                 <ul className="space-y-1.5">
@@ -342,11 +354,16 @@ export function HomeroomActionSummaryCard() {
                       >
                         {item.name ?? `学生 ${item.person_id}`}
                       </Link>
-                      {item.reasons.map((reason) => (
-                        <span key={reason} className="text-amber-800">
-                          {reason}
-                        </span>
-                      ))}
+                      {/* 理由=事实句逐条并列（一条下降事实 + 作业事实），不带类型标签 */}
+                      {item.reasons.length > 0 ? (
+                        item.reasons.map((reason) => (
+                          <span key={reason} className="text-amber-800">
+                            {reason}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-amber-800">暂无判定依据说明</span>
+                      )}
                       <Link
                         href={`/homeroom/students/${encodeURIComponent(String(item.person_id))}/report`}
                         className="ml-auto inline-flex items-center gap-0.5 whitespace-nowrap text-[11px] text-amber-700 underline-offset-2 hover:underline"
@@ -495,8 +512,9 @@ export function HomeroomActionSummaryCard() {
             ) : null}
 
             <p className="text-[11px] text-slate-400">
-              摘要与优先关注由班级诊断特征（B1）与学生类型（B2）同源生成；排序：综合风险 &gt; 持续下滑
-              &gt; 临界下滑 &gt; 作业风险 &gt; 短期下滑。待办与复查列表共用同一查询（按记录 ID 去重，兼容旧文本提醒与结构化干预）。
+              摘要与优先关注由班级诊断特征（B1）与可查证事实（B2）同源生成；优先关注＝有成绩下滑或作业缺交事实的学生，
+              理由条数多的在前，不按类型排优先级，也不把多条事实合并成一个笼统的风险标签。待办与复查列表共用同一查询（按记录 ID 去重，兼容旧文本提醒与结构化干预）。
+              相关性观察与风险标注不构成因果或提分保证。
               相关性观察与风险标注不构成因果或提分保证。
             </p>
           </>

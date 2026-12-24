@@ -44,6 +44,7 @@ from app.api.homework import DEFAULT_TOTAL_TYPE
 from app.core.errors import InvalidScopeParam
 from app.db.workspace_models import WsStudentNote
 from app.diagnosis import thresholds as th
+from app.diagnosis import types as diagnosis_types
 from app.diagnosis.features import (
     MAIN3_ABSENT,
     NO_EXAM_DATA,
@@ -168,16 +169,24 @@ def _resolve_anchor(
 
 
 def _learning_state(features: dict, types: dict) -> dict:
-    """类型 + 趋势 + 稳定性摘要：B2 判定与 B1 指标原样透传（同源唯一口径）。"""
+    """事实 + 趋势 + 稳定性摘要：B2 判定与 B1 指标原样透传（同源唯一口径）。
+
+    A5 / #7：``facts`` 是唯一判定输出（位置/变化/跨度/相对弱科/作业并列），
+    ``rules_version`` / ``thresholds`` 随输出；``main_type`` / ``secondary_tags``
+    只是给旧客户端的兼容投影。"""
     indicators = features["indicators"]
     current_level = indicators["current_level"]
     return {
         "layer": "rule_judgment",
         "summary_source": "B1 student_features + B2 classify_student（同源唯一口径）",
+        "rules_version": types["rules_version"],
+        "facts": types["facts"],
+        "legacy_types": types["legacy_types"],
         "main_type": types["main_type"],
         "secondary_tags": types["secondary_tags"],
         "classification_status": types["classification_status"],
         "evidence": types["evidence"],
+        "thresholds": types["thresholds"],
         "latest_exam_name": current_level.get("exam_name"),
         "latest_exam_key": current_level.get("exam_key"),
         "latest_exam_as_of": current_level.get("as_of"),
@@ -282,7 +291,8 @@ def _imbalance_for_anchor(
         subjects.append(
             {
                 "subject": subject,
-                "diff_pct_point": round((percentile - base) * 100, 2),
+                # 百分点定点值（与 B1 同一口径：70/50、60/40、50/30 恰差 20 判定一致）
+                "diff_pct_point": defs.pct_point_diff(percentile, base),
                 "consecutive_exams": consecutive,
             }
         )
@@ -372,119 +382,103 @@ def _item(index: int, text: str, based_on: List[str]) -> dict:
     return {"id": f"sug-{index}", "text": text, "based_on": based_on}
 
 
-def _generate_suggestions(features: dict, types: dict) -> List[dict]:
-    """由 B2 evidence 与 B1 特征值生成 1–3 条「值得关注事项」。
+def _int(value) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
-    触发器按优先级排列，截取前 3 条；全部未命中时给「保持观察」兜底条，
-    保证 1–3 条。措辞纪律：每条以「值得关注：」开头，只描述已观察到的
-    数据/规则命中并给观察性建议，绝不出现因果或提分保证表述（测试把守）。
-    based_on：优先引用命中的 B2 evidence 类型名，否则引用 B1 字段路径
-    （可追溯，不引入第二口径）。"""
+
+def _generate_suggestions(features: dict, types: dict) -> List[dict]:
+    """由 B2 事实与 B1 特征值生成 1–3 条「值得关注事项」。
+
+    A5 / #7：触发器读 ``types["facts"]``——一条下降事实只出一条建议，作业、
+    相对弱科、波动各自并列，不再因「综合风险」重复。按固定顺序截取前 3 条；
+    全部未命中时给观察性兜底条，保证 1–3 条。措辞纪律：每条以「值得关注：」
+    开头，只描述已观察到的事实并给观察性建议，绝不出现因果或提分保证表述
+    （测试把守）。based_on：优先引用兼容投影里的历史类型名，否则引用事实
+    标签（可追溯，不引入第二口径）。"""
     indicators = features["indicators"]
     trend = indicators.get("trend") or {}
-    stability = indicators.get("stability") or {}
-    imbalance = indicators.get("imbalance") or {}
-    homework = indicators.get("homework_behavior") or {}
     bands = (indicators.get("current_level") or {}).get("bands") or {}
-    evidence_types = [entry.get("type") for entry in (types.get("evidence") or [])]
+    facts = types.get("facts") or []
+    shown_types = [types.get("main_type"), *(types.get("secondary_tags") or [])]
     candidates: List[dict] = []
 
-    def ref(evidence_name: str, field_path: str) -> List[str]:
-        return [evidence_name] if evidence_name in evidence_types else [field_path]
+    def by(code: str) -> List[dict]:
+        return [fact for fact in facts if fact.get("code") == code]
 
-    def _int(value) -> Optional[int]:
-        if isinstance(value, bool) or value is None:
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
+    def any_of(codes) -> List[dict]:
+        return [fact for fact in facts if fact.get("code") in codes]
 
-    # 1) 趋势退步（方向=退步；对应 B2 持续/短期/临界下滑或综合风险）
-    if trend.get("direction_recent") == "退步":
+    def ref(legacy_name: str, fallback: str) -> List[str]:
+        return [legacy_name] if legacy_name in shown_types else [fallback]
+
+    # 1) 下降事实（持续或短期，只有一条）
+    declines = any_of(diagnosis_types.DECLINE_FACT_CODES)
+    if declines:
+        detail = declines[0]["detail"]
         last = trend.get("last_change") or {}
-        detail = "最近方向为退步"
         rank_change = _int(last.get("rank_change"))
-        if last.get("from") and last.get("to") and rank_change is not None:
+        if last.get("from") and last.get("to") and rank_change is not None and "名次变化" not in detail:
             detail += (
-                f"，最近一次 {last['from']}→{last['to']} 名次变化 {rank_change:+d} 名"
+                f"；最近一次 {last['from']}→{last['to']} 名次变化 {rank_change:+d} 名"
                 "（负值=名次提升）"
             )
-        evidence_name = next(
-            (
-                name
-                for name in ("持续下滑型", "短期下滑型", "临界下滑型", "综合风险型")
-                if name in evidence_types
-            ),
-            None,
+        legacy = next(
+            (name for name in ("持续下滑型", "短期下滑型") if name in shown_types), None
         )
         candidates.append(
             (
                 f"值得关注：最近几场考试主三门名次呈退步方向（{detail}）；"
                 "建议结合课堂表现与作业情况了解具体情况",
-                [evidence_name] if evidence_name else ["最近方向为退步"],
+                [legacy] if legacy else [declines[0]["label"]],
             )
         )
 
-    # 2) 作业风险（缺交计数/连缺天数达到 B2 同一阈值）
-    homework_parts: List[str] = []
-    missing_30d = _int(homework.get("missing_30d"))
-    streak_days = _int(homework.get("current_streak_days"))
-    if missing_30d is not None and missing_30d >= th.HOMEWORK_RISK_30D:
-        homework_parts.append(f"近 30 天缺交 {missing_30d} 次")
-    if streak_days is not None and streak_days >= th.HOMEWORK_RISK_STREAK_DAYS:
-        homework_parts.append(f"当前连缺 {streak_days} 天")
-    if homework_parts:
+    # 2) 作业事实（缺交计数/连缺天数达到 B2 同一阈值）：事实层各自并列，
+    #    建议层合并为一条，免得挤占 1–3 条的上限
+    homework_facts = by(diagnosis_types.FACT_HOMEWORK_MISSING) + by(diagnosis_types.FACT_HOMEWORK_STREAK)
+    if homework_facts:
         candidates.append(
             (
-                f"值得关注：作业{'、'.join(homework_parts)}"
+                f"值得关注：作业{'、'.join(fact['detail'] for fact in homework_facts)}"
                 "（近 7/30 天作业窗口数据）；建议关注近期的作业完成情况",
                 ref("作业风险型", "作业缺交/连缺"),
             )
         )
 
-    # 3) 严重偏科（imbalance.severe，B2 同一口径）
-    severe = imbalance.get("severe") or []
-    if severe:
-        consecutive = {
-            entry.get("subject"): entry.get("consecutive_exams")
-            for entry in (imbalance.get("subjects") or [])
-        }
-        detail = "、".join(
-            f"{subject}（连续 {consecutive[subject]} 场）"
-            if consecutive.get(subject) is not None
-            else subject
-            for subject in severe
-        )
+    # 3) 相对弱科（同科连续多场、两侧同为年级百分位）
+    weaknesses = by(diagnosis_types.FACT_RELATIVE_WEAKNESS)
+    if weaknesses:
+        detail = "；".join(fact["detail"] for fact in weaknesses)
         candidates.append(
             (
-                f"值得关注：{detail} 弱于总体水平"
-                "（偏科口径：单科百分位低于总体百分位）；建议关注对应学科的学习状态",
-                ref("明显偏科型", "严重偏科"),
+                f"值得关注：{detail}；建议关注对应学科的学习状态",
+                ref("明显偏科型", "相对偏弱"),
             )
         )
 
-    # 4) 高分段高波动
-    if bands.get("high_score") and stability.get("label") == "高波动":
-        value = stability.get("value")
-        range_note = f"（主三门百分位极差 {value}）" if value is not None else ""
-        high_upper = th.STABILITY_RANGE_LABELS[-1][0]
+    # 4) 方向反转（极差只描述跨度，只有反转证据才是波动）
+    volatile = by(diagnosis_types.FACT_VOLATILE)
+    if volatile:
         candidates.append(
             (
-                f"值得关注：最近一场处于高分段但成绩波动较大{range_note}"
-                f"（稳定性口径：主三门百分位极差 >{high_upper} 判定为高波动）；建议持续观察稳定性",
+                f"值得关注：{volatile[0]['detail']}；建议持续观察稳定性",
                 ref("高位波动型", "成绩稳定性"),
             )
         )
 
-    # 5) 临界段/薄弱段（学校段位口径）
-    if bands.get("critical") or bands.get("weak"):
-        band_label = "临界段" if bands.get("critical") else "薄弱段"
+    # 5) 位置（临界/薄弱是最近一场的位置，不是风险升级）
+    positions = by(diagnosis_types.FACT_POSITION_CRITICAL) + by(diagnosis_types.FACT_POSITION_WEAK)
+    if positions:
+        band_label = positions[0]["label"]
         candidates.append(
             (
-                f"值得关注：最近一场处于{band_label}"
-                "（学校段位口径）；建议保持关注",
-                ref("综合风险型", "学段位置（临界/薄弱）"),
+                f"值得关注：最近一场处于{band_label}（学校段位口径）；建议保持关注",
+                ["学段位置（临界/薄弱）"],
             )
         )
 
@@ -495,18 +489,18 @@ def _generate_suggestions(features: dict, types: dict) -> List[dict]:
         candidates.append(
             (
                 f"值得关注：有效考试数据不足 2 场（现有 {shown} 场），"
-                "类型判定仅供参考；建议待后续考试数据补全后再评估",
-                ref("数据不足", "有效考试场数"),
+                "趋势/稳定性/相对弱科不判；建议待后续考试数据补全后再评估",
+                ["有效考试场数"],
             )
         )
 
-    # 7) 兜底：无风险命中时给观察性条目（保证 1–3 条）
+    # 7) 兜底：无风险类事实时给观察性条目（保证 1–3 条）
     if not candidates:
         main_type = types.get("main_type")
         if main_type:
             candidates.append(
                 (
-                    f"值得关注：暂无触发风险类规则的项目（类型判定：{main_type}）；"
+                    f"值得关注：暂无退步、作业异常或波动类事实（兼容类型：{main_type}）；"
                     "建议保持常规观察节奏",
                     [main_type],
                 )
@@ -514,7 +508,7 @@ def _generate_suggestions(features: dict, types: dict) -> List[dict]:
         else:
             candidates.append(
                 (
-                    "值得关注：暂无触发类型与风险类规则的项目；建议保持常规观察节奏",
+                    "值得关注：暂无退步、作业异常或波动类事实；建议保持常规观察节奏",
                     ["classification_status"],
                 )
             )

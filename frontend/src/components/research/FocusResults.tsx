@@ -28,7 +28,7 @@ function StudentRow({student, outcome, mode, excluded = false}: {student: FocusS
     <TableCell className="min-w-[185px] align-top">
       <Link href={profileHref(student.person_id, undefined, mode)} className="font-semibold text-brand-700 hover:underline">{student.name ?? `学生 ${student.person_id}`}</Link>
       <p className="mt-1 max-w-[270px] text-xs leading-5 text-slate-500">{student.reason}</p>
-      {student.is_secondary && <p className="mt-1 text-xs text-sky-700">次标签入选 · 主类型：{student.main_type ?? '数据不足'}</p>}
+      {student.is_secondary && <p className="mt-1 text-xs text-sky-700">并列命中 · 该生兼容主类型：{student.main_type ?? '数据不足'}</p>}
       {student.improved_preserved && <span className="mt-1 inline-block rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">已改善 · 固定起点保留</span>}
     </TableCell>
     <TableCell className="min-w-[180px] align-top"><Performance student={student} side="from" outcome={outcome}/></TableCell>
@@ -72,7 +72,7 @@ export function FocusResults({outcome, mode = 'homeroom'}: {outcome: FocusOutcom
       ['入选学生', outcome.selected_n], ['可比学生', outcome.comparable_n], ['已改善（保留）', outcome.summary.improved_n], ['需要进一步核查', outcome.summary.needs_check_n], ['暂不可比', outcome.excluded_n],
     ].map(([label,value]) => <div key={String(label)} className="rounded-xl border border-slate-100 bg-white px-4 py-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-2xl font-semibold text-slate-800">{value}<span className="ml-1 text-xs font-normal text-slate-500">人</span></p></div>)}</div>
     <div className="text-xs leading-6 text-slate-500">
-      <p>{outcome.membership_basis === 'exam_anchor' ? `按 ${outcome.from_exam} 当时的主／次标签固定名单（已改善者仍保留）` : `按 ${outcome.as_of} 当前主／次标签选人，回看历史走势`} · 名单范围为当前在册学生</p>
+      <p>{outcome.membership_basis === 'exam_anchor' ? `按 ${outcome.from_exam} 当时的历史类型口径固定名单（任一命中即纳入，事实可并列；已改善者仍保留）` : `按 ${outcome.as_of} 当前历史类型口径选人，回看历史走势`} · 名单范围为当前在册学生</p>
       <p>{outcome.from_exam}（{outcome.from_exam_date ?? '日期不足'}）→ {outcome.to_exam}（{outcome.to_exam_date ?? '日期不足'}）</p>
       {outcome.threshold != null && <p>变化阈值：{outcome.threshold} {outcome.metric_unit === 'rank' ? '名' : outcome.metric_unit === 'percentile' ? '个百分点' : '分'}；小于阈值仍展示实际变化。{outcome.threshold_provisional ? '此阈值暂定，尚未用历史分布校准。' : ''}</p>}
       {outcome.metric === 'problem:imbalance' && <p>短板差距＝单科年级前百分位－本人主三门百分位；差距缩小时，还需核对单科是否退步。</p>}

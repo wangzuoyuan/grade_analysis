@@ -6,43 +6,40 @@
 
 **同源红线**：摘要全部从 B1 ``class_features`` + B2 ``classify_student``
 生成——本模块只做「读字段 + 排序 + 计数 + 装配」，绝不另算任何第二口径：
-- 类型/优先关注 = B2 ``classify_student(B1 单生 features)`` 的判定结果
-  （与 B4 班级路径同法：``classify_student(row["features"])``）；
+- 优先关注 = B2 ``classify_student(B1 单生 features)`` 输出的事实（与
+  单生 types 端点、B4 班级路径同法：``classify_student(row["features"])``）；
 - 趋势/结构/作业计数 = B1 features 输出字段的直接聚合（direction_recent、
   bands、homework_behavior.missing_30d、teacher_attention.open_follow_ups）；
-- 作业风险人数 = B2 判定命中「作业风险型」（主类型或次标签，含
-  insufficient_data 下仍如实输出的次标签）的人数，阈值决策在 B2，本模块
-  不重写阈值判断；
+- 作业异常人数 = B2 判出作业事实（近 30 天缺交 / 当前连缺达到阈值）的人数，
+  阈值决策在 B2，本模块不重写阈值判断；
 - 待办 follow_ups 只读既有 ``ws_student_note`` 的 follow_up/follow_up_done/
   review_date/date 字段（**不依赖 C4 其余新列**）：open_n = Σ B1 每生
   teacher_attention.open_follow_ups；due_this_week = 未关闭跟进中
   「计划复查日（review_date，缺省回落档案日期）」落在「本周」的条数。
   「本周」沿用项目既有约定（analysis.py weekly-focus：today-6 天起、含当日，
   P1 §0.7 自然日回溯窗口）。
-- 作业统计豁免（ADR-023，与作业预警同一名单）：豁免学生的**作业类信号**
+- 作业统计豁免（ADR-023，与作业预警同一名单）：豁免学生的**作业类事实**
   被抑制（不以缺交/连缺理由进优先关注、不计入作业摘要 risk_n /
-  missing_30d_total）；考试类关注（持续下滑等）不受影响；个人档案与
+  missing_30d_total）；考试类事实（持续下降等）不受影响；个人档案与
   相关性分析保留完整数据的既有规则不受影响。豁免人数在
   sections.homework.stats_excluded_n 如实展示。
 
-排序（契约 §3 冻结）：综合风险型 > 持续下滑型 > 临界下滑型 > 作业风险
-（次标签）> 短期下滑型；同级按 evidence 数多者在前、再按最近一次主三门
-名次变化幅度 |rank_change| 大者在前（无变化按 0），最后 person_id 兜底。
+优先关注（A5 / #7 改造）：理由 = 事实句——一条下降事实（持续或短期）与
+作业事实并列；位置、跨度、相对弱科不是优先关注理由（仅凭单次位置或极差
+不升级）。**不再按类型优先级排序**（旧「综合风险 > 持续下滑 > 临界下滑 >
+作业风险 > 短期下滑」与自动综合风险升级已取消），只按可查证证据排序：
+理由条数多者在前，再按最近一次主三门名次变化幅度 |rank_change| 大者在前
+（无变化按 0），最后 person_id 兜底。
 
-理由（reasons）可追溯：类型名 + 由 B1 输出字段拼装的人读短句；作业细节
-（缺交次数/连缺天数）只在 B2 判定命中作业风险时输出，阈值常量 import 自
-共享 ``thresholds`` 模块（不自带副本），数字来自 B1 features 输出。
-
-输出（契约 §3 冻结形状 + 1 个追加键）：``calc_version="p2-v1"``、``as_of``、
-``priority_persons``（每条 person_id/reasons/evidence_ref，另追加 ``name``
-供前端「姓名+理由+直达学生页」展示——来自 B1 class_features 的同源名单，
-契约形状的追加键，不删不改任何既有键）、``sections``（trend_changes /
-structure / homework / follow_ups）。
+输出：``calc_version="p2-v1"``、``as_of``、``rules_version`` / ``thresholds``
+（当前规则版本与阈值快照，供回看与反馈）、``priority_persons``（每条
+person_id/name/reasons/fact_codes/evidence_ref）、``class_types``、
+``sections``（trend_changes / structure / homework / follow_ups）。
 
 缺失纪律：零数据/数据不足的学生不进优先关注（无理由不编造）；教学域无
 总分/名次 → 结构计数如实为 0；任何计数都是「如实统计 B1 输出」，缺输入
 按缺失（不计入对应桶），绝不转 0 冒充有数据——计数类字段本身非 0 即有据。
-本模块输出不构成因果判断，也不预测成绩（作业风险=已观察异常的描述）。
+本模块输出不构成因果判断，也不预测成绩（作业事实=已观察异常的描述）。
 """
 
 import hashlib
@@ -53,11 +50,13 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.analysis.config import get_band_config
 from app.api import _queries as q
 from app.core.context import WorkspaceContext, today_in_timezone
 from app.core.errors import InvalidScopeParam, ResourceOutOfScope
 from app.db.workspace_models import WsAttentionQueueAction, WsStudentNote
 from app.diagnosis import thresholds as th
+from app.diagnosis import types as diagnosis_types
 from app.diagnosis.features import class_features
 from app.diagnosis.interventions import query_follow_ups
 from app.diagnosis.types import classify_student
@@ -68,15 +67,8 @@ QUEUE_CALC_VERSION = "b3-queue-v1"
 QUEUE_ACTION_TYPES = ("manual_add", "defer", "verify", "praise", "clear")
 PRAISE_TYPES = ("持续进步型", "临界上升型", "稳定优秀型")
 
-# 优先关注排序（契约 §3）：值越小越靠前；作业风险型按契约括注以次标签身份
-# 参与（B2 insufficient_data 下也如实输出的那个次标签）。
-PRIORITY_TYPE_ORDER = {
-    "综合风险型": 0,   # B2 TYPE_COMPOSITE_RISK
-    "持续下滑型": 1,   # B2 TYPE_CONTINUOUS_DECLINE
-    "临界下滑型": 2,   # B2 TYPE_CRITICAL_DECLINE
-    "作业风险型": 3,   # B2 TYPE_HOMEWORK_RISK（次标签）
-    "短期下滑型": 4,   # B2 TYPE_SHORT_TERM_DECLINE
-}
+# 优先关注的理由 = 下降事实（持续/短期）+ 作业事实；位置/跨度/相对弱科只是事实，不是优先理由
+PRIORITY_FACT_CODES = tuple(diagnosis_types.DECLINE_FACT_CODES + diagnosis_types.HOMEWORK_FACT_CODES)
 
 # 「本周」窗口（天）：沿用 analysis.py weekly-focus 的既有约定
 # （week_start = today - timedelta(days=6)，自然日回溯、含当日，§0.7）。
@@ -139,45 +131,16 @@ def _as_context(scope) -> WorkspaceContext:
     )
 
 
-# ────────────────────────── 优先关注（排序 + 理由） ──────────────────────────
+# ────────────────────────── 优先关注（事实并列 + 证据排序） ──────────────────────────
 
 
-def _qualifying_ranks(types: dict) -> List[int]:
-    """该生命中的优先关注类型等级（去重升序）；空 = 不进优先关注。"""
-    ranks = set()
-    main_type = types.get("main_type")
-    if main_type in PRIORITY_TYPE_ORDER:
-        ranks.add(PRIORITY_TYPE_ORDER[main_type])
-    for tag in types.get("secondary_tags") or []:
-        if tag in PRIORITY_TYPE_ORDER:
-            ranks.add(PRIORITY_TYPE_ORDER[tag])
-    return sorted(ranks)
-
-
-def _homework_reason_parts(features: dict) -> List[str]:
-    """作业风险的人读细节（契约示例：「连续缺交 3 天」）。
-
-    只在 B2 已判定命中作业风险时被调用：哪些条件命中沿用共享阈值常量
-    （thresholds.py，不自带副本），数字直接读 B1 features 输出；字段缺失
-    → 不输出该句（绝不按 0 编造）。"""
-    homework = ((features.get("indicators") or {}).get("homework_behavior")) or {}
-    parts: List[str] = []
-    missing_30d = homework.get("missing_30d")
-    if missing_30d is not None and int(missing_30d) >= th.HOMEWORK_RISK_30D:
-        parts.append(f"近 30 天缺交 {int(missing_30d)} 次")
-    streak_days = homework.get("current_streak_days")
-    if streak_days is not None and int(streak_days) >= th.HOMEWORK_RISK_STREAK_DAYS:
-        parts.append(f"连续缺交 {int(streak_days)} 天")
-    return parts
-
-
-def _decline_reason(features: dict) -> Optional[str]:
-    """持续下滑的连击细节（数字来自 B1 trend 输出）。"""
-    streak = ((features.get("indicators") or {}).get("trend") or {}).get("streak") or {}
-    count = streak.get("count")
-    if count is None:
-        return None
-    return f"连续退步 {int(count)} 次"
+def _priority_facts(types: dict) -> List[dict]:
+    """B2 判定里构成优先关注理由的事实：下降事实与作业事实（位置/跨度/
+    相对弱科不在此列——仅凭单次位置或极差不升级为优先关注）。"""
+    return [
+        fact for fact in (types.get("facts") or [])
+        if fact.get("code") in PRIORITY_FACT_CODES
+    ]
 
 
 def _recent_rank_magnitude(features: dict) -> int:
@@ -194,12 +157,13 @@ def _recent_rank_magnitude(features: dict) -> int:
 
 
 def _priority_persons(cls: dict, excluded_ids: set) -> List[dict]:
-    """从 B1 class_features 每生行 + B2 classify 结果装配优先关注列表
-    （排序：综合风险 > 持续下滑 > 临界下滑 > 作业风险（次标签）> 短期下滑；
-    同级 evidence 数多者在前、再按最近变化幅度）。
+    """从 B1 class_features 每生行 + B2 classify 结果装配优先关注列表。
 
-    作业统计豁免学生（ADR-023，与作业预警同一名单）：作业类信号被抑制
-    （不再以缺交/连缺理由进关注清单）；考试类关注（持续下滑等）保留。"""
+    理由 = 事实句（一条下降事实 + 作业事实并列，不带类型标签）。排序不按
+    类型优先级：理由条数多者在前、再按最近变化幅度、person_id 兜底。
+
+    作业统计豁免学生（ADR-023，与作业预警同一名单）：作业类事实被抑制
+    （不再以缺交/连缺理由进关注清单）；考试类事实（持续下降等）保留。"""
     entries = []
     for row in cls.get("students") or []:
         features = row.get("features")
@@ -207,42 +171,25 @@ def _priority_persons(cls: dict, excluded_ids: set) -> List[dict]:
             continue  # 无 features 的行不编造（缺失纪律）
         if row.get("person_id") in excluded_ids:
             features = _homework_suppressed_features(features)
-        types = classify_student(features)
-        ranks = _qualifying_ranks(types)
-        if not ranks:
+        facts = _priority_facts(classify_student(features))
+        if not facts:
             continue  # 无优先关注理由 → 不进列表（不凑数）
-        hit_types = {types.get("main_type"), *(types.get("secondary_tags") or [])}
-        reasons: List[str] = []
-        # 类型理由：按优先级从高到低列命中类型；作业风险型以具体细节呈现
-        # （契约示例 reasons=["综合风险型", "连续缺交 3 天"]）
-        for rank in ranks:
-            type_name = next(
-                (name for name, r in PRIORITY_TYPE_ORDER.items() if r == rank), None
-            )
-            if type_name is not None and type_name != "作业风险型":
-                reasons.append(type_name)
-        if "作业风险型" in hit_types:
-            reasons.extend(_homework_reason_parts(features))
-        if "持续下滑型" in hit_types:
-            decline = _decline_reason(features)
-            if decline:
-                reasons.append(decline)
         sort_key = (
-            ranks[0],
-            -len(types.get("evidence") or []),
+            -len(facts),
             -_recent_rank_magnitude(features),
             row.get("person_id") or 0,
         )
-        entries.append((sort_key, row, features, reasons))
+        entries.append((sort_key, row, facts))
     entries.sort(key=lambda item: item[0])
     return [
         {
             "person_id": row.get("person_id"),
             "name": row.get("name"),  # 追加键（B1 class_features 同源名单）
-            "reasons": reasons,
+            "reasons": [fact["detail"] for fact in facts],
+            "fact_codes": [fact["code"] for fact in facts],
             "evidence_ref": {"types": True, "features": True},  # 详情走既有端点
         }
-        for _key, row, _features, reasons in entries
+        for _key, row, facts in entries
     ]
 
 
@@ -296,11 +243,11 @@ def _structure(cls: dict, teaching: bool = False) -> dict:
 
 
 def _homework(cls: dict, excluded_ids: set) -> dict:
-    """作业摘要：risk_n = B2 判定命中「作业风险型」（主/次标签）的人数；
-    missing_30d_total = Σ B1 homework_behavior.missing_30d（无作业记录=0，
-    B1 对无批次学生如实输出 0，不进分母纪律此处不适用——这是计数直加）。
-    作业统计豁免学生（ADR-023）两处计数均不计入（与作业预警同一名单），
-    stats_excluded_n 如实展示豁免人数。"""
+    """作业摘要：risk_n = B2 判出作业事实（近 30 天缺交或当前连缺达到阈值）
+    的人数；missing_30d_total = Σ B1 homework_behavior.missing_30d（无作业
+    记录=0，B1 对无批次学生如实输出 0，不进分母纪律此处不适用——这是计数
+    直加）。作业统计豁免学生（ADR-023）两处计数均不计入（与作业预警同一
+    名单），stats_excluded_n 如实展示豁免人数。"""
     risk_n = 0
     missing_total = 0
     for row in cls.get("students") or []:
@@ -309,11 +256,10 @@ def _homework(cls: dict, excluded_ids: set) -> dict:
             continue
         if row.get("person_id") in excluded_ids:
             continue
-        types = classify_student(features)
-        hit = types.get("main_type") == "作业风险型" or "作业风险型" in (
-            types.get("secondary_tags") or []
-        )
-        if hit:
+        if any(
+            fact.get("code") in diagnosis_types.HOMEWORK_FACT_CODES
+            for fact in classify_student(features).get("facts") or []
+        ):
             risk_n += 1
         missing_30d = (((features.get("indicators") or {}).get("homework_behavior")) or {}).get(
             "missing_30d"
@@ -661,16 +607,16 @@ def attention_queue(
                 _homework_suppressed_features(features) if suppressed else features
             )
             types = classify_student(effective_features)
-            ranks = _qualifying_ranks(types)
-            hit_types = {types.get("main_type"), *(types.get("secondary_tags") or [])}
+            priority_facts = _priority_facts(types)
+            hit_types = {types.get("main_type"), *(types.get("secondary_tags") or []), *(types.get("legacy_types") or [])}
             trend_dir = (((effective_features.get("indicators") or {}).get("trend")) or {}).get(
                 "direction_recent"
             )
             has_praise = (
                 any(t in PRAISE_TYPES for t in hit_types)
-                or (trend_dir == "进步" and not ranks)
+                or (trend_dir == "进步" and not priority_facts)
             )
-            has_risk = bool(ranks)
+            has_risk = bool(priority_facts)
             if not (has_risk or has_praise or pid in records_by_person or pid in actions_by_person):
                 continue
             entry = ensure_person(pid, row.get("name"))
@@ -680,34 +626,15 @@ def attention_queue(
             )
             if has_risk:
                 entry["system_check"] = True
-                for rank in ranks:
-                    type_name = next(
-                        (n for n, r in PRIORITY_TYPE_ORDER.items() if r == rank), None
-                    )
-                    if type_name and type_name != "作业风险型":
-                        detail = type_name
-                        if type_name == "持续下滑型":
-                            decline = _decline_reason(effective_features)
-                            if decline:
-                                detail = f"{type_name}（{decline}）"
-                        entry["sources"].append(
-                            {
-                                "kind": "score_decline",
-                                "origin": "system",
-                                "label": type_name,
-                                "detail": detail,
-                                "record_id": None,
-                                "bucket": "new_check",
-                            }
-                        )
-                if "作业风险型" in hit_types:
-                    hw_parts = _homework_reason_parts(effective_features)
+                for fact in priority_facts:
+                    f_code = fact.get("code") or ""
+                    is_hw = f_code.startswith("homework_")
                     entry["sources"].append(
                         {
-                            "kind": "homework_risk",
+                            "kind": "homework_risk" if is_hw else "score_decline",
                             "origin": "system",
-                            "label": "作业异常",
-                            "detail": "；".join(hw_parts) if hw_parts else "作业风险型",
+                            "label": "作业异常" if is_hw else (fact.get("label") or "成绩下降"),
+                            "detail": fact.get("detail") or fact.get("label") or f_code,
                             "record_id": None,
                             "bucket": "new_check",
                         }
@@ -935,7 +862,7 @@ def attention_queue(
             ),
             None,
         )
-        verify_act = next((a for a in acts if a.action_type == "verify"), None)
+        verify_acts = [a for a in acts if a.action_type == "verify"]
         manual_act = next((a for a in acts if a.action_type == "manual_add"), None)
         praise_acts = [a for a in acts if a.action_type == "praise"]
 
@@ -983,18 +910,18 @@ def attention_queue(
         if due_pending_recs:
             buckets.append("due_pending")
 
-        # 核实（verify）仅抑制当时已核实的那组证据（evidence_key 精确匹配）；
-        # 若成绩/作业变化导致 evidence_key 改变，新异常自动重新进入 new_check。
-        verify_matches_current = (
-            verify_act is not None
-            and (
-                (not entry["system_check"])
-                or (
-                    bool(verify_act.evidence_key)
-                    and verify_act.evidence_key == entry["evidence_key"]
-                )
-            )
+        # 核实（verify）按证据键保留历史记录，仅抑制与当前 evidence_key 精确匹配的证据；
+        # 核实第二次异常不会撤销第一次核实，回看旧异常仍保持已核实，新异常自动重新入列。
+        matched_verify = next(
+            (
+                a
+                for a in verify_acts
+                if (not entry["system_check"])
+                or (bool(a.evidence_key) and a.evidence_key == entry["evidence_key"])
+            ),
+            None,
         )
+        verify_matches_current = matched_verify is not None
         suppressed_new_check = defer_act is not None or (
             verify_matches_current and manual_act is None
         )
@@ -1064,12 +991,12 @@ def attention_queue(
                 "reason": defer_act.reason,
                 "updated_at": defer_act.updated_at.isoformat() if defer_act.updated_at else None,
             }
-        elif verify_matches_current:
+        elif matched_verify is not None:
             manual_queue_state = {
                 "state": "verified",
                 "defer_until": None,
-                "reason": verify_act.reason,
-                "updated_at": verify_act.updated_at.isoformat() if verify_act.updated_at else None,
+                "reason": matched_verify.reason,
+                "updated_at": matched_verify.updated_at.isoformat() if matched_verify.updated_at else None,
             }
         elif manual_act is not None:
             manual_queue_state = {
@@ -1264,24 +1191,34 @@ def apply_queue_action(
             parsed_defer = as_of + timedelta(days=7)
 
     # Mutually exclusive queue state transitions:
-    # - manual_add clears prior manual_add/defer/verify so the student enters new_check immediately
-    # - verify clears prior defer/verify AND current manual_add (verifying ends the manual add)
-    # - defer clears prior defer/verify
+    # - manual_add clears prior manual_add/defer so the student enters new_check immediately
+    # - verify clears current manual_add/defer, and only deduplicates an existing verify for the
+    #   SAME evidence_key (preserving historical verify records for other evidence_keys!)
+    # - defer clears prior defer
+    clean_ev_key = (evidence_key or "").strip() or None
     if action_type == "manual_add":
         for row in base_q.filter(
-            WsAttentionQueueAction.action_type.in_(("manual_add", "defer", "verify"))
+            WsAttentionQueueAction.action_type.in_(("manual_add", "defer"))
         ).all():
             row.active = 0
             row.updated_at = datetime.utcnow()
     elif action_type == "verify":
         for row in base_q.filter(
-            WsAttentionQueueAction.action_type.in_(("manual_add", "defer", "verify"))
+            WsAttentionQueueAction.action_type.in_(("manual_add", "defer"))
         ).all():
+            row.active = 0
+            row.updated_at = datetime.utcnow()
+        dup_verify_q = base_q.filter(WsAttentionQueueAction.action_type == "verify")
+        if clean_ev_key is not None:
+            dup_verify_q = dup_verify_q.filter(WsAttentionQueueAction.evidence_key == clean_ev_key)
+        else:
+            dup_verify_q = dup_verify_q.filter(WsAttentionQueueAction.evidence_key.is_(None))
+        for row in dup_verify_q.all():
             row.active = 0
             row.updated_at = datetime.utcnow()
     elif action_type == "defer":
         for row in base_q.filter(
-            WsAttentionQueueAction.action_type.in_(("defer", "verify"))
+            WsAttentionQueueAction.action_type == "defer"
         ).all():
             row.active = 0
             row.updated_at = datetime.utcnow()
@@ -1349,11 +1286,16 @@ def action_summary(db: Session, scope, academic_year_id: int) -> dict:
     teaching = ctx.data_domain == "teaching" or ctx.mode == "teaching"
     as_of = ctx.as_of
     unified = query_follow_ups(db, ctx, as_of=as_of)
+    band_config = get_band_config(db)
     return {
         "calc_version": CALC_VERSION,
         "as_of": as_of.isoformat() if isinstance(as_of, date) else as_of,
+        # A5 / #7：规则版本与阈值随输出（供回看与反馈）
+        "rules_version": diagnosis_types.RULES_VERSION,
+        "thresholds": th.rule_thresholds(band_config, th.get_trend_thresholds(db)),
         "priority_persons": _priority_persons(cls, excluded_ids),
-        # 首页类型分布复用本次 B1 结果；保持 B2 原始判定，与单生类型端点同源。
+        # 首页类型分布复用本次 B1 结果；保持 B2 原始判定（事实 + 兼容投影），
+        # 与单生类型端点、AI 工具同参同果。
         "class_types": [
             {"person_id": row["person_id"], "types": classify_student(row["features"])}
             for row in cls["students"]

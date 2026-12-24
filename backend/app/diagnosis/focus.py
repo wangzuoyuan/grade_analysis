@@ -20,7 +20,7 @@ from app.diagnosis.features import (
 )
 from app.diagnosis.research import (
     _check_year, _metric_options, _metric_change_of, _intervention_notes,
-    LIMITATIONS_RETROSPECTIVE,
+    LIMITATIONS_RETROSPECTIVE, rules_version_combined,
 )
 from app.diagnosis.interventions import (
     query_follow_ups,
@@ -28,7 +28,7 @@ from app.diagnosis.interventions import (
     target_items,
 )
 from app.diagnosis.review import metric_meta_or_422, unit_of_metric, metric_points, review_contrast
-from app.diagnosis.types import classify_student
+from app.diagnosis.types import LEGACY_TYPE_FACT_CODES, classify_student
 
 CALC_VERSION = "p3-focus-v1"
 # 仅用于本页变化展示；不修改诊断类型。百分点/等级分阈值为待校准的暂定值。
@@ -39,6 +39,8 @@ def _display_thresholds(db):
     return {**DISPLAY_THRESHOLDS, "rank": th.get_trend_thresholds(db)["direction_rank_change"]}
 
 
+# 11 个历史类型名（A5 / #7 起只作兼容筛选口径）：事实引擎按 legacy_types 映射，
+# 选人不再依赖「唯一主类型」；综合风险型保留为筛选（≥2 个风险维度），不作为标签。
 PROBLEMS = ("明显偏科型", "持续下滑型", "短期下滑型", "临界下滑型", "稳定临界型", "临界上升型", "作业风险型", "综合风险型", "持续进步型", "稳定优秀型", "高位波动型")
 TEACHING_PROBLEMS = ("持续下滑", "明显下滑", "作业风险型", "持续需要支持")
 
@@ -150,6 +152,31 @@ def _teaching_rows_at_anchor(
     return result, True
 
 
+LEGACY_TYPE_LABELS = {
+    "明显偏科型": "相对偏弱", "持续下滑型": "持续下降", "短期下滑型": "短期下降",
+    "临界下滑型": "临界段 + 下降", "稳定临界型": "临界段 + 稳定", "临界上升型": "临界段 + 进步",
+    "作业风险型": "作业异常", "综合风险型": "多项风险（历史口径）", "持续进步型": "持续进步",
+    "稳定优秀型": "高分段 + 稳定", "高位波动型": "高分段 + 波动",
+}
+COMPOSITE_FACE_CODES = (
+    ("short_term_decline", "sustained_decline"), ("position_weak",),
+    ("relative_weakness",), ("homework_missing_30d", "homework_streak"),
+)
+
+
+def _problem_evidence(typed: dict, problem: str) -> str:
+    """历史类型名对应的可查证依据：支撑它的事实句（不是类型标签本身）。"""
+    facts = typed.get("facts") or []
+    if problem == "综合风险型":
+        hit = [fact for fact in facts if any(fact["code"] in group for group in COMPOSITE_FACE_CODES)]
+        return "；".join(fact["detail"] for fact in hit) or problem
+    codes = LEGACY_TYPE_FACT_CODES.get(problem, ())
+    details = [fact["detail"] for fact in facts if fact["code"] in codes]
+    if details:
+        return "；".join(details)
+    return next((item["basis"] for item in typed.get("evidence") or [] if item["type"] == problem), problem)
+
+
 def _rows(cls, problem, suppressed):
     result = []
     for row in cls.get("students", []):
@@ -157,10 +184,10 @@ def _rows(cls, problem, suppressed):
         if problem == "作业风险型" and row["person_id"] in suppressed:
             continue
         typed = classify_student(features)
-        if problem not in {typed.get("main_type"), *(typed.get("secondary_tags") or [])}:
+        # 历史类型兼容筛选：该生的任一历史类型命中即入选
+        if problem not in (typed.get("legacy_types") or []):
             continue
-        evidence = next((e["basis"] for e in typed["evidence"] if e["type"] == problem), problem)
-        result.append({**row, "reason": evidence, "main_type": typed.get("main_type"), "is_secondary": typed.get("main_type") != problem})
+        result.append({**row, "reason": _problem_evidence(typed, problem), "main_type": typed.get("main_type"), "is_secondary": problem != typed.get("main_type")})
     return result
 
 
@@ -225,18 +252,23 @@ def focus_cohorts(db, ctx):
             "display_thresholds": _display_thresholds(db),
             "limitations": [LIMITATIONS_RETROSPECTIVE],
         }
-    anchored = class_features_at_anchors(db, ctx, ctx.academic_year_id, [e["exam_name"] for e in exams])
+    anchor_keys = [e.get("exam_key") or e["exam_name"] for e in exams]
+    anchored = class_features_at_anchors(db, ctx, ctx.academic_year_id, anchor_keys)
     current = anchored[None]  # 多锚点读取已包含当前桶，无须再次查询整班事实
-    for basis, anchor, cls in [("current_time_point", None, current)] + [
-        ("exam_anchor", e["exam_name"], anchored[e["exam_name"]]) for e in exams
-        if (anchored[e["exam_name"]].get("anchor") or {}).get("date_resolved")
+    for basis, entry, cls in [("current_time_point", None, current)] + [
+        ("exam_anchor", e, anchored[e.get("exam_key") or e["exam_name"]]) for e in exams
+        if (anchored[e.get("exam_key") or e["exam_name"]].get("anchor") or {}).get("date_resolved")
     ]:
+        ekey = _summary_group_key(entry) if entry is not None else None
+        ename = entry["exam_name"] if entry is not None else None
         for problem in PROBLEMS:
             members = _rows(cls, problem, suppressed)
             # 保留零人数供切换时说明，避免老师不知道该问题能否筛选。
             cohorts.append({
-                "cohort": f"focus:{problem}@{anchor}" if anchor else f"current-focus:{problem}",
-                "kind": "focus", "type_name": problem, "exam_name": anchor,
+                "cohort": f"focus:{problem}@{ekey}" if ekey else f"current-focus:{problem}",
+                "kind": "focus", "type_name": problem, "exam_name": ename, "exam_key": ekey,
+                # 历史类型名对应的事实口径名称（展示用；筛选仍用 type_name）
+                "type_label": LEGACY_TYPE_LABELS.get(problem, problem),
                 "membership_basis": basis, "student_count": len(members),
                 "person_ids": [r["person_id"] for r in members],
             })
@@ -246,8 +278,13 @@ def focus_cohorts(db, ctx):
             # exam_key==exam_name），前端切换/回看传 key 或唯一名均可
             "exams": [{"exam_name": e["exam_name"], "exam_key": _summary_group_key(e),
                        "exam_date": e["exam_date"],
-                       "historical_available": bool((anchored[e["exam_name"]].get("anchor") or {}).get("date_resolved"))} for e in exams],
+                       "historical_available": bool((anchored[e.get("exam_key") or e["exam_name"]].get("anchor") or {}).get("date_resolved"))} for e in exams],
             "cohorts": cohorts, "metric_options": _metric_options(db, ctx),
+            # A5 / #7：规则版本随输出（选人按事实规则 + 历史类型兼容口径）
+            "rules_version": rules_version_combined(),
+            "rules_version_detail": {
+                "features": th.CALC_VERSION, "facts": th.RULES_VERSION, "focus": CALC_VERSION,
+            },
             "display_thresholds": _display_thresholds(db), "limitations": [LIMITATIONS_RETROSPECTIVE]}
 
 
@@ -506,6 +543,10 @@ def focus_outcome(db, ctx, cohort, from_exam, to_exam, metric):
             "students": students, "excluded_students": excluded,
             "summary": {"improved_n": sum(r["direction"] in ("进步", "短板有所改善") for r in students),
                         "needs_check_n": sum(any(w in r["direction"] for w in ("退步", "扩大", "需核查", "仍需", "部分", "覆盖")) for r in students)},
+            "rules_version": rules_version_combined(),
+            "rules_version_detail": {
+                "features": th.CALC_VERSION, "facts": th.RULES_VERSION, "focus": CALC_VERSION,
+            },
             "limitations": [LIMITATIONS_RETROSPECTIVE, "名单来自当前名册；历史转出学生不属于本次类型回看。"]}
 
 

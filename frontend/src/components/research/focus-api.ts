@@ -11,11 +11,17 @@ import type {
 } from '@/lib/api-v1'
 export interface FocusCohort {
   cohort: string; kind: 'focus'; type_name: string; exam_name: string | null; exam_key?: string | null
+  /** A5 / #7：历史类型名对应的事实口径名称（展示用；筛选仍用 type_name） */
+  type_label?: string
   membership_basis: 'exam_anchor' | 'current_time_point'; student_count: number; person_ids: number[]
 }
 export interface FocusCohorts {
   calc_version: string; mode?: WorkspaceMode; default_membership_basis?: 'exam_anchor' | 'current_time_point'
   as_of: string; academic_year_id: number
+  /** A5 / #7：规则版本（组合标注 + 分层明细，facts=事实规则版本）与历史类型兼容口径说明 */
+  rules_version?: string
+  rules_version_detail?: {features?: string; facts?: string; focus?: string; research?: string; review?: string; changes?: string}
+  type_cohort_note?: string
   exams: Array<{ exam_name: string; exam_key?: string; exam_date: string | null; historical_available: boolean }>
   cohorts: FocusCohort[]; metric_options: Array<{value: string; label: string; kind: string}>
   limitations: string[]
@@ -36,6 +42,9 @@ export interface FocusStudent {
 interface HomeworkSide {start: string; end: string; missing: number; streak_days: number; valid_batches: number; legacy_batches: number; subjects: string[]}
 export interface FocusOutcome {
   calc_version: string; mode?: WorkspaceMode; as_of: string; cohort: string; problem: string; membership_basis: string
+  /** A5 / #7：规则版本（组合标注 + 分层明细，facts=事实规则版本） */
+  rules_version?: string
+  rules_version_detail?: {features?: string; facts?: string; focus?: string; changes?: string; review?: string; research?: string}
   from_exam: string; to_exam: string; from_exam_date: string | null; to_exam_date: string | null
   fixed_headers?: { from_label: string; to_label: string }
   metric: string; metric_unit: string; threshold: number | null; threshold_provisional: boolean

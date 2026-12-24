@@ -667,6 +667,30 @@ def _fact_query(db: Session, data_domain: str, ctx: WorkspaceContext,
         query = query.filter(ScoreFact.subject == subject)
     if exam_name:
         query = filter_exam(query, db, ScoreFact, exam_name)
+    term_id = getattr(ctx, "term_id", None)
+    if term_id is not None:
+        from sqlalchemy import and_, or_
+        from app.db.workspace_models import Term
+
+        term = db.get(Term, term_id)
+        if term is not None and term.academic_year_id == ctx.academic_year_id:
+            start_ym = term.start_date.strftime("%Y-%m")
+            end_ym = term.end_date.strftime("%Y-%m")
+            query = query.filter(
+                or_(
+                    and_(
+                        ScoreFact.exam_date.is_not(None),
+                        ScoreFact.exam_date >= term.start_date,
+                        ScoreFact.exam_date <= term.end_date,
+                    ),
+                    and_(
+                        ScoreFact.exam_date.is_(None),
+                        ScoreFact.source_exam_date.is_not(None),
+                        ScoreFact.source_exam_date >= start_ym,
+                        ScoreFact.source_exam_date <= end_ym,
+                    ),
+                )
+            )
     return query
 
 

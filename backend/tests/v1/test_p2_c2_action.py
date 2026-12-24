@@ -1,8 +1,9 @@
 """P2-C2 教师行动首页测试（契约 docs/diagnosis-roadmap/p2-contracts.md §3/§6）。
 
 在 tests/v1/conftest.py 合成样本（v1_seed）之上 ORM 直种行动首页场景：
-- 排序（契约 §3 冻结）：综合风险 > 持续下滑 > 临界下滑 > 作业风险（次标签）
-  > 短期下滑；同级按 evidence 数、再按最近名次变化幅度 |rank_change|；
+- 排序（A5 / #7 改造，取代旧的类型优先级排序）：按可查证证据——理由条数
+  多者在前，再按最近名次变化幅度 |rank_change|；理由是事实句（一条下降
+  事实 + 作业事实并列），不出现类型标签与「综合风险型」；
 - 摘要同源：priority/types/sections 全部由 B1 class_features + B2
   classify_student 派生（与单生 features/types 端点逐字段一致），本模块
   断言理由中的数字 = B1 端点输出值（不另算第二口径）；
@@ -217,44 +218,61 @@ def _get(client, path, **params):
 
 
 def test_action_summary_shape_and_priority_order(client, p2c2_seed):
-    """契约 §3 冻结形状 + 排序：综合风险 > 持续下滑 > 临界下滑 > 作业风险
-    （次标签，同级按 |rank_change| 大者在前）> 短期下滑。"""
+    """契约 §3 形状 + A5 / #7 排序：不再按类型优先级（综合风险 > … 已取消），
+    改按可查证证据——理由条数多者在前、再按最近变化幅度、person_id 兜底。
+    理由是事实句：一条下降事实 + 作业事实并列。"""
     s = p2c2_seed.seed
     resp = _get(client, "/homeroom/diagnosis/action-summary", academic_year_id=s.ay_id)
     assert resp.status_code == 200, resp.text
     body = resp.json()
 
-    assert set(body) == {"calc_version", "as_of", "priority_persons", "class_types", "sections"}
+    assert set(body) == {"calc_version", "as_of", "rules_version", "thresholds",
+                         "priority_persons", "class_types", "sections"}
     assert body["calc_version"] == "p2-v1"
+    assert body["rules_version"] == "facts-v1"
+    assert body["thresholds"]["trend_streak_rank_change"] == 20  # 本模块配置的自定义连击阈值
     assert body["as_of"] == p2c2_seed.today.isoformat()
     assert set(body["sections"]) == {"trend_changes", "structure", "homework", "follow_ups"}
 
     persons = body["priority_persons"]
-    # 秦庚(综合) > 秦恒(持续) > 秦辛(临界) > 秦午(作业, 幅度30) > 秦未(作业, 幅度0)
+    # 秦庚(下降+作业×2, 幅度40) > 秦午(下降+作业×2, 30) > 秦未(作业×2, 0)
+    # > 秦恒(持续下降, 60) > 秦辛(短期下降, 50)
     assert [p["person_id"] for p in persons] == [
-        p2c2_seed.geng_id, p2c2_seed.heng_id, p2c2_seed.xin_id,
-        p2c2_seed.wu_id, p2c2_seed.wei_id,
+        p2c2_seed.geng_id, p2c2_seed.wu_id, p2c2_seed.wei_id,
+        p2c2_seed.heng_id, p2c2_seed.xin_id,
     ]
     for entry in persons:
-        # name 为契约形状的追加键（前端「姓名+理由+直达学生页」所需）
-        assert set(entry) == {"person_id", "name", "reasons", "evidence_ref"}
+        # name 为契约形状的追加键（前端「姓名+理由+直达学生页」所需）；
+        # fact_codes / rules_version 为 A5 追加键（事实回看）
+        assert set(entry) == {"person_id", "name", "reasons", "fact_codes", "evidence_ref"}
         assert entry["evidence_ref"] == {"types": True, "features": True}
         assert entry["reasons"], "每条优先关注必须有理由（可追溯）"
+        assert all("型" not in reason for reason in entry["reasons"]), "理由是事实句，不是类型标签"
 
     by_id = {p["person_id"]: p for p in persons}
     assert by_id[p2c2_seed.geng_id]["name"] == "秦庚"
     assert by_id[p2c2_seed.geng_id]["reasons"] == [
-        "综合风险型", "短期下滑型", "近 30 天缺交 3 次", "连续缺交 3 天",
+        "最近一次相邻有效比较主三门名次下降 40 名（520→560）",
+        "近 30 天缺交 3 次", "当前连续缺交 3 天",
     ]
-    assert by_id[p2c2_seed.heng_id]["reasons"] == ["持续下滑型", "连续退步 2 次"]
-    assert by_id[p2c2_seed.xin_id]["reasons"] == ["临界下滑型", "短期下滑型"]
+    assert by_id[p2c2_seed.geng_id]["fact_codes"] == [
+        "short_term_decline", "homework_missing_30d", "homework_streak",
+    ]
+    assert by_id[p2c2_seed.heng_id]["reasons"] == [
+        "连续 2 场相邻考试主三门名次下降（100→150→210，每次下降 ≥20 名）",
+    ]
+    # 临界 + 下降：只有一条下降事实（位置事实不是优先关注理由）
+    assert by_id[p2c2_seed.xin_id]["reasons"] == [
+        "最近一次相邻有效比较主三门名次下降 50 名（410→460）",
+    ]
+    # 秦午：期中→二模之间隔着「一模」（本人整场无行）——相邻有效比较而非连续考试
     assert by_id[p2c2_seed.wu_id]["reasons"] == [
-        "短期下滑型", "近 30 天缺交 4 次", "连续缺交 4 天",
+        "最近一次相邻有效比较主三门名次下降 30 名（300→330），"
+        "其中 1 次之间隔着该生无有效名次的考试（缺考、未导入或名次不可得），不构成连续场次",
+        "近 30 天缺交 4 次", "当前连续缺交 4 天",
     ]
-    assert by_id[p2c2_seed.wei_id]["reasons"] == [
-        "近 30 天缺交 3 次", "连续缺交 3 天",
-    ]
-    # 数据不足且无作业风险的学生（秦甲/乙/丙/申）不进优先关注
+    assert by_id[p2c2_seed.wei_id]["reasons"] == ["近 30 天缺交 3 次", "当前连续缺交 3 天"]
+    # 数据不足且无作业事实的学生（秦甲/乙/丙/申）不进优先关注
     assert p2c2_seed.shen_id not in by_id
     assert s.jia_h_id not in by_id
 
@@ -289,7 +307,7 @@ def test_action_summary_sections(client, p2c2_seed):
 
 
 def test_action_summary_homogeneous_with_b1_b2(client, p2c2_seed):
-    """同源红线：理由数字 = B1 单生 features 端点输出；类型 = B2 types 端点
+    """同源红线：理由数字 = B1 单生 features 端点输出；事实 = B2 types 端点
     判定（摘要绝不另算第二口径）。"""
     s = p2c2_seed.seed
     body = _get(client, "/homeroom/diagnosis/action-summary",
@@ -304,17 +322,24 @@ def test_action_summary_homogeneous_with_b1_b2(client, p2c2_seed):
     assert hw["missing_30d"] == 3
     assert hw["current_streak_days"] == 3
     assert "近 30 天缺交 3 次" in geng["reasons"]
-    assert "连续缺交 3 天" in geng["reasons"]
-    # 薄弱段出自同一 features 输出（structure 计数的依据）
+    assert "当前连续缺交 3 天" in geng["reasons"]
+    # 薄弱段出自同一 features 输出（结构计数的依据）；它是位置事实，不是优先关注理由
     assert features["indicators"]["current_level"]["bands"]["weak"] is True
+    assert "position_weak" not in geng["fact_codes"]
 
     types = _get(client, "/homeroom/diagnosis/types",
                  person_id=p2c2_seed.geng_id, academic_year_id=s.ay_id).json()
     class_types = {row["person_id"]: row["types"] for row in body["class_types"]}
     assert len(class_types) == len(body["class_types"])
     assert class_types[p2c2_seed.geng_id] == types
-    assert "综合风险型" in ([types["main_type"]] + types["secondary_tags"])
-    assert "综合风险型" in geng["reasons"]
+    # A5 / #7：薄弱段 + 短期下降 + 作业不再自动升级为「综合风险型」标签；
+    # 位置、变化、作业是三条并列事实
+    assert [f["code"] for f in types["facts"]] == [
+        "position_weak", "short_term_decline", "homework_missing_30d", "homework_streak",
+    ]
+    assert "综合风险型" not in [types["main_type"], *types["secondary_tags"]]
+    assert all("综合风险" not in reason for reason in geng["reasons"])
+    assert types["rules_version"] == body["rules_version"]
 
 
 # ────────────── 作用域隔离与空态 ──────────────
@@ -353,7 +378,8 @@ def test_teaching_domain_summary(client, p2c2_seed):
     persons = body["priority_persons"]
     assert [p["person_id"] for p in persons] == [s.jia_t_id]
     assert persons[0]["name"] == "秦甲·T"
-    assert persons[0]["reasons"] == ["连续缺交 2 天"]  # 30 天缺交 2 < 3 → 只报连缺
+    assert persons[0]["reasons"] == ["当前连续缺交 2 天"]  # 30 天缺交 2 < 3 → 只报连缺
+    assert persons[0]["fact_codes"] == ["homework_streak"]
     assert persons[0]["evidence_ref"] == {"types": True, "features": True}
 
 
