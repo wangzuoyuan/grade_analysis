@@ -1,0 +1,458 @@
+'use client'
+
+import { useEffect, useState } from 'react'
+import { AlertCircle, ArrowLeft, CheckCircle2, FileSpreadsheet, RotateCcw, Upload } from 'lucide-react'
+
+import {
+  confirmItemScoreImport,
+  fetchItemAnalysisOverview,
+  previewItemScoreImport,
+  revertItemClassImport,
+  type ItemImportPreviewResponse,
+  type ItemOverviewResponse,
+} from '@/lib/item-analysis-api'
+import { apiErrorMessage } from '@/components/link/error-text'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+
+const ROLE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'item_score', label: '计分项（得分）' },
+  { value: 'item_answer', label: '作答列' },
+  { value: 'group_subtotal', label: '题组汇总' },
+  { value: 'section_total', label: '分卷合计' },
+  { value: 'total_score', label: '全卷总分' },
+  { value: 'student_id', label: '学号' },
+  { value: 'student_name', label: '姓名' },
+  { value: 'class_name', label: '班级' },
+  { value: 'ignored', label: '忽略' },
+]
+
+export interface TeachingClassOption {
+  id: number
+  label: string
+}
+
+export function TeachingItemAnalysisPanel({
+  examKey,
+  examLabel,
+  academicYearId,
+  classes,
+  defaultClassId,
+  onBack,
+}: {
+  examKey: string
+  examLabel: string
+  academicYearId: number | null
+  classes: TeachingClassOption[]
+  defaultClassId: number | null
+  onBack: () => void
+}) {
+  const [selectedClassId, setSelectedClassId] = useState<number | null>(
+    defaultClassId ?? classes[0]?.id ?? null,
+  )
+  const [paperVariant, setPaperVariant] = useState('main')
+  const [reuseVersionId, setReuseVersionId] = useState<string>('')
+  const [file, setFile] = useState<File | null>(null)
+  const [columnOverrides, setColumnOverrides] = useState<Record<number, { col_role?: string }>>({})
+
+  const [overview, setOverview] = useState<ItemOverviewResponse | null>(null)
+  const [loadingOverview, setLoadingOverview] = useState(false)
+  const [preview, setPreview] = useState<ItemImportPreviewResponse | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [nonce, setNonce] = useState(0)
+
+  useEffect(() => {
+    if (defaultClassId != null) {
+      setSelectedClassId(defaultClassId)
+    } else if (classes.length > 0 && selectedClassId == null) {
+      setSelectedClassId(classes[0].id)
+    }
+  }, [defaultClassId, classes, selectedClassId])
+
+  useEffect(() => {
+    let active = true
+    setLoadingOverview(true)
+    setError(null)
+    fetchItemAnalysisOverview({
+      examKey,
+      academicYearId,
+      teachingClassId: selectedClassId,
+    })
+      .then((res) => {
+        if (active) setOverview(res)
+      })
+      .catch((err) => {
+        if (active) setError(apiErrorMessage(err))
+      })
+      .finally(() => {
+        if (active) setLoadingOverview(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [examKey, academicYearId, selectedClassId, nonce])
+
+  async function runPreview(nextOverrides?: Record<number, { col_role?: string }>) {
+    if (!file || selectedClassId == null) return
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await previewItemScoreImport({
+        file,
+        examKey,
+        teachingClassId: selectedClassId,
+        academicYearId,
+        paperVariant: paperVariant.trim() || 'main',
+        reusePaperVersionId: reuseVersionId ? Number(reuseVersionId) : null,
+        columnOverrides: nextOverrides ?? columnOverrides,
+      })
+      setPreview(res)
+    } catch (err) {
+      setError(apiErrorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleConfirm() {
+    if (!preview) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await confirmItemScoreImport(preview.token)
+      setPreview(null)
+      setFile(null)
+      setColumnOverrides({})
+      setNotice(
+        `已确认导入 ${String(res.summary.item_count)} 个计分项（匹配 ${String(res.summary.matched_count)} 人，缺考 ${String(res.summary.absent_count)} 人，暂缓 ${String(res.summary.held_count)} 人）。`,
+      )
+      setNonce((n) => n + 1)
+    } catch (err) {
+      setError(apiErrorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleRevert(importId: number) {
+    setBusy(true)
+    setError(null)
+    try {
+      await revertItemClassImport(importId, academicYearId)
+      setNotice('已撤销该班小题导入，可重新上传导入。')
+      setNonce((n) => n + 1)
+    } catch (err) {
+      setError(apiErrorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-6" data-testid="teaching-item-analysis-panel">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+            小题分析 · {examLabel}
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            支持 .xls / .xlsx 动态多行表头与混合阅卷列导入，先预览核对再确认入库；未配置试卷满分时仍可查看实得分与作答分布。
+          </p>
+        </div>
+        <Button variant="outline" size="sm" onClick={onBack}>
+          <ArrowLeft className="h-4 w-4" />
+          返回成绩分析
+        </Button>
+      </div>
+
+      {error ? (
+        <div className="flex items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      ) : null}
+
+      {/* 上传与预览控制卡 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <FileSpreadsheet className="h-4 w-4 text-brand-600" />
+            导入小题分表（XLS / XLSX）
+          </CardTitle>
+          <CardDescription>
+            学号按文本保留前导零；系统自动识别合并表头、得分/作答对与题组汇总，绝不从最高分猜测满分。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-slate-600">教学班</span>
+              <select
+                aria-label="小题导入教学班"
+                value={selectedClassId != null ? String(selectedClassId) : ''}
+                onChange={(e) => setSelectedClassId(Number(e.target.value))}
+                className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
+              >
+                {classes.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-slate-600">卷别</span>
+              <input
+                aria-label="卷别"
+                value={paperVariant}
+                onChange={(e) => setPaperVariant(e.target.value)}
+                placeholder="main / A卷 / B卷"
+                className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
+              />
+            </label>
+
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-slate-600">复用同卷标注（可选）</span>
+              <select
+                aria-label="复用同卷标注"
+                value={reuseVersionId}
+                onChange={(e) => setReuseVersionId(e.target.value)}
+                className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
+              >
+                <option value="">新建试卷版本</option>
+                {(overview?.paper_versions ?? []).map((v) => (
+                  <option key={v.id} value={String(v.id)}>
+                    {v.paper_variant} · v{String(v.version_no)} ({v.source_label ?? '草稿'})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-slate-600">小题分表格</span>
+              <input
+                aria-label="选择小题分表格"
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={(e) => {
+                  setFile(e.target.files?.[0] ?? null)
+                  setPreview(null)
+                  setColumnOverrides({})
+                }}
+                className="block w-full text-xs text-slate-600 file:mr-2 file:rounded file:border-0 file:bg-slate-100 file:px-2.5 file:py-1.5 file:text-xs file:font-medium"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              disabled={!file || selectedClassId == null || busy}
+              onClick={() => runPreview()}
+            >
+              <Upload className="h-4 w-4" />
+              {busy ? '解析中…' : '解析并预览'}
+            </Button>
+            {preview ? (
+              <Button size="sm" variant="default" disabled={busy} onClick={handleConfirm}>
+                <CheckCircle2 className="h-4 w-4" />
+                确认入库
+              </Button>
+            ) : null}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 预览结果：摘要、列角色人工纠正、逐人核对 */}
+      {preview ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">
+              导入预览 · {preview.filename} ({preview.file_format.toUpperCase()})
+            </CardTitle>
+            <CardDescription>
+              共识别 {String(preview.summary.item_count)} 个计分项（{String(preview.summary.paired_count)} 对得分/作答，{String(preview.summary.score_only_count)} 列仅得分，{String(preview.summary.group_count)} 个题组）；匹配 {String(preview.summary.matched_count)} 人，缺考 {String(preview.summary.absent_count)} 人，暂缓 {String(preview.summary.held_count)} 人。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="overflow-x-auto rounded-md border border-slate-200">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>列</TableHead>
+                    <TableHead>原始表头</TableHead>
+                    <TableHead>所属题组</TableHead>
+                    <TableHead>识别角色（可人工纠正）</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {preview.columns.slice(0, 30).map((col) => (
+                    <TableRow key={col.col_index}>
+                      <TableCell className="font-mono text-xs">{col.col_letter}</TableCell>
+                      <TableCell className="text-xs">{col.raw_header}</TableCell>
+                      <TableCell className="text-xs text-slate-500">{col.group_label ?? '—'}</TableCell>
+                      <TableCell>
+                        <select
+                          aria-label={`列 ${col.col_letter} 角色`}
+                          value={columnOverrides[col.col_index]?.col_role ?? col.col_role}
+                          onChange={(e) => {
+                            const next = {
+                              ...columnOverrides,
+                              [col.col_index]: { col_role: e.target.value },
+                            }
+                            setColumnOverrides(next)
+                            runPreview(next)
+                          }}
+                          className="rounded border border-slate-200 bg-white pl-2 py-1 text-xs"
+                        >
+                          {ROLE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+
+            <div className="overflow-x-auto rounded-md border border-slate-200">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>行</TableHead>
+                    <TableHead>学号（文本）</TableHead>
+                    <TableHead>姓名</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>报表总分</TableHead>
+                    <TableHead>计分列之和</TableHead>
+                    <TableHead>核对说明</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {preview.students.slice(0, 20).map((s) => (
+                    <TableRow key={s.row_index}>
+                      <TableCell className="text-xs">{String(s.row_index)}</TableCell>
+                      <TableCell className="font-mono text-xs">{s.student_id_text ?? '—'}</TableCell>
+                      <TableCell className="text-xs">{s.student_name ?? '—'}</TableCell>
+                      <TableCell>
+                        <Badge variant={s.row_status === 'held' ? 'warning' : 'outline'}>
+                          {s.match_status} / {s.row_status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-xs">{s.reported_total ?? '—'}</TableCell>
+                      <TableCell className="text-xs">{s.computed_total ?? '—'}</TableCell>
+                      <TableCell className="text-xs text-slate-500">
+                        {s.check_notes.length > 0 ? s.check_notes.join('；') : '通过'}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* 已入库概览：实得分与作答分布（无试卷也可用） */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">已导入小题概览（实得分与作答分布）</CardTitle>
+          <CardDescription>
+            {loadingOverview
+              ? '正在加载…'
+              : overview?.selected_paper_version
+                ? `当前卷别：${overview.selected_paper_version.paper_variant} · v${String(overview.selected_paper_version.version_no)}（满分待 D3/试卷核对确认）`
+                : '当前考试尚未导入小题分表。'}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {overview && overview.class_imports.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {overview.class_imports.map((ci) => (
+                <div
+                  key={ci.id}
+                  className="flex items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs"
+                >
+                  <span className="font-medium text-slate-700">{ci.class_label}</span>
+                  <span className="text-slate-500">{ci.filename}</span>
+                  <Badge variant={ci.status === 'confirmed' ? 'outline' : 'secondary'}>
+                    {ci.status === 'confirmed' ? '已确认' : '已撤销'}
+                  </Badge>
+                  {ci.status === 'confirmed' ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-1.5 text-xs text-rose-600"
+                      disabled={busy}
+                      onClick={() => handleRevert(ci.id)}
+                    >
+                      <RotateCcw className="mr-1 h-3 w-3" />
+                      撤销重导
+                    </Button>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {overview && overview.items.length > 0 ? (
+            <div className="overflow-x-auto rounded-md border border-slate-200">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>题项</TableHead>
+                    <TableHead>题组</TableHead>
+                    <TableHead>实考/零分/缺考</TableHead>
+                    <TableHead>实得均分</TableHead>
+                    <TableHead>最高 / 最低</TableHead>
+                    <TableHead>作答分布</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {overview.items.map((it) => (
+                    <TableRow key={it.item_id}>
+                      <TableCell className="text-xs font-medium">{it.source_label}</TableCell>
+                      <TableCell className="text-xs text-slate-500">{it.group_label ?? '—'}</TableCell>
+                      <TableCell className="text-xs">
+                        {String(it.valid_count)} / {String(it.zero_count)} / {String(it.absent_count)}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {it.avg_score != null ? it.avg_score.toFixed(2) : '—'}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {it.max_observed != null ? `${String(it.max_observed)} / ${String(it.min_observed)}` : '—'}
+                      </TableCell>
+                      <TableCell className="text-xs text-slate-600">
+                        {Object.keys(it.answer_distribution).length > 0
+                          ? Object.entries(it.answer_distribution)
+                              .map(([k, v]) => `${k}:${String(v)}`)
+                              .join(' ')
+                          : '—'}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

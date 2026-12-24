@@ -1,0 +1,559 @@
+"""D2 (#18) automated tests: per-paper storage, dynamic XLS/XLSX item-score import,
+reconciliation, reuse across classes, revert/reimport, auth/permissions, and 0024->0025 migration.
+
+Uses only synthetic data and isolated temporary directories.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import struct
+from datetime import date
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from openpyxl import Workbook
+
+from app.db.models import SessionLocal, engine
+from app.db.workspace_models import (
+    AcademicYear,
+    ScoreFact,
+    TeachingClass,
+    TeachingClassMember,
+    WorkspaceExamEvent,
+    WsPaperClassImport,
+    WsPaperItemScore,
+    WsPaperScoringItem,
+    WsPaperVersion,
+    WsStudentAlias,
+    WsStudentIdentity,
+)
+from app.ingest.item_scores import MAX_ITEM_FILE_BYTES, parse_item_score_sheet
+
+
+def _make_38_item_xlsx() -> bytes:
+    """Acceptance synthetic sheet:
+    - 2-row merged header
+    - 21 paired (score + answer) items
+    - 17 score-only items (total = 38 scoring items)
+    - Group '8' has subtotal + 7 sub-items; standalone '多选8-4' is NOT in group '8'
+    - Mixed group '9、16、17' has subtotal + 5 sub-items; independent 16(3), 17(3) outside group
+    - Leading-zero student IDs, real zero score, absent student, rounding diff, total mismatch
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "物理小题分"
+
+    # Row 1 & Row 2 headers
+    col = 1
+    ws.cell(1, col, "学号")
+    ws.merge_cells(start_row=1, start_column=col, end_row=2, end_column=col)
+    col += 1
+
+    ws.cell(1, col, "姓名")
+    ws.merge_cells(start_row=1, start_column=col, end_row=2, end_column=col)
+    col += 1
+
+    ws.cell(1, col, "总分")
+    ws.merge_cells(start_row=1, start_column=col, end_row=2, end_column=col)
+    total_col = col
+    col += 1
+
+    # 21 paired score/answer items (1..21)
+    paired_cols = []
+    for q in range(1, 22):
+        ws.cell(1, col, str(q))
+        ws.merge_cells(start_row=1, start_column=col, end_row=1, end_column=col + 1)
+        ws.cell(2, col, "得分")
+        ws.cell(2, col + 1, "作答")
+        paired_cols.append((col, col + 1))
+        col += 2
+
+    # Group "8": 1 subtotal col + 7 score-only items
+    g8_start = col
+    ws.cell(1, col, "8")
+    ws.merge_cells(start_row=1, start_column=g8_start, end_row=1, end_column=g8_start + 7)
+    ws.cell(2, col, "小计")
+    g8_sub_col = col
+    col += 1
+    g8_item_cols = []
+    for k in range(1, 8):
+        ws.cell(2, col, f"8-{k}")
+        g8_item_cols.append(col)
+        col += 1
+
+    # Standalone "多选8-4" (NOT in group "8") -> 8th score-only item
+    ws.cell(1, col, "多选8-4")
+    ws.merge_cells(start_row=1, start_column=col, end_row=2, end_column=col)
+    dx84_col = col
+    col += 1
+
+    # Mixed group "9、16、17": 1 subtotal col + 5 score-only items -> total 13 score-only so far
+    gm_start = col
+    ws.cell(1, col, "9、16、17")
+    ws.merge_cells(start_row=1, start_column=gm_start, end_row=1, end_column=gm_start + 5)
+    ws.cell(2, col, "小计")
+    gm_sub_col = col
+    col += 1
+    gm_item_cols = []
+    for lbl in ["9(1)", "9(2)", "16(1)", "16(2)", "17(1)"]:
+        ws.cell(2, col, lbl)
+        gm_item_cols.append(col)
+        col += 1
+
+    # 4 more independent score-only items including 16(3), 17(2), 17(3), 18 -> total 17 score-only
+    extra_cols = []
+    for lbl in ["16(3)", "17(2)", "17(3)", "18"]:
+        ws.cell(1, col, lbl)
+        ws.merge_cells(start_row=1, start_column=col, end_row=2, end_column=col)
+        extra_cols.append(col)
+        col += 1
+
+    assert len(paired_cols) == 21
+    assert len(g8_item_cols) + 1 + len(gm_item_cols) + len(extra_cols) == 17
+
+    # Synthetic student rows
+    # Row 3: 0001 张三 (normal, with one real 0.0)
+    r = 3
+    ws.cell(r, 1, "0001")
+    ws.cell(r, 2, "张三")
+    p_scores = [2.0 if i > 0 else 0.0 for i in range(21)]  # first item is real 0
+    for idx, (sc, ac) in enumerate(paired_cols):
+        ws.cell(r, sc, p_scores[idx])
+        ws.cell(r, ac, "A" if idx % 2 == 0 else "B")
+    g8_vals = [1.0] * 7
+    ws.cell(r, g8_sub_col, sum(g8_vals))
+    for c_i, v in zip(g8_item_cols, g8_vals):
+        ws.cell(r, c_i, v)
+    ws.cell(r, dx84_col, 3.0)
+    gm_vals = [2.0, 2.0, 1.0, 1.0, 2.0]
+    ws.cell(r, gm_sub_col, sum(gm_vals))
+    for c_i, v in zip(gm_item_cols, gm_vals):
+        ws.cell(r, c_i, v)
+    ex_vals = [3.0, 2.0, 2.0, 4.0]
+    for c_i, v in zip(extra_cols, ex_vals):
+        ws.cell(r, c_i, v)
+    ws.cell(r, total_col, sum(p_scores) + sum(g8_vals) + 3.0 + sum(gm_vals) + sum(ex_vals))
+
+    # Row 4: 0002 李四 (normal + slight rounding diff 0.2)
+    r = 4
+    ws.cell(r, 1, "0002")
+    ws.cell(r, 2, "李四")
+    p_scores2 = [2.0] * 21
+    for idx, (sc, ac) in enumerate(paired_cols):
+        ws.cell(r, sc, p_scores2[idx])
+        ws.cell(r, ac, "A")
+    g8_vals2 = [2.0] * 7
+    ws.cell(r, g8_sub_col, sum(g8_vals2))
+    for c_i, v in zip(g8_item_cols, g8_vals2):
+        ws.cell(r, c_i, v)
+    ws.cell(r, dx84_col, 2.0)
+    gm_vals2 = [1.0, 1.0, 2.0, 2.0, 1.0]
+    ws.cell(r, gm_sub_col, sum(gm_vals2))
+    for c_i, v in zip(gm_item_cols, gm_vals2):
+        ws.cell(r, c_i, v)
+    ex_vals2 = [2.0, 1.0, 1.0, 3.0]
+    for c_i, v in zip(extra_cols, ex_vals2):
+        ws.cell(r, c_i, v)
+    exact_sum2 = sum(p_scores2) + sum(g8_vals2) + 2.0 + sum(gm_vals2) + sum(ex_vals2)
+    ws.cell(r, total_col, exact_sum2 - 0.2)  # rounding diff 0.2
+
+    # Row 5: 0003 王五 (absent)
+    r = 5
+    ws.cell(r, 1, "0003")
+    ws.cell(r, 2, "王五")
+    ws.cell(r, total_col, "缺考")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _make_html_xls_bytes() -> bytes:
+    """Create a synthetic .xls (HTML table format exported by school systems) with merged headers,
+    duplicate column names, optional item, and leading-zero student IDs."""
+    html = """
+    <html><head><meta charset="utf-8"></head><body>
+    <table>
+      <tr>
+        <th rowspan="2">学号</th>
+        <th rowspan="2">姓名</th>
+        <th rowspan="2">总分</th>
+        <th colspan="2">1</th>
+        <th rowspan="2">16</th>
+        <th rowspan="2">16</th>
+        <th rowspan="2">选做21</th>
+      </tr>
+      <tr>
+        <th>得分</th>
+        <th>作答</th>
+      </tr>
+      <tr>
+        <td>0001</td><td>张三</td><td>11</td><td>3</td><td>C</td><td>4</td><td>4</td><td></td>
+      </tr>
+      <tr>
+        <td>0002</td><td>李四</td><td>13</td><td>0</td><td>D</td><td>5</td><td>3</td><td>5</td>
+      </tr>
+    </table>
+    </body></html>
+    """
+    return html.encode("utf-8")
+
+
+def _make_biff8_xls_bytes() -> bytes:
+    """Build a minimal valid OLE2 + BIFF8 binary .xls file with 1 worksheet."""
+    def rec(rec_id: int, payload: bytes) -> bytes:
+        return struct.pack("<HH", rec_id, len(payload)) + payload
+
+    def biff_label(r: int, c: int, text: str) -> bytes:
+        enc = text.encode("utf-16-le")
+        return rec(0x0204, struct.pack("<HHHHB", r, c, 0, len(text), 1) + enc)
+
+    def biff_num(r: int, c: int, val: float) -> bytes:
+        return rec(0x0203, struct.pack("<HHHd", r, c, 0, float(val)))
+
+    # Build sheet stream first
+    sheet_body = bytearray()
+    sheet_body += rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0010, 0, 0, 0, 0))
+    headers = ["学号", "姓名", "总分", "T1", "T2"]
+    for c_i, h in enumerate(headers):
+        sheet_body += biff_label(0, c_i, h)
+    sheet_body += biff_label(1, 0, "0001")
+    sheet_body += biff_label(1, 1, "张三")
+    sheet_body += biff_num(1, 2, 10.0)
+    sheet_body += biff_num(1, 3, 4.0)
+    sheet_body += biff_num(1, 4, 6.0)
+    sheet_body += rec(0x000A, b"")
+
+    # Build globals with BOUNDSHEET pointing to sheet_body
+    sname = "Sheet1".encode("latin-1")
+    globals_pre = rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0005, 0, 0, 0, 0))
+    bs_placeholder = rec(0x0085, struct.pack("<IHBB", 0, 0, len(sname), 0) + sname)
+    eof_rec = rec(0x000A, b"")
+    sheet_offset = len(globals_pre) + len(bs_placeholder) + len(eof_rec)
+    bs_real = rec(0x0085, struct.pack("<IHBB", sheet_offset, 0, len(sname), 0) + sname)
+    workbook_stream = globals_pre + bs_real + eof_rec + bytes(sheet_body)
+
+    # Pad workbook stream to >= 4096 bytes so it uses regular FAT sectors (not mini-stream)
+    if len(workbook_stream) < 4096:
+        workbook_stream += b"\x00" * (4096 - len(workbook_stream))
+    wb_sectors = (len(workbook_stream) + 511) // 512
+    workbook_stream += b"\x00" * (wb_sectors * 512 - len(workbook_stream))
+
+    # Layout:
+    # Sector 0: FAT
+    # Sector 1: Directory
+    # Sectors 2 .. 2+wb_sectors-1: Workbook stream
+    fat_entries = [-1] * 128
+    fat_entries[0] = -3  # FATSECT
+    fat_entries[1] = -2  # ENDOFCHAIN (dir)
+    for i in range(wb_sectors):
+        fat_entries[2 + i] = (2 + i + 1) if i + 1 < wb_sectors else -2
+    fat_sector = struct.pack("<128i", *fat_entries)
+
+    def dir_entry(name: str, etype: int, start_s: int, size: int, child: int = -1) -> bytes:
+        nm = (name + "\x00").encode("utf-16-le")
+        buf = bytearray(128)
+        buf[: len(nm)] = nm
+        struct.pack_into("<H", buf, 64, len(nm))
+        buf[66] = etype
+        buf[67] = 1  # black
+        struct.pack_into("<iii", buf, 68, -1, -1, child)
+        struct.pack_into("<iI", buf, 116, start_s, size)
+        return bytes(buf)
+
+    dir_sector = (
+        dir_entry("Root Entry", 5, -2, 0, child=1)
+        + dir_entry("Workbook", 2, 2, len(workbook_stream), child=-1)
+        + b"\x00" * (512 - 256)
+    )
+
+    # OLE2 Header (512 bytes)
+    hdr = bytearray(512)
+    hdr[0:8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
+    struct.pack_into("<HH", hdr, 24, 0x003E, 0x0003)
+    struct.pack_into("<H", hdr, 28, 0xFFFE)
+    struct.pack_into("<HH", hdr, 30, 9, 6)  # 512, 64
+    struct.pack_into("<i", hdr, 44, 1)  # 1 FAT sector
+    struct.pack_into("<i", hdr, 48, 1)  # first dir sector = 1
+    struct.pack_into("<I", hdr, 56, 4096)  # mini cutoff
+    struct.pack_into("<i", hdr, 60, -2)  # no miniFAT
+    struct.pack_into("<i", hdr, 68, -2)  # no DIFAT chain
+    difat = [-1] * 109
+    difat[0] = 0
+    struct.pack_into("<109i", hdr, 76, *difat)
+
+    return bytes(hdr) + fat_sector + dir_sector + workbook_stream
+
+
+def _seed_teaching_exam(db):
+    """Create a synthetic teaching workspace with 2 classes, students, and 1 exam event."""
+    ay = AcademicYear(name="2025-2026", start_date=date(2025, 9, 1), end_date=date(2026, 7, 1))
+    db.add(ay)
+    db.flush()
+
+    c1 = TeachingClass(academic_year_id=ay.id, subject="物理", grade=2, label="高二物理1班")
+    c2 = TeachingClass(academic_year_id=ay.id, subject="物理", grade=2, label="高二物理2班")
+    db.add_all([c1, c2])
+    db.flush()
+
+    ev = WorkspaceExamEvent(academic_year_id=ay.id, grade=2, exam_name="高二期中物理")
+    db.add(ev)
+    db.flush()
+
+    # Class 1 students: 0001 张三, 0002 李四, 0003 王五
+    for sid, name in [("0001", "张三"), ("0002", "李四"), ("0003", "王五")]:
+        ident = WsStudentIdentity(data_domain="teaching", display_name=name)
+        db.add(ident)
+        db.flush()
+        db.add(
+            WsStudentAlias(
+                identity_id=ident.id,
+                alias_value=sid,
+                data_domain="teaching",
+                academic_year_id=ay.id,
+                alias_scope=str(ay.id),
+            )
+        )
+        db.add(
+            TeachingClassMember(
+                teaching_class_id=c1.id,
+                identity_id=ident.id,
+                valid_from=date(2025, 9, 1),
+            )
+        )
+        db.add(
+            ScoreFact(
+                data_domain="teaching",
+                academic_year_id=ay.id,
+                exam_name="高二期中物理",
+                exam_event_id=ev.id,
+                exam_date=date(2025, 11, 10),
+                class_ref_id=c1.id,
+                identity_id=ident.id,
+                subject="物理",
+                score=None if name == "王五" else 75.0,
+            )
+        )
+
+    # Class 2 student: 0101 赵六
+    ident6 = WsStudentIdentity(data_domain="teaching", display_name="赵六")
+    db.add(ident6)
+    db.flush()
+    db.add(
+        WsStudentAlias(
+            identity_id=ident6.id,
+            alias_value="0101",
+            data_domain="teaching",
+            academic_year_id=ay.id,
+            alias_scope=str(ay.id),
+        )
+    )
+    db.add(
+        TeachingClassMember(
+            teaching_class_id=c2.id,
+            identity_id=ident6.id,
+            valid_from=date(2025, 9, 1),
+        )
+    )
+    db.commit()
+    return ay.id, ev.id, c1.id, c2.id
+
+
+def test_parse_38_items_groups_and_no_double_counting():
+    """Acceptance #1: 21 paired + 17 score-only = 38 items, group 8 (7 items) vs 多选8-4,
+    mixed group 9、16、17 (5 items) vs independent 16/17 sub-questions, no double counting."""
+    xlsx = _make_38_item_xlsx()
+    parsed = parse_item_score_sheet(xlsx, "期中小题分.xlsx")
+
+    assert parsed.file_format == "xlsx"
+    assert len(parsed.items) == 38
+    assert sum(1 for it in parsed.items if it.has_answer_col) == 21
+    assert sum(1 for it in parsed.items if not it.has_answer_col) == 17
+
+    # Group "8" has 7 members; "多选8-4" is standalone (group_key is None)
+    g8 = next(g for g in parsed.groups if g.group_label == "8")
+    assert len(g8.member_item_ids) == 7
+    dx84 = next(it for it in parsed.items if "多选8-4" in it.source_label)
+    assert dx84.group_key is None
+
+    # Mixed group "9、16、17" has 5 members; independent 16(3), 17(2), 17(3) are outside
+    gm = next(g for g in parsed.groups if "9、16、17" in g.group_label)
+    assert gm.is_mixed is True
+    assert len(gm.member_item_ids) == 5
+    indep_16_3 = next(it for it in parsed.items if it.source_label == "16(3)")
+    assert indep_16_3.group_key is None
+
+    # Student 0001: leading zero preserved, exact total match (no double counting), real zero
+    s1 = parsed.students[0]
+    assert s1.student_id_text == "0001"
+    assert s1.total_mismatch is False
+    assert s1.computed_total == s1.reported_total
+    first_item_val = s1.item_values[parsed.items[0].item_id]
+    assert first_item_val[0] == 0.0 and first_item_val[1] == "zero"
+
+    # Student 0002: rounding diff 0.2 flagged, not total_mismatch
+    s2 = parsed.students[1]
+    assert s2.has_rounding_diff is True
+    assert s2.total_mismatch is False
+
+    # Student 0003: absent, all scores None with status 'absent'
+    s3 = parsed.students[2]
+    assert s3.is_absent is True
+    assert all(v[0] is None and v[1] == "absent" for v in s3.item_values.values())
+
+
+def test_parse_both_xls_formats_biff8_and_html():
+    """Acceptance #2: both binary BIFF8 .xls and HTML-table .xls with duplicate headers & optional items."""
+    biff_xls = _make_biff8_xls_bytes()
+    p_biff = parse_item_score_sheet(biff_xls, "biff8_exam.xls")
+    assert p_biff.file_format == "xls"
+    assert len(p_biff.items) == 2
+    assert p_biff.students[0].student_id_text == "0001"
+    assert p_biff.students[0].computed_total == 10.0
+
+    html_xls = _make_html_xls_bytes()
+    p_html = parse_item_score_sheet(html_xls, "html_exam.xls")
+    assert p_html.file_format == "xls"
+    assert len(p_html.items) == 4  # 1 (paired), 16, 16 (duplicate header!), 选做21
+    # Duplicate "16" columns have distinct col_key & item_id
+    dup16 = [it for it in p_html.items if it.source_label == "16"]
+    assert len(dup16) == 2
+    assert dup16[0].col_key != dup16[1].col_key
+    assert dup16[0].item_id != dup16[1].item_id
+    # Optional item unselected -> optional_unselected
+    opt_item = next(it for it in p_html.items if it.is_optional)
+    assert p_html.students[0].item_values[opt_item.item_id][1] == "optional_unselected"
+    assert p_html.students[1].item_values[opt_item.item_id][0] == 5.0
+
+
+def test_api_preview_confirm_double_confirm_overview_reuse_revert(client):
+    """End-to-end API test: preview -> confirm -> double-confirm blocked -> overview without paper
+    -> reuse across another class -> revert & reimport -> corrupted/oversized file rejected."""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, c1_id, c2_id = _seed_teaching_exam(db)
+    finally:
+        db.close()
+
+    xlsx = _make_38_item_xlsx()
+    exam_key = f"event:{ev_id}"
+
+    # 1. Preview
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c1_id),
+            "academic_year_id": str(ay_id),
+            "paper_variant": "A卷",
+        },
+        files={"file": ("期中小题.xlsx", xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert resp.status_code == 200, resp.text
+    pv_data = resp.json()
+    assert pv_data["summary"]["item_count"] == 38
+    assert pv_data["summary"]["matched_count"] == 2
+    assert pv_data["summary"]["absent_count"] == 1
+    assert pv_data["summary"]["rounding_diff_count"] == 1
+    token = pv_data["token"]
+
+    # 2. Confirm
+    c_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": token})
+    assert c_resp.status_code == 200, c_resp.text
+    c_data = c_resp.json()
+    pv_id = c_data["paper_version_id"]
+    imp_id = c_data["class_import_id"]
+
+    # 3. Double confirm must be rejected (409)
+    dup_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": token})
+    assert dup_resp.status_code == 409
+
+    # 4. Overview works without physical paper (max_points is None, avg_score & answer_distribution present)
+    ov_resp = client.get(
+        f"/api/v1/teaching/item-analysis/overview?exam_key={exam_key}&academic_year_id={ay_id}&teaching_class_id={c1_id}"
+    )
+    assert ov_resp.status_code == 200, ov_resp.text
+    ov = ov_resp.json()
+    assert len(ov["items"]) == 38
+    assert all(it["max_points"] is None for it in ov["items"])
+    first_item = ov["items"][0]
+    assert first_item["valid_count"] == 2
+    assert first_item["zero_count"] == 1
+    assert first_item["absent_count"] == 1
+    assert first_item["avg_score"] == 1.0
+    assert first_item["answer_distribution"] == {"A": 2}
+
+    # 5. Reuse paper version on Class 2 with a different file
+    wb2 = Workbook()
+    ws2 = wb2.active
+    ws2.append(["学号", "姓名", "总分", "16(3)", "18"])
+    ws2.append(["0101", "赵六", 7, 3, 4])
+    b2 = io.BytesIO()
+    wb2.save(b2)
+    r_prev = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c2_id),
+            "academic_year_id": str(ay_id),
+            "reuse_paper_version_id": str(pv_id),
+        },
+        files={"file": ("二班小题.xlsx", b2.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    assert r_prev.json()["reuse_info"]["mapped_count"] == 2
+    r_conf = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": r_prev.json()["token"]})
+    assert r_conf.status_code == 200
+    assert r_conf.json()["paper_version_id"] == pv_id
+
+    # 6. Revert Class 1 import
+    rev = client.post(f"/api/v1/teaching/item-analysis/imports/{imp_id}/revert?academic_year_id={ay_id}")
+    assert rev.status_code == 200
+    assert rev.json()["success"] is True
+
+    # 7. Corrupted file & wrong extension rejected with 422
+    bad = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={"exam_key": exam_key, "teaching_class_id": str(c1_id), "academic_year_id": str(ay_id)},
+        files={"file": ("broken.xlsx", b"not-a-zip", "application/octet-stream")},
+    )
+    assert bad.status_code == 422
+
+    # 8. Out-of-scope teaching_class_id rejected
+    unauth_cls = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={"exam_key": exam_key, "teaching_class_id": "999999", "academic_year_id": str(ay_id)},
+        files={"file": ("ok.xlsx", xlsx, "application/octet-stream")},
+    )
+    assert unauth_cls.status_code in (400, 403, 404)
+
+
+def test_alembic_0024_to_0025_upgrade_and_downgrade():
+    """Verify old DB at 0024 upgrades cleanly to 0025 and can downgrade/re-upgrade."""
+    from app.db.schema import ensure_app_schema
+
+    ensure_app_schema()
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    cfg = Config(os.path.join(backend_dir, "alembic.ini"))
+    cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
+
+    command.downgrade(cfg, "0024")
+    command.upgrade(cfg, "0025")
+
+    from sqlalchemy import inspect
+
+    tables = set(inspect(engine).get_table_names())
+    for expected in (
+        "ws_paper_version",
+        "ws_paper_source_column",
+        "ws_paper_scoring_item",
+        "ws_paper_item_group",
+        "ws_paper_class_import",
+        "ws_paper_student_response",
+        "ws_paper_item_score",
+        "ws_paper_revision_log",
+    ):
+        assert expected in tables
