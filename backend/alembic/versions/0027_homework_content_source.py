@@ -18,15 +18,15 @@ homework_type 为 NULL 的行按 content 前 32 字符回填（无内容回填
 import sqlalchemy as sa  # noqa: F401（与迁移链其他文件保持一致的导入形态）
 from alembic import op
 
-revision = "0026"
+revision = "0027"
 down_revision = "0024"
 branch_labels = None
 depends_on = None
 
 _TABLE = "homework_assignment"
-_NEW_TABLE = "homework_assignment_new_0026"
+_NEW_TABLE = "homework_assignment_new_0027"
 
-# 0003 期既有列（重建表数据搬运共用；不含 0026 新增的 content/source）
+# 0003 期既有列（重建表数据搬运共用；不含 0027 新增的 content/source）
 _COPY_COLUMNS = (
     "id, data_domain, class_ref_id, academic_year_id, subject, homework_type, "
     "assigned_date, due_date, batch_token, expected_members_json, revision, "
@@ -40,7 +40,7 @@ _CHECKS = (
 
 
 def _table_ddl(table: str, with_new_columns: bool) -> str:
-    """homework_assignment 建表 DDL（与 0003 同构 + 0026 变化列）。
+    """homework_assignment 建表 DDL（与 0003 同构 + 0027 变化列）。
 
     with_new_columns=False 用于 downgrade：恢复 homework_type NOT NULL、
     去掉 content/source，与 0024 期结构一致（约束、唯一键同名）。"""
@@ -109,7 +109,7 @@ def _rebuild(conn, with_new_columns: bool) -> None:
 
 def _verify_foreign_keys(conn) -> None:
     # 只校验作业两表（本迁移重建/受影响的范围）：全库校验会把与本次改动
-    # 无关的既有脏数据一并报出，阻塞升级（production 数据库以 0026 前口径
+    # 无关的既有脏数据一并报出，阻塞升级（production 数据库以 0027 前口径
     # 落库的孤儿行不该由本迁移负责）。
     broken: list = []
     for table in (_TABLE, "homework_submission"):

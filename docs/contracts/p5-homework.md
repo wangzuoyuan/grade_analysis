@@ -14,7 +14,7 @@ ADR-008 与 `docs/baseline/api-diff.md`（B5/D3）起草；表结构沿用 p1-ap
   - 请求侧兼容：preview/PATCH 仍接受 `homework_type`，服务端把它映射为 `content`
     存储（废弃别名）；筛选参数（列表/看板/预警/相关性 `homework_type`）按"批次内容"
     匹配（见 `_effective_content`），旧客户端按旧种类名筛旧批次仍命中。
-  - 存储侧：homework_type 列解除 NOT NULL（迁移 0026），新批次恒 NULL，历史批次的
+  - 存储侧：homework_type 列解除 NOT NULL（迁移 0027），新批次恒 NULL，历史批次的
     旧分类值原样保留；**旧分类仅在缺少 content 时作历史说明**（读取口径
     `_effective_content = content or homework_type`）。
   - 响应侧兼容：所有批次对象的 `homework_type` 字段保留且恒为字符串（值 =

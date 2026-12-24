@@ -7,7 +7,7 @@
   按种类筛选命中旧批次与内容批次（验收第 2/3 条的接口面）。
 - 跨域单账本阻断判定键平移到内容（同内容 422、不同内容放行 + warnings）。
 - source 批次来源透传（E2 按来源创建指定名单批次的接口预留，默认 teacher）。
-- 迁移 0026：0024 旧库升级保留旧记录与收交人数、升级两次一致、
+- 迁移 0027：0024 旧库升级保留旧记录与收交人数、升级两次一致、
   downgrade→upgrade 一致、备份恢复后再升级（验收第 2 条的持久化面，
   参照 test_f01_schema_upgrade.py 的子进程模式，绝不触碰默认数据目录）。
 """
@@ -309,7 +309,7 @@ def test_source_passthrough_for_e2(client, v1_seed):
     assert too_long.status_code == 422
 
 
-# ───────────────────────── 迁移 0026（子进程，独立临时目录） ─────────────────────────
+# ───────────────────────── 迁移 0027（子进程，独立临时目录） ─────────────────────────
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -381,7 +381,7 @@ def _seed_legacy_row(db: Path) -> None:
 
 
 def test_migration_preserves_legacy_rows_and_is_repeatable():
-    """0024 旧库 → 0026：旧记录种类/修订/收交状态原样保留（content NULL、
+    """0024 旧库 → 0027：旧记录种类/修订/收交状态原样保留（content NULL、
     source=teacher）；连续两次 ensure_app_schema 升级结果一致（验收第 2 条）。"""
     with tempfile.TemporaryDirectory(prefix="i14-migrate-") as data_dir:
         proc = _alembic(data_dir, "upgrade", "0024")
