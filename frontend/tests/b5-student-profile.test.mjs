@@ -9,7 +9,7 @@ const compile = (source) => ts.transpileModule(source, {
 }).outputText
 const asModule = (source) => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')
 const followUp = asModule(compile(read('lib/follow-up-sync.ts')))
-const { isTeachingStudentProfilePath, profileScope, setTeachingProfileClass, studentProfileHref, studentReportHref } = await import(asModule(
+const { isTeachingStudentProfilePath, profileScope, readStudentReportAnchor, setTeachingProfileClass, studentProfileHref, studentReportHref } = await import(asModule(
   compile(read('lib/student-profile.ts')).replace("'@/lib/follow-up-sync'", JSON.stringify(followUp)),
 ))
 const { fetchParentStudentReport, fetchTeacherStudentReport, fetchStudentProfileAttention } = await import(
@@ -25,10 +25,45 @@ test('B5 深链和返回链接保留显式学年、学期、班级和任课域',
   const scope = profileScope('homeroom', saved, query)
   assert.deepEqual(scope, { academic_year_id: 9, term_id: 7, class_id: 3 })
   assert.equal(studentProfileHref('homeroom', 23, scope), '/homeroom/students/23?academic_year_id=9&term_id=7&class_id=3')
-  assert.equal(studentReportHref('homeroom', 23, scope, 'teacher', 'event:12'),
+  assert.equal(studentReportHref('homeroom', 23, scope, 'teacher', { examName: 'event:12', sourceExamKey: 'event:12' }),
     '/homeroom/students/23/report?academic_year_id=9&term_id=7&class_id=3&audience=teacher&exam_name=event%3A12')
-  assert.equal(studentReportHref('teaching', 23, { teaching_class_id: 4 }, 'parent', 'privileged'),
+  assert.equal(studentReportHref('teaching', 23, { teaching_class_id: 4 }, 'parent', { examName: 'event:12', sourceExamKey: 'event:12' }),
     '/student/23/report?teaching_class_id=4&ws=teaching')
+})
+
+for (const [mode, scope] of [
+  ['homeroom', { academic_year_id: 9, term_id: 7, class_id: 3 }],
+  ['teaching', { academic_year_id: 9, term_id: 7, teaching_class_id: 4 }],
+]) {
+  test('B5 历史考次从教师报告返回档案或经过家长预览后保持原始锚点 · ' + mode, () => {
+    const origin = 'https://example.test'
+    const selectedExam = 'event:7'
+    const profile = new URL(studentProfileHref(mode, 23, scope, selectedExam), origin)
+    const queueAnchor = profile.searchParams.get('exam_key')
+    const teacher = new URL(studentReportHref(mode, 23, scope, 'teacher', {
+      examName: selectedExam, sourceExamKey: queueAnchor,
+    }), origin)
+    const preserved = readStudentReportAnchor(teacher.searchParams)
+    assert.deepEqual(preserved, { examName: selectedExam, sourceExamKey: selectedExam })
+
+    const parent = new URL(studentReportHref(mode, 23, scope, 'parent', preserved), origin)
+    assert.equal(parent.searchParams.has('exam_name'), false)
+    assert.equal(parent.searchParams.has('exam_key'), false)
+    assert.deepEqual(readStudentReportAnchor(parent.searchParams), { examName: null, sourceExamKey: null })
+
+    const resumed = new URL(studentReportHref(mode, 23, scope, 'teacher', preserved), origin)
+    assert.equal(resumed.href, teacher.href)
+    const back = new URL(studentProfileHref(mode, 23, scope, preserved.sourceExamKey), origin)
+    assert.equal(back.href, profile.href)
+  })
+}
+
+test('B5 来源考次与教师报告考次可以分别往返', () => {
+  const scope = { academic_year_id: 9, class_id: 3 }
+  const anchor = { examName: null, sourceExamKey: 'legacy:合成测验|2026-12-01' }
+  const report = new URL(studentReportHref('homeroom', 23, scope, 'teacher', anchor), 'https://example.test')
+  assert.equal(report.searchParams.has('exam_name'), false, '学生没有该场成绩时，教师报告可以使用默认考次')
+  assert.deepEqual(readStudentReportAnchor(report.searchParams), anchor)
 })
 
 test('B5 教学档案从显式深链切换其他班或全部，档案和报告跟随新范围', () => {

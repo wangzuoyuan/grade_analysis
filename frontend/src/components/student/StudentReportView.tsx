@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useEffect, useMemo, useState } from 'react'
+import { Suspense, useEffect, useMemo, useState, type MouseEvent } from 'react'
 import Link from 'next/link'
 import { useParams, useSearchParams } from 'next/navigation'
 import { ChevronLeft, Printer } from 'lucide-react'
@@ -9,7 +9,7 @@ import {
   fetchParentStudentReport, type NoteScopeQuery, type ParentStudentReport, type WorkspaceMode,
 } from '@/lib/api-v1'
 import { parsePositiveInt } from '@/lib/follow-up-sync'
-import { profileScope, studentProfileHref, studentReportHref } from '@/lib/student-profile'
+import { profileScope, readStudentReportAnchor, studentProfileHref, studentReportHref, type StudentReportAnchor } from '@/lib/student-profile'
 import { useWorkspace } from '@/lib/workspace'
 import { analysisScopeQuery, formatScore } from '@/components/scores/shared'
 import { Button } from '@/components/ui/button'
@@ -99,6 +99,8 @@ function ParentPreview({ mode, personId, scope, print }: {
   )
 }
 
+type ParentPreviewNavigation = { href: string; anchor: StudentReportAnchor }
+
 function ReportPage({ mode }: { mode: WorkspaceMode }) {
   const params = useParams<{ id: string }>()
   const search = useSearchParams()
@@ -106,11 +108,40 @@ function ReportPage({ mode }: { mode: WorkspaceMode }) {
   const scope = useMemo(() => profileScope(mode, analysisScopeQuery(filter), search), [mode, filter, search])
   const personId = parsePositiveInt(params.id)
   const teacher = search.get('audience') === 'teacher'
-  const examKey = teacher ? search.get('exam_name') : null
+  const parentHref = personId ? studentReportHref(mode, personId, scope) : null
+  const [previewNavigation, setPreviewNavigation] = useState<ParentPreviewNavigation | null>(null)
 
+  useEffect(() => {
+    function restorePreviewNavigation() {
+      const entry = window.history.state?.studentReportPreview as ParentPreviewNavigation | undefined
+      setPreviewNavigation(!teacher && entry?.href === parentHref ? entry : null)
+    }
+    restorePreviewNavigation()
+    window.addEventListener('popstate', restorePreviewNavigation)
+    return () => window.removeEventListener('popstate', restorePreviewNavigation)
+  }, [teacher, parentHref, search])
+
+  const anchor = teacher ? readStudentReportAnchor(search)
+    : previewNavigation?.href === parentHref ? previewNavigation.anchor : undefined
+  const examKey = teacher ? anchor?.examName ?? null : null
   const backHref = personId
-    ? studentProfileHref(mode, personId, scope)
+    ? studentProfileHref(mode, personId, scope, anchor?.sourceExamKey)
     : mode === 'homeroom' ? '/homeroom/profile' : '/student?ws=teaching'
+
+  function openParentPreview(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    if (!teacher) {
+      event.preventDefault()
+      return
+    }
+    if (!parentHref || !anchor || (!anchor.examName && !anchor.sourceExamKey)) return
+    event.preventDefault()
+    // 考次只进入当前浏览历史条目，家长预览可刷新，地址、请求与打印保持干净。
+    const entry = { href: parentHref, anchor }
+    window.history.pushState({ studentReportPreview: entry }, '', parentHref)
+    setPreviewNavigation(entry)
+  }
+
   const print = (
     <Button type="button" size="sm" className="print:hidden" onClick={() => window.print()}>
       <Printer className="h-4 w-4" aria-hidden="true" />
@@ -124,16 +155,16 @@ function ReportPage({ mode }: { mode: WorkspaceMode }) {
   return (
     <div className="mx-auto max-w-4xl space-y-4 text-slate-900 print:space-y-0">
       <nav className="flex flex-wrap items-center justify-between gap-2 print:hidden" aria-label="报告预览">
-        <Link href={backHref} className="inline-flex items-center rounded px-2 py-2 text-sm text-slate-700 hover:underline focus-visible:outline">
+        <Link href={backHref} prefetch={false} className="inline-flex items-center rounded px-2 py-2 text-sm text-slate-700 hover:underline focus-visible:outline">
           <ChevronLeft className="h-4 w-4" aria-hidden="true" /> 返回学生档案
         </Link>
-        {personId && (
+        {personId && parentHref && (
           <div className="flex flex-wrap gap-2">
             <Button asChild size="sm" variant={teacher ? 'outline' : 'default'}>
-              <Link href={studentReportHref(mode, personId, scope)} aria-current={teacher ? undefined : 'page'}>家长预览</Link>
+              <Link href={parentHref} onClick={openParentPreview} aria-current={teacher ? undefined : 'page'}>家长预览</Link>
             </Button>
             <Button asChild size="sm" variant={teacher ? 'default' : 'outline'}>
-              <Link href={studentReportHref(mode, personId, scope, 'teacher', examKey)} aria-current={teacher ? 'page' : undefined}>教师报告</Link>
+              <Link href={studentReportHref(mode, personId, scope, 'teacher', anchor)} prefetch={false} aria-current={teacher ? 'page' : undefined}>教师报告</Link>
             </Button>
           </div>
         )}

@@ -138,7 +138,10 @@ export function ProfileAttention({ mode, personId, scope, exams, examKey }: Prof
                 })}
               </ul>
               <Link className="mt-2 inline-block font-medium text-brand-700 underline"
-                href={studentReportHref(mode, personId, scope, 'teacher', evidenceExam?.exam_key)}>
+                href={studentReportHref(mode, personId, scope, 'teacher', {
+                  examName: evidenceExam?.exam_key ?? null,
+                  sourceExamKey: result.anchor_exam?.exam_key ?? null,
+                })}>
                 查看教师报告与证据
               </Link>
             </details>
