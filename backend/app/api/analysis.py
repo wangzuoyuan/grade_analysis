@@ -963,6 +963,7 @@ def homeroom_rank_frequency(
     absent_counts: Dict[int, int] = defaultdict(int)
     missing_metric_counts: Dict[int, int] = defaultdict(int)
     per_exam_records: Dict[int, List[HomeroomRankFrequencyExamValue]] = defaultdict(list)
+    raw_endpoint_values: Dict[Tuple[str, int], float] = {}
     exam_snapshots: List[Tuple[str, str, Optional[str], Any]] = []
     from app.api import exam_events as events
 
@@ -1052,16 +1053,21 @@ def homeroom_rank_frequency(
                     rank_keys.add(key)
             elif meta["kind"] == "subject_percentile":
                 key = _percentile_bin(fv.grade_percentile)
-                metric_val = (
-                    round(fv.grade_percentile * 100, 1)
-                    if fv.grade_percentile is not None
-                    else None
-                )
+                if fv.grade_percentile is not None:
+                    raw_pct_val = float(fv.grade_percentile) * 100.0
+                    raw_endpoint_values[(exam_key, pid)] = raw_pct_val
+                    metric_val = round(raw_pct_val, 2)
+                else:
+                    metric_val = None
                 src_col = "grade_percentile" if metric_val is not None else None
             elif meta["kind"] == "subject_grade_score":
                 key = defs.grade_score_bin(fv.grade_score)
                 metric_val = float(fv.grade_score) if fv.grade_score is not None else None
+                if metric_val is not None:
+                    raw_endpoint_values[(exam_key, pid)] = metric_val
                 src_col = "grade_score" if metric_val is not None else None
+            if meta["kind"] == "total_rank" and metric_val is not None:
+                raw_endpoint_values[(exam_key, pid)] = metric_val
             if key is None:
                 missing_metric_counts[pid] += 1
                 per_exam_records[pid].append(
@@ -1135,9 +1141,19 @@ def homeroom_rank_frequency(
                 )
             )
         )
+        raw_first = (
+            raw_endpoint_values.get((first_exam_key, person_id))
+            if first_exam_key is not None and first_rec is not None and first_rec.status == "valid"
+            else None
+        )
+        raw_last = (
+            raw_endpoint_values.get((last_exam_key, person_id))
+            if last_exam_key is not None and last_rec is not None and last_rec.status == "valid"
+            else None
+        )
         first_last_delta = (
-            round(last_val - first_val, 4)
-            if first_val is not None and last_val is not None and same_source_col
+            round(raw_last - raw_first, 4)
+            if raw_first is not None and raw_last is not None and same_source_col
             else None
         )
         row_obj = HomeroomRankFrequencyStudent(

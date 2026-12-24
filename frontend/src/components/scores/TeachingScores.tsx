@@ -59,7 +59,9 @@ import { analysisScopeQuery, formatScore, scoreBasisLabel, sortExamsDesc } from 
 import { buildTeachingStudentsCsv, formatCoverageLine } from '@/lib/score-export'
 import {
   formatScoreBandLabel,
+  isScoresHistoryReturn,
   loadScoresState,
+  markScoresHistoryReturn,
   rangePresetsForKind,
   saveScoresState,
   type ActiveBandFilter,
@@ -395,9 +397,20 @@ export function TeachingScores() {
       pendingRestoreRef.current = null
       return
     }
-    if (saved.returnPending) {
+    const isHistoryReturn = isScoresHistoryReturn(saved)
+    if (isHistoryReturn) {
       returnPendingRef.current = true
-      saveScoresState('teaching', scopeSig, { ...saved, returnPending: false })
+      saveScoresState('teaching', scopeSig, {
+        ...saved,
+        returnPending: false,
+        returnHistoryKey: null,
+      })
+    } else if (saved.returnHistoryKey || saved.returnPending) {
+      saveScoresState('teaching', scopeSig, {
+        ...saved,
+        returnPending: false,
+        returnHistoryKey: null,
+      })
     }
     setBandWidth(saved.bandWidth === 5 || saved.bandWidth === 10 || saved.bandWidth === 20 ? saved.bandWidth : 10)
     setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
@@ -429,7 +442,7 @@ export function TeachingScores() {
         if (sorted.length > 0) {
           const saved = loadScoresState('teaching', scopeSig)
           const savedExam = saved?.exam ?? null
-          const isReturn = returnPendingRef.current || Boolean(saved?.returnPending)
+          const isReturn = returnPendingRef.current || isScoresHistoryReturn(saved)
           const matchSaved = savedExam
             ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
             : undefined
@@ -542,16 +555,47 @@ export function TeachingScores() {
     }
   }, [filteredStudents])
 
-  function persistCurrentState(extra?: { focusedPersonId?: string | null; returnPending?: boolean }) {
+  function persistCurrentState(extra?: {
+    focusedPersonId?: string | null
+    activeBandFilter?: ActiveBandFilter | null
+    scrollY?: number
+    tableScrollTop?: number
+    returnHistoryKey?: string | null
+  }) {
     saveScoresState('teaching', scopeSig, {
       exam: selectedExam,
       bandWidth,
       scoreBasis,
-      activeBandFilter,
-      focusedPersonId: extra?.focusedPersonId !== undefined ? extra.focusedPersonId : focusedPersonId,
-      scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
-      tableScrollTop: studentsTableScrollRef.current ? studentsTableScrollRef.current.scrollTop : 0,
-      returnPending: extra?.returnPending ?? false,
+      activeBandFilter:
+        extra?.activeBandFilter !== undefined ? extra.activeBandFilter : activeBandFilter,
+      focusedPersonId:
+        extra?.focusedPersonId !== undefined ? extra.focusedPersonId : focusedPersonId,
+      scrollY:
+        extra?.scrollY !== undefined
+          ? extra.scrollY
+          : typeof window !== 'undefined'
+            ? window.scrollY
+            : 0,
+      tableScrollTop:
+        extra?.tableScrollTop !== undefined
+          ? extra.tableScrollTop
+          : studentsTableScrollRef.current
+            ? studentsTableScrollRef.current.scrollTop
+            : 0,
+      returnPending: Boolean(extra?.returnHistoryKey),
+      returnHistoryKey: extra?.returnHistoryKey ?? null,
+    })
+  }
+
+  function updateTeachingBandFilter(
+    nextFilter: ActiveBandFilter | null,
+    opts?: { scrollY?: number; tableScrollTop?: number },
+  ) {
+    setActiveBandFilter(nextFilter)
+    persistCurrentState({
+      activeBandFilter: nextFilter,
+      scrollY: opts?.scrollY,
+      tableScrollTop: opts?.tableScrollTop,
     })
   }
 
@@ -563,23 +607,14 @@ export function TeachingScores() {
       sourceTab: 'bands',
       returnScrollY,
     }
-    setActiveBandFilter(nextFilter)
-    saveScoresState('teaching', scopeSig, {
-      exam: selectedExam,
-      bandWidth,
-      scoreBasis,
-      activeBandFilter: nextFilter,
-      focusedPersonId,
-      scrollY: returnScrollY,
-      tableScrollTop: 0,
-    })
+    updateTeachingBandFilter(nextFilter, { scrollY: returnScrollY, tableScrollTop: 0 })
     studentsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
   function applyTeachingPresetFilter(label: string, predicate: (row: TeachingStudentRow) => boolean) {
     if (!students) return
     const matchedIds = students.filter(predicate).map((s) => String(s.person_id))
-    setActiveBandFilter({
+    updateTeachingBandFilter({
       label,
       personIds: matchedIds,
       sourceTab: 'students',
@@ -588,7 +623,7 @@ export function TeachingScores() {
 
   function returnToBandsSection() {
     const targetY = activeBandFilter?.returnScrollY
-    setActiveBandFilter(null)
+    updateTeachingBandFilter(null, { scrollY: targetY })
     if (typeof window !== 'undefined' && typeof targetY === 'number') {
       window.scrollTo({ top: targetY, behavior: 'smooth' })
     } else {
@@ -963,7 +998,7 @@ export function TeachingScores() {
                             返回原分数段
                           </Button>
                         ) : null}
-                        <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setActiveBandFilter(null)}>
+                        <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => updateTeachingBandFilter(null)}>
                           <X className="h-3.5 w-3.5" />
                           清除筛选
                         </Button>
@@ -999,7 +1034,8 @@ export function TeachingScores() {
                         scoreBasis={scoreBasis}
                         onSelectStudent={(pid) => {
                           setFocusedPersonId(pid)
-                          persistCurrentState({ focusedPersonId: pid, returnPending: true })
+                          const historyKey = markScoresHistoryReturn()
+                          persistCurrentState({ focusedPersonId: pid, returnHistoryKey: historyKey })
                         }}
                       />
                     </div>

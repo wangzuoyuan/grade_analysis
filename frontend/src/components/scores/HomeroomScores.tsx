@@ -105,7 +105,9 @@ import { analysisScopeQuery, formatScore, sortExamsDesc } from './shared'
 import { bandBarColor, INFERNO_ANCHORS } from './band-colors'
 import {
   HOMEROOM_PRIMARY_TABS,
+  isScoresHistoryReturn,
   loadScoresState,
+  markScoresHistoryReturn,
   rangePresetsForKind,
   resolveDefaultHomeroomTab,
   resolveLegacyHomeroomTab,
@@ -789,7 +791,7 @@ export function HomeroomScores() {
   // 筛选后的学生页、聚焦行与滚动位置，不被 URL 上的初始 ?tab= 覆盖。
   useEffect(() => {
     const saved = loadScoresState('homeroom', scopeSig)
-    if (saved?.returnPending) {
+    if (isScoresHistoryReturn(saved) && saved) {
       returnPendingRef.current = true
       if (saved.tab && SCORES_TABS.has(saved.tab)) {
         setActiveTab(saved.tab)
@@ -809,8 +811,19 @@ export function HomeroomScores() {
         tableScrollTop: saved.tableScrollTop,
         focusedPersonId: saved.focusedPersonId ?? null,
       }
-      saveScoresState('homeroom', scopeSig, { ...saved, returnPending: false })
+      saveScoresState('homeroom', scopeSig, {
+        ...saved,
+        returnPending: false,
+        returnHistoryKey: null,
+      })
       return
+    }
+    if (saved && (saved.returnHistoryKey || saved.returnPending)) {
+      saveScoresState('homeroom', scopeSig, {
+        ...saved,
+        returnPending: false,
+        returnHistoryKey: null,
+      })
     }
     if (legacyResolved) {
       setActiveBandFilter(saved?.activeBandFilter ?? null)
@@ -872,7 +885,7 @@ export function HomeroomScores() {
         if (sorted.length > 0) {
           const saved = loadScoresState('homeroom', scopeSig)
           const savedExam = saved?.exam ?? null
-          const isReturn = returnPendingRef.current || Boolean(saved?.returnPending)
+          const isReturn = returnPendingRef.current || isScoresHistoryReturn(saved)
           const matchSaved = savedExam
             ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
             : undefined
@@ -1172,7 +1185,7 @@ export function HomeroomScores() {
       activeBandFilter: ActiveBandFilter | null
       focusedPersonId: string | null
       exam: string | null
-      returnPending: boolean
+      returnHistoryKey: string | null
     }>) => {
       saveScoresState('homeroom', scopeSig, {
         exam: overrides?.exam !== undefined ? overrides.exam : selectedExam,
@@ -1186,7 +1199,8 @@ export function HomeroomScores() {
           overrides?.focusedPersonId !== undefined ? overrides.focusedPersonId : focusedPersonId,
         scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
         tableScrollTop: studentsScrollElRef.current ? studentsScrollElRef.current.scrollTop : 0,
-        returnPending: overrides?.returnPending ?? false,
+        returnPending: Boolean(overrides?.returnHistoryKey),
+        returnHistoryKey: overrides?.returnHistoryKey ?? null,
       })
     },
     [scopeSig, selectedExam, activeTab, distSource, distSection, scoreBasis, activeBandFilter, focusedPersonId],
@@ -1669,7 +1683,8 @@ export function HomeroomScores() {
                                       onClick={(e) => {
                                         e.stopPropagation()
                                         setFocusedPersonId(key)
-                                        persistHomeroomState({ focusedPersonId: key, returnPending: true })
+                                        const historyKey = markScoresHistoryReturn()
+                                        persistHomeroomState({ focusedPersonId: key, returnHistoryKey: historyKey })
                                       }}
                                       className="text-brand-700 underline decoration-brand-200 underline-offset-4 hover:text-brand-900"
                                       title="查看学生个人档案（返回可定位原行）"

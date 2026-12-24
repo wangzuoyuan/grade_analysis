@@ -132,7 +132,46 @@ export interface ScoresPersistedState {
   scrollY?: number
   tableScrollTop?: number
   returnPending?: boolean
+  returnHistoryKey?: string | null
   savedAt?: number
+}
+
+const HISTORY_RESTORE_KEY_FIELD = '__scoresRestoreKey'
+
+/** 将当前浏览器历史记录条目标记为“返回恢复锚点”，返回唯一键。
+ *  只有按浏览器后退回到该条历史记录时 isScoresHistoryReturn 才为 true；
+ *  从档案主动打开 ?exam=B 等新链接会进入新的历史条目，不会误恢复旧考试与筛选。 */
+export function markScoresHistoryReturn(): string | null {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return null
+  try {
+    const currentState =
+      window.history.state && typeof window.history.state === 'object'
+        ? (window.history.state as Record<string, unknown>)
+        : {}
+    const existing = currentState[HISTORY_RESTORE_KEY_FIELD]
+    const key =
+      typeof existing === 'string' && existing.length > 0
+        ? existing
+        : `sr_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    window.history.replaceState({ ...currentState, [HISTORY_RESTORE_KEY_FIELD]: key }, '')
+    return key
+  } catch {
+    return null
+  }
+}
+
+/** 判断当前到达页面是否为离开时的那条浏览器历史记录。 */
+export function isScoresHistoryReturn(saved: ScoresPersistedState | null | undefined): boolean {
+  if (!saved?.returnHistoryKey || typeof window === 'undefined') return false
+  try {
+    const currentState =
+      window.history.state && typeof window.history.state === 'object'
+        ? (window.history.state as Record<string, unknown>)
+        : null
+    return currentState?.[HISTORY_RESTORE_KEY_FIELD] === saved.returnHistoryKey
+  } catch {
+    return false
+  }
 }
 
 function storageKey(mode: 'homeroom' | 'teaching', scopeSig: string): string {

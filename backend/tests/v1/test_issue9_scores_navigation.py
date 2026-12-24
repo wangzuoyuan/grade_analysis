@@ -665,3 +665,65 @@ def test_rank_frequency_suppresses_cross_column_total_rank_delta(client, issue9_
     assert yi["first_value"] == 100.0
     assert yi["last_value"] == 80.0
     assert yi["first_last_delta"] == -20.0
+
+
+def test_rank_frequency_preserves_percentile_precision_matches_paired_compare(client, issue9_seed, v1_seed):
+    """三轮审核 P2 回归：0.2004 -> 0.1996 频次首末差保留原始精度为 -0.08，与配对对比 delta 完全一致。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    ex_a = "2025精度对齐A"
+    ex_b = "2025精度对齐B"
+    for ex_name, ex_date, sc, pct in [
+        (ex_a, date(2025, 12, 22), 110.0, 0.2004),
+        (ex_b, date(2025, 12, 27), 111.0, 0.1996),
+    ]:
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=s.ay_id,
+                exam_name=ex_name,
+                exam_date=ex_date,
+                class_ref_id=s.h6_id,
+                identity_id=s.jia_h_id,
+                subject="数学",
+                total_type=None,
+                score=sc,
+                grade_percentile=pct,
+                source="issue9-round3-test",
+            )
+        )
+    db.commit()
+    db.close()
+
+    r_freq = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={
+            "metric": "subject:数学",
+            "exam_names": f"{ex_a},{ex_b}",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r_freq.status_code == 200, r_freq.text
+    jia_freq = next(st for st in r_freq.json()["students"] if st["person_id"] == s.jia_h_id)
+
+    r_pair = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex_a,
+            "exam_b": ex_b,
+            "metric": "subject_pct:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r_pair.status_code == 200, r_pair.text
+    jia_pair = next(st for st in r_pair.json()["students"] if st["person_id"] == s.jia_h_id)
+
+    assert jia_freq["first_value"] == 20.04
+    assert jia_freq["last_value"] == 19.96
+    assert abs(jia_freq["first_last_delta"] - (-0.08)) < 1e-6
+    assert jia_freq["first_last_delta"] == jia_pair["delta"]

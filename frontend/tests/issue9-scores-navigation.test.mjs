@@ -137,16 +137,47 @@ test('班级配对对比组件展示同人交集、剔除人数、小样本、�
   assert.match(pairedSrc, /不判无人改善/)
 })
 
-test('作用域切换清理旧筛选且带 ?tab= 深链返回时恢复 returnPending 状态', () => {
+test('作用域切换清理旧筛选且带 ?tab= 深链返回时恢复与历史记录绑定', () => {
   assert.match(teachingSrc, /if \(!saved\) \{\s*setActiveBandFilter\(null\)/)
-  assert.match(homeroomSrc, /if \(saved\?\.returnPending\)/)
-  assert.match(homeroomSrc, /returnPending: true/)
+  assert.match(homeroomSrc, /if \(isScoresHistoryReturn\(saved\) && saved\)/)
+  assert.match(homeroomSrc, /markScoresHistoryReturn\(\)/)
+  assert.match(teachingSrc, /markScoresHistoryReturn\(\)/)
+  assert.match(teachingSrc, /isScoresHistoryReturn\(saved\)/)
   assert.match(homeroomSrc, /if \(!saved\) \{\s*setActiveBandFilter\(null\)/)
   assert.match(homeroomSrc, /if \(!savedMatchesChosen\) \{/)
   assert.match(teachingSrc, /if \(!savedMatchesChosen\) \{/)
   assert.match(teachingSrc, /const isElectiveGradeSubject =/)
   assert.match(teachingSrc, /!\['语文', '数学', '英语'\]\.includes\(activeSubject\)/)
   assert.match(homeroomSrc, /s\.first_last_delta != null/)
+  // 教学侧筛选统一持久化（含清除、返回原分数段、改选常用区间）
+  assert.match(teachingSrc, /function updateTeachingBandFilter\(/)
+  assert.match(teachingSrc, /updateTeachingBandFilter\(null, \{ scrollY: targetY \}\)/)
+  assert.match(teachingSrc, /onClick=\{\(\) => updateTeachingBandFilter\(null\)\}/)
+})
+
+test('isScoresHistoryReturn 仅在后退回到离开时的浏览器历史条目时生效', () => {
+  const prevWindow = globalThis.window
+  const fakeHistory = {
+    state: null,
+    replaceState(next) {
+      this.state = next
+    },
+  }
+  globalThis.window = { history: fakeHistory }
+  try {
+    const key = nav.markScoresHistoryReturn()
+    assert.ok(key && typeof key === 'string', '应写入历史恢复锚点键')
+    const saved = { exam: 'examB', returnHistoryKey: key, activeBandFilter: { label: '90+', personIds: ['1'], sourceTab: 'bands' } }
+
+    // 路径 1：按浏览器后退回到离开时的同一历史条目 -> 允许恢复 B 与筛选
+    assert.equal(nav.isScoresHistoryReturn(saved), true)
+
+    // 路径 2：从学生档案主动打开 ?exam=B 新链接（新历史条目，无锚点键） -> 禁止覆盖目标考次
+    fakeHistory.state = null
+    assert.equal(nav.isScoresHistoryReturn(saved), false)
+  } finally {
+    globalThis.window = prevWindow
+  }
 })
 
 test('旧深链重定向保留非 ws 查询参数（如 ?tab= 与 ?exam=）', () => {
