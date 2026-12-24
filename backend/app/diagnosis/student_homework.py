@@ -293,24 +293,37 @@ def _observation(exam, pid, events, previous_day, same_day):
     if reason is None and homework["unknown_batches"] > homework["eligible"]:
         reason = "denominator_unknown_over_half"
     # C2/#15：fixed 口径下理论窗口 [考试日-N, 考试日) 与上一场窗口有交集时，
-    # 实际窗口已从上一场次日截断——如实标注截断与落在重叠区的批次日期
+    # 实际窗口已从上一场次日截断——如实标注截断与落在重叠区的应交批次
     # （这些批次不会被重复计入两场提交率；按截断口径只计入上一场或不计入）。
+    # 批次按人按批统计（同日多批不合并；分母未知批次不进任何人的分母，
+    # 不算重叠应交），日期范围单独返回，避免把天数显示成批数。
     # between_exams 区间口径天然不重叠，恒不标注。
     untruncated_start = (window_day - timedelta(days=exam["window_days"])) if (
         window_day and exam.get("window_mode") != "between_exams") else None
     truncated = bool(
         start is not None and untruncated_start is not None and start > untruncated_start)
-    overlap_dates = sorted({
-        assigned for assigned, _known, _expected, _rows in events
-        if truncated and untruncated_start <= assigned < previous_day
-    }) if truncated else []
+    overlap_batches = 0
+    overlap_first = overlap_last = None
+    if truncated and previous_day:
+        for assigned, known, expected, _rows in events:
+            if not (untruncated_start <= assigned < previous_day):
+                continue
+            if not known or pid not in expected:
+                continue
+            overlap_batches += 1
+            if overlap_first is None or assigned < overlap_first:
+                overlap_first = assigned
+            if overlap_last is None or assigned > overlap_last:
+                overlap_last = assigned
     return dict(exam_key=exam["key"], exam_name=exam["exam_name"], exam_date=day.isoformat() if day else None,
         grade=grade, basis=basis, raw_score=raw, percentile=_rounded(percentile) if basis == "grade_percentile" else None,
         achievement=_rounded(value), window_start=start.isoformat() if start else None,
         window_end=(day - timedelta(days=1)).isoformat() if day and start is not None and start < day else None,
         window_truncated=truncated,
         window_start_untruncated=untruncated_start.isoformat() if truncated else None,
-        overlap_dates=[d.isoformat() for d in overlap_dates],
+        overlap_batches=overlap_batches,
+        overlap_first_date=overlap_first.isoformat() if truncated and overlap_first else None,
+        overlap_last_date=overlap_last.isoformat() if truncated and overlap_last else None,
         homework=homework, pair_reason=reason, gain=None, submission_change=None)
 
 

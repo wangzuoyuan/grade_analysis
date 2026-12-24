@@ -205,20 +205,21 @@ def test_acceptance2_overlap_batches_disclosed_not_double_counted(client, overla
     """验收 2：两次 30 天窗口有交集时显示重叠批次，且不重复计入分母。
 
     第二场（10-21）理论窗口 [09-21, 10-21) 与首场窗口 [09-27, 10-07) 交集
-    为 [09-21, 10-07)：实际窗口从上一场次日（10-08）截断，重叠批次日期在
-    overlap_dates 列出，第二场分母仍是本场前 10 批（10 人份不翻倍）。"""
+    为 [09-21, 10-07)：实际窗口从上一场次日（10-08）截断，重叠应交批次
+    按人按批统计（overlap_batches），日期范围单独返回，第二场分母仍是本场
+    前 10 批（不翻倍）。"""
     data = _hw_get(client, overlap_world, window_days=30, window_mode='fixed')
     points = data['students'][0]['timeline']
     first, second = points[0], points[1]
-    assert first['window_truncated'] is False and first['overlap_dates'] == []
+    assert first['window_truncated'] is False and first['overlap_batches'] == 0
     assert second['window_truncated'] is True
     assert second['window_start'] == '2025-10-08'
     assert second['window_start_untruncated'] == '2025-09-21'
-    # 首场全部 10 个批次（09-27 起布置日 09-27～10-06 … 实为 day-10..day-1）
-    # 落在重叠区 [09-21, 10-07)。
-    assert len(second['overlap_dates']) == 10
-    assert second['overlap_dates'][0] == '2025-09-27'
-    assert second['overlap_dates'][-1] == '2025-10-06'
+    # 首场全部 10 批（布置日 09-27～10-06）落在重叠区 [09-21, 10-07)，
+    # 两名学生都在每批应交名单内 → 各自按批计 10。
+    assert second['overlap_batches'] == 10
+    assert second['overlap_first_date'] == '2025-09-27'
+    assert second['overlap_last_date'] == '2025-10-06'
     # 截断生效：第二场分母只含本场前 10 批（每人 10 份），不是 20 份。
     assert second['homework']['eligible'] == 10
     assert any('重叠' in c or '截断' in c for c in data['students'][0]['caveats'])
@@ -229,7 +230,103 @@ def test_acceptance2_between_exams_never_marks_truncation(client, overlap_world)
     data = _hw_get(client, overlap_world, window_mode='between_exams')
     for point in data['students'][0]['timeline']:
         assert point['window_truncated'] is False
-        assert point['overlap_dates'] == []
+        assert point['overlap_batches'] == 0
+
+
+@pytest.fixture
+def overlap_mixed_world(v1_seed, db_session):
+    """同日多批 + 部分学生应交 + 分母未知批次的截断场景。
+
+    考试 A=10-07、B=10-21（间隔 14 < 30）：第二场理论窗口 [09-21, 10-21)，
+    重叠区 [09-21, 10-07)。重叠区批次（含同日多批）：
+    - 09-25 两批均 [甲,乙] → 甲乙各 +2
+    - 09-28 两批：[甲,乙] → 各 +1；[甲] → 仅甲
+    - 10-01 两批：[甲] → 仅甲；legacy 空快照 → 分母未知，谁都不算
+    → 甲 overlap_batches=5（09-25～10-01），乙 =3（09-25～09-28）。
+    截断窗口 [10-08, 10-21) 内 10-11 两批 [甲,乙] → 每人 eligible=2。"""
+    import json
+    from datetime import timedelta
+    from app.core.context import WorkspaceContext
+    from app.db import workspace_models as wm
+
+    ay = wm.AcademicYear(name='混排截断-' + uuid4().hex[:10],
+                         start_date=date(2025, 9, 1), end_date=date(2026, 8, 31))
+    db_session.add(ay)
+    db_session.flush()
+    cls = wm.TeachingClass(academic_year_id=ay.id, subject='物理', grade=2, label='混排截断班')
+    db_session.add(cls)
+    db_session.flush()
+    people = []
+    for i in range(2):
+        person = wm.WsStudentIdentity(data_domain='teaching', display_name=f'混排学生{chr(65+i)}')
+        db_session.add(person)
+        db_session.flush()
+        people.append(person.id)
+        db_session.add(wm.TeachingClassMember(
+            teaching_class_id=cls.id, identity_id=person.id, valid_from=date(2025, 9, 1)))
+    jia, yi = people
+
+    def batch(day, expected, token, legacy=False):
+        obj = wm.HomeworkAssignment(
+            data_domain='teaching', academic_year_id=ay.id, class_ref_id=cls.id,
+            subject='物理', homework_type='混排练习',
+            assigned_date=day, batch_token=token,
+            expected_members_json='[]' if legacy else json.dumps(expected))
+        db_session.add(obj)
+        db_session.flush()
+        if not legacy:
+            for pid in expected:
+                db_session.add(wm.HomeworkSubmission(
+                    assignment_id=obj.id, person_id=pid, submission_status='submitted'))
+        return obj
+
+    for exam_day, name in ((date(2025, 10, 7), '混排测评一'), (date(2025, 10, 21), '混排测评二')):
+        db_session.add(wm.TeachingExamScope(
+            academic_year_id=ay.id, grade=2, subject='物理', exam_name=name, exam_date=exam_day))
+        db_session.flush()
+        for pid in people:
+            db_session.add(wm.ScoreFact(
+                data_domain='teaching', academic_year_id=ay.id, class_ref_id=cls.id,
+                identity_id=pid, exam_name=name, exam_date=exam_day,
+                subject='物理', score=80.0, grade_score=60.0, grade_percentile=.5,
+                teaching_exam_id=None))
+
+    batch(date(2025, 9, 25), [jia, yi], 'mix-a1')
+    batch(date(2025, 9, 25), [jia, yi], 'mix-a2')
+    batch(date(2025, 9, 28), [jia, yi], 'mix-b1')
+    batch(date(2025, 9, 28), [jia], 'mix-b2')
+    batch(date(2025, 10, 1), [jia], 'mix-c1')
+    batch(date(2025, 10, 1), None, 'mix-legacy', legacy=True)
+    batch(date(2025, 10, 11), [jia, yi], 'mix-d1')
+    batch(date(2025, 10, 11), [jia, yi], 'mix-d2')
+    db_session.commit()
+    ctx = WorkspaceContext(teacher_id=1, mode='teaching', data_domain='teaching',
+        academic_year_id=ay.id, class_ids=(cls.id,), subject='物理',
+        member_person_ids=tuple(people), as_of=date(2026, 10, 17))
+    return SimpleNamespace(db=db_session, ay=ay.id, cls=cls, pids=people,
+                           jia=jia, yi=yi, _td=timedelta)
+
+
+def test_acceptance2_overlap_counts_per_person_per_batch(client, overlap_mixed_world):
+    """审核 P2：重叠区按人按批统计，同日多批不合并、日期范围单独返回。
+
+    - 甲 5 批（09-25×2、09-28×2、10-01×1；legacy 空快照不算），乙 3 批
+      （10-01 那批乙不在应交名单）→ 两人各自计数与日期范围；
+    - 同日多批（09-25/09-28/10-01 各 2 批）全部按批计入，不按天去重。"""
+    data = _hw_get(client, overlap_mixed_world, window_days=30, window_mode='fixed')
+    second = data['students'][0]['timeline'][1]
+    assert second['window_truncated'] is True
+    assert second['overlap_batches'] == 5
+    assert second['overlap_first_date'] == '2025-09-25'
+    assert second['overlap_last_date'] == '2025-10-01'
+    yi = data['students'][1]['timeline'][1]
+    assert yi['window_truncated'] is True
+    assert yi['overlap_batches'] == 3
+    assert yi['overlap_first_date'] == '2025-09-25'
+    assert yi['overlap_last_date'] == '2025-09-28'
+    # 分母仍只含截断窗口内两批（每人 2 份），重叠区批次未重复计入。
+    assert second['homework']['eligible'] == 2
+    assert yi['homework']['eligible'] == 2
 
 
 def test_acceptance3_causal_ranking_removed(client):

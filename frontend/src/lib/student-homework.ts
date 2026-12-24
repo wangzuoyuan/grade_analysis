@@ -23,8 +23,10 @@ export interface PersonalHomeworkPoint {
   /** C2/#15：fixed 口径下理论窗口与上一场窗口重叠时为 true（实际窗口已从上一场次日截断）。 */
   window_truncated?: boolean
   window_start_untruncated?: string | null
-  /** 落在重叠区的批次日期（不会被重复计入两场提交率）。 */
-  overlap_dates?: string[]
+  /** 该生应交且落在重叠区的批次数（按批计，分母未知批次不算）。 */
+  overlap_batches?: number
+  overlap_first_date?: string | null
+  overlap_last_date?: string | null
 }
 export interface PersonalHomeworkStudent {
   person_id: number; name: string | null; alias: string | null; class_labels: string[]
