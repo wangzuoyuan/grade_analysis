@@ -37,14 +37,21 @@ class HomeworkInputSpec(BaseModel):
 
 
 class HomeworkPreviewRequest(BaseModel):
+    """#14（2026-12-24）起按**内容**录入：content 为新字段（可空，长文本）；
+    homework_type 废弃为兼容别名——旧客户端只传 homework_type 时服务端把它
+    映射为 content 存储。两者都缺 = 无内容批次（如只登记收交）。"""
+
     mode: str
     class_id: Optional[int] = None
     teaching_class_id: Optional[int] = None
     academic_year_id: Optional[int] = None
     subject: str
-    homework_type: str
+    content: Optional[str] = None
+    homework_type: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
+    # 批次来源（UI 不采集；E2 订正布置等后续来源按此扩展，默认 teacher）
+    source: Optional[str] = None
     input: HomeworkInputSpec
 
 
@@ -57,6 +64,7 @@ class HomeworkPatchRequest(BaseModel):
     rows: Optional[List[HomeworkRowInput]] = None
     due_date: Optional[str] = None
     assigned_date: Optional[str] = None
+    content: Optional[str] = None
     homework_type: Optional[str] = None
     subject: Optional[str] = None
 
@@ -98,7 +106,9 @@ class HomeworkExistingBatch(BaseModel):
 
 class HomeworkPreviewAssignment(BaseModel):
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
     expected_members: List[HomeworkPersonBrief]
@@ -140,7 +150,9 @@ class HomeworkAssignmentListItem(HomeworkRateStats):
     assignment_id: int
     data_domain: str
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类，恒非空）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
     revision: int
@@ -171,7 +183,9 @@ class HomeworkAssignmentDetail(HomeworkRateStats):
     data_domain: str
     academic_year_id: int
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类，恒非空）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
     revision: int
@@ -213,7 +227,9 @@ class HomeworkStudentEvent(BaseModel):
     assignment_id: int
     assigned_date: str
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类，恒非空）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     status: str
     evaluation: Optional[str] = None
     # 批次归属域（2026-10-24 单账本口径）：与当前工作台域不同 = 跨域共享
@@ -225,7 +241,9 @@ class HomeworkConflictBatch(BaseModel):
     """冲突日里同一学科同一天的两侧批次（一行一个域）。"""
 
     assignment_id: int
+    # homework_type 兼容保留（值 = content 或旧种类）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     data_domain: str
     status: str
 
@@ -263,7 +281,9 @@ class HomeworkRecentMissing(BaseModel):
     assignment_id: int
     assigned_date: str
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
 
 
 class HomeworkWarningStudent(BaseModel):

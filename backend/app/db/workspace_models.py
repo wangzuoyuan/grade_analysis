@@ -686,10 +686,13 @@ class ImportBatch(Base):
 class HomeworkAssignment(Base):
     """作业布置批次（契约 §2.1，R10 冻结最小契约；完整录入/预警规则属 P5）。
 
-    subject（学科）与 homework_type（作业种类）分列，绝不混用；
-    batch_token 为幂等键：重试同 token 不新增批次，一天同科同种类多份
-    作业各自持不同 token。expected_members_json 为应交成员快照（提交率
-    分母以此为准，不取当天班级人数）。"""
+    #14（2026-12-24）起作业按**内容**录入：content 为新内容字段（长文本，
+    可空——班主任侧常只登记收交不写内容）；homework_type（作业种类）废弃
+    为兼容列，仅历史批次保留旧分类值、且只在缺 content 时作历史说明，
+    新批次恒 NULL。同日同科多份作业靠批次 ID（batch_token 幂等键）区别，
+    不再依赖种类。expected_members_json 为应交成员快照（提交率分母以此
+    为准，不取当天班级人数）。source 记录批次来源（teacher=教师录入；
+    E2 订正布置等后续来源经 preview 请求 source 字段扩展）。"""
     __tablename__ = "homework_assignment"
     id = Column(Integer, primary_key=True)
     data_domain = Column(String(16), nullable=False)
@@ -699,13 +702,20 @@ class HomeworkAssignment(Base):
     class_ref_id = Column(Integer, nullable=False)
     academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
     subject = Column(String(32), nullable=False)
-    homework_type = Column(String(32), nullable=False)
+    # 旧种类列：NOT NULL 约束已解除（迁移 0027），停止新写入，仅历史值兼容读取
+    homework_type = Column(String(32), nullable=True)
+    # 作业内容（长文本，可空）；展示与筛选口径见 api/homework.py 的 _effective_content
+    content = Column(Text, nullable=True)
     assigned_date = Column(Date, nullable=False)
     due_date = Column(Date, nullable=True)
     batch_token = Column(String(64), nullable=False, unique=True)
     expected_members_json = Column(Text, nullable=False)
     revision = Column(Integer, nullable=False, default=1)
     status = Column(String(16), nullable=False, default="active")
+    # 批次来源（#14 为 E2 保留）：teacher=教师工作台录入；后续来源（如
+    # E2 订正布置）经 preview 请求 source 字段持久化，UI 不采集。
+    # server_default 保证裸 SQL 写入方（迁移/备份恢复脚本）不受影响（同 0010 惯例）
+    source = Column(String(32), nullable=False, default="teacher", server_default="teacher")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

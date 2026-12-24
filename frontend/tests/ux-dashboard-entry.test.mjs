@@ -73,19 +73,20 @@ test('作业录入默认为智能文本，全员已交零例外可预览', () =>
 test('智能录入按旧教学用语解析姓名、作业、评价、出勤和全交', () => {
   const parse = loadSmartParser()
   const one = parse('张三校本优秀')
-  assert.equal(one.homeworkType, '校本作业')
+  // #14 取消自动分类：内容原样保留（不再归一为「校本作业」），姓名仍按剥离正则提取
+  assert.equal(one.content, '张三校本')
   assert.equal(JSON.stringify(one.input), JSON.stringify({
     kind: 'detailed', rows: [{ name_or_alias: '张三', status: 'submitted', evaluation: '优秀' }],
   }))
 
   const quality = parse('校本差：吴六、赵七')
-  assert.equal(quality.homeworkType, '校本作业')
+  assert.equal(quality.content, '校本')
   assert.deepEqual(Array.from(quality.input.rows, (row) => `${row.name_or_alias}:${row.status}:${row.evaluation}`), [
     '吴六:submitted:差', '赵七:submitted:差',
   ])
 
   const missing = parse('订正缺交：李四、王五')
-  assert.equal(missing.homeworkType, '试卷订正')
+  assert.equal(missing.content, '订正')
   assert.deepEqual(Array.from(missing.input.rows, (row) => `${row.name_or_alias}:${row.status}`), [
     '李四:missing', '王五:missing',
   ])
@@ -95,7 +96,7 @@ test('智能录入按旧教学用语解析姓名、作业、评价、出勤和�
   assert.equal(attendance.input.rows[0].status, 'missing')
 
   const full = parse('周末作业：全交')
-  assert.equal(full.homeworkType, '周末作业')
+  assert.equal(full.content, '周末作业')
   assert.equal(JSON.stringify(full.input), JSON.stringify({ kind: 'full', exceptions: [] }))
 
   const forgot = parse('张三忘带作业本')
@@ -138,7 +139,7 @@ test('智能录入按旧教学用语解析姓名、作业、评价、出勤和�
 
   // 完整真实用例：作业种类 + 全交 + 迟到例外 + 缺交例外
   const fullWithAtt = parse('电阻率测量：全交\n迟到：秦五、宋彦瞳\n缺交：秦二十六、秦六')
-  assert.equal(fullWithAtt.homeworkType, '电阻率测量')
+  assert.equal(fullWithAtt.content, '电阻率测量')
   assert.equal(fullWithAtt.input.kind, 'full')
   assert.equal(fullWithAtt.input.exceptions.length, 4)
   const excMap = Object.fromEntries(fullWithAtt.input.exceptions.map((r) => [r.name_or_alias, r]))

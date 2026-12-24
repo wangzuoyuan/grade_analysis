@@ -1,4 +1,4 @@
-# P5 接口契约：作业批次 / 双向共享 / 预警 / 相关性 / 学期（v1.7，2026-11-09 PATCH 学科修改补教学域授权校验（原校验引用不存在的 ctx.authorized_subjects 必 500，从未生效）；v1.6=2026-11-05 出勤异常注记扩展到已交行；v1.5=2026-10-27 按天映射跨学科扩展；v1.4=2026-10-26 删除改物理删除 + 按天映射；v1.3=2026-10-25 冲突配对收窄到同作业种类）
+# P5 接口契约：作业批次 / 双向共享 / 预警 / 相关性 / 学期（v1.8，2026-12-24 #14 作业改为按内容与批次录入（content 新字段、homework_type 废弃为兼容别名、取消面向教师的种类选择/自动分类/按种类筛选，批次来源 source 为 E2 预留）；v1.7=2026-11-09 PATCH 学科修改补教学域授权校验（原校验引用不存在的 ctx.authorized_subjects 必 500，从未生效）；v1.6=2026-11-05 出勤异常注记扩展到已交行；v1.5=2026-10-27 按天映射跨学科扩展；v1.4=2026-10-26 删除改物理删除 + 按天映射；v1.3=2026-10-25 冲突配对收窄到同作业种类）
 
 依 `docs/planning/03-architecture.md` §4、`05-acceptance.md`（H01–H06）、
 ADR-008 与 `docs/baseline/api-diff.md`（B5/D3）起草；表结构沿用 p1-api.md v2 §2.1（R10 已落地，
@@ -6,7 +6,27 @@ ADR-008 与 `docs/baseline/api-diff.md`（B5/D3）起草；表结构沿用 p1-ap
 
 ## 0. 核心语义（全端点统一执行，违反即返工）
 
-- `subject`（学科）与 `homework_type`（作业种类）分列；同日同科同种类多份作业 = 多个
+- **v1.8（2026-12-24 #14）作业按内容与批次录入**：批次新增 `content`（作业内容，可空长
+  文本）与 `source`（批次来源，恒非空，默认 `teacher`；E2 订正布置等后续来源经 preview
+  请求 `source` 字段扩展，UI 不采集）。**作业种类（homework_type）废弃**：
+  - 面向教师的种类选择、自动分类、按种类筛选统计一律取消；`input.kind`（录入模式）
+    保留不变，普通保存不弹标签、不调用 AI。
+  - 请求侧兼容：preview/PATCH 仍接受 `homework_type`，服务端把它映射为 `content`
+    存储（废弃别名）；筛选参数（列表/看板/预警/相关性 `homework_type`）按"批次内容"
+    匹配（见 `_effective_content`），旧客户端按旧种类名筛旧批次仍命中。
+  - 存储侧：homework_type 列解除 NOT NULL（迁移 0027），新批次恒 NULL，历史批次的
+    旧分类值原样保留；**旧分类仅在缺少 content 时作历史说明**（读取口径
+    `_effective_content = content or homework_type`）。
+  - 响应侧兼容：所有批次对象的 `homework_type` 字段保留且恒为字符串（值 =
+    `_effective_content`，即内容或历史种类），新增 `content` 字段（可为 null）；
+    新消费方一律读 `content`。
+  - 同日同科多份作业靠**批次 ID**（batch_token 幂等键）区别，不再依赖种类；preview
+    的 existing_batches 提示不再按种类过滤（同日同科全部 active 批次）。
+  - 跨域单账本阻断判定键从"同作业种类"平移到"同内容"（`_effective_content` strip 后
+    精确相等，两侧都无内容也视为同一份候选）：同日同学科对侧已有同内容批次 → 422；
+    内容不同 = 两份不同作业，放行，preview warnings 另提示教师自行判断。连缺冲突日
+    配对（v1.3 口径）同步平移到内容键。
+- `subject`（学科）与作业内容分列；同日同科多份作业 = 多个
   assignment（不同 batch_token），绝不合并。
 - 应交分母 = assignment.expected_members_json（确认时快照），不是当天班级人数；快照按规则
   扣除 excused 后为有效分母。旧迁移批次按原班级与事件日有效成员恢复名单。

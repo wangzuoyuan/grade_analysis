@@ -765,6 +765,8 @@ def get_homework_dataset(
     - 对 migration: 开头且 expected_members_json 为空的历史迁移批次，自动按布置日班级有效成员
       还原应交名单，并标注 expected_members_source；
     - expand_implicit_submitted=True 时按还原后的完整应交名单展开隐式已交记录。
+    - homework_types 参数按"批次内容"匹配（#14 起作业种类废弃：content 优先、
+      历史种类回退；新批次 homework_type 列恒 NULL，content 为作业内容）。
     """
     domains, err = _normalize_domains(data_domain, policy)
     if err:
@@ -832,7 +834,15 @@ def get_homework_dataset(
     if subjects:
         where.append(_in_clause("ha.subject", [str(x) for x in subjects], params))
     if homework_types:
-        where.append(_in_clause("ha.homework_type", [str(x) for x in homework_types], params))
+        # #14（2026-12-24）作业种类废弃：筛选参数按"批次内容"匹配
+        # （ha.content 优先、历史种类回退），与 API 读侧口径一致
+        content_clauses = []
+        for x in homework_types:
+            content_clauses.append(
+                "(COALESCE(TRIM(ha.content), TRIM(ha.homework_type)) = ?)"
+            )
+            params.append(str(x))
+        where.append("(" + " OR ".join(content_clauses) + ")")
     if norm_from:
         where.append("ha.assigned_date >= ?")
         params.append(norm_from)
@@ -900,7 +910,8 @@ def get_homework_dataset(
                 f"{class_label_sql} AS class_label, "
                 f"{grade_sql} AS grade, "
                 f"ha.academic_year_id, ay.name AS academic_year_name, "
-                f"ha.subject, ha.homework_type, ha.assigned_date, ha.due_date, "
+                f"ha.subject, ha.homework_type, ha.content, ha.source, "
+                f"ha.assigned_date, ha.due_date, "
                 f"ha.batch_token, ha.expected_members_json, ha.status, ha.revision "
                 f"{joins}{where_sql} "
                 f"ORDER BY ha.assigned_date DESC, ha.id DESC LIMIT ? OFFSET ?",

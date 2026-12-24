@@ -115,12 +115,13 @@ def _correlation(pairs):
 
 
 def _homework_events(db, ctx, subject, homework_type):
-    """Read projected snapshots once per batch, never once per student/exam."""
+    """Read projected snapshots once per batch, never once per student/exam.
+    #14 起 homework_type 按"批次内容"匹配（hw._effective_content）。"""
     candidates = []
     for a, mapping in hw._visible_assignments(db, ctx, active_only=True):
         if a.subject == "考勤" or a.subject != subject:
             continue
-        if homework_type and a.homework_type != homework_type:
+        if homework_type and hw._effective_content(a) != homework_type:
             continue
         candidates.append((a, mapping))
     # 按天映射（2026-10-26）：当天其他批次登记的请假/出勤异常修正行口径
