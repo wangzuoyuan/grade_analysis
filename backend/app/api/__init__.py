@@ -83,6 +83,7 @@ def create_api_router() -> APIRouter:
     from app.api import teaching_class_management
     from app.diagnosis import attention_router
     from app.api import chat as chat_module
+    from app.api import ai_models  # C3 #16：AI 模型连接管理与按用途选取（仅追加本行 include）
     from app.api import homework as homework_module
     from app.api import imports as imports_module
     from app.api import scores, shared, students, students_mgmt
@@ -110,6 +111,7 @@ def create_api_router() -> APIRouter:
     router.include_router(students_mgmt.router)
     router.include_router(homework_module.router)
     router.include_router(chat_module.router)
+    router.include_router(ai_models.router)
     router.include_router(diagnosis_router_module.router)
     router.include_router(changes_router.router)
     router.include_router(types_router.router)

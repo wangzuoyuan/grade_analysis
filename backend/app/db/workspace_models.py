@@ -1148,3 +1148,62 @@ class WsMissedAlertSample(Base):
             "batch_id",
         ),
     )
+
+
+class WsAiModelConnection(Base):
+    """AI 模型连接（C3 / #16，迁移 0026）：多模型连接与用途分配的主表。
+
+    - 沿用既有 OpenAI / Anthropic 两协议；一个连接 = 一组（协议、地址、
+      密钥、模型名）。api_key 仅后端保存：API 响应一律掩码，绝不回显。
+    - enabled=0 表示停用（可随时恢复为 1）；停用连接不参与用途解析。
+    - abilities_json 记录三项能力的实测结果（文字/图像/结构化，含配置
+      指纹 _fp），未经 test 端点验证的能力一律 untested——未验证图像
+      能力时不承诺处理试卷。
+    - 删除前须经用途引用检查（ws_ai_purpose_binding），被引用不可删。
+    """
+
+    __tablename__ = "ws_ai_model_connection"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(64), nullable=False)
+    provider = Column(String(16), nullable=False)  # 'anthropic' | 'openai'
+    base_url = Column(String(255), nullable=False, default="")
+    api_key = Column(String(512), nullable=False, default="")  # 仅后端保存，对外掩码
+    model = Column(String(128), nullable=False)
+    max_tokens = Column(Integer, nullable=True)  # None = 默认 16384（仅 Anthropic 分支使用）
+    enabled = Column(Integer, nullable=False, default=1)
+    abilities_json = Column(JSON, nullable=True)
+    remark = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "provider IN ('anthropic', 'openai')", name="ck_ai_conn_provider"
+        ),
+        CheckConstraint("enabled IN (0, 1)", name="ck_ai_conn_enabled"),
+        UniqueConstraint("name", name="uq_ai_conn_name"),
+    )
+
+
+class WsAiPurposeBinding(Base):
+    """AI 用途 → 连接绑定（C3 / #16，迁移 0026）。
+
+    purpose 四类：chat（对话助手）/ paper_parse（试卷解析，供 D5 #21）/
+    homework_link（作业关联，供 E3 #26，默认关闭——无绑定行即关闭）/
+    report（学情报告）。解析优先级：绑定且连接启用 → 生效；否则 chat 用途
+    回退环境配置（旧行为），其余用途视为未配置。禁止解析失败时静默换用
+    其他连接/协议（材料不转发另一家）。"""
+
+    __tablename__ = "ws_ai_purpose_binding"
+    purpose = Column(String(32), primary_key=True)
+    connection_id = Column(
+        Integer, ForeignKey("ws_ai_model_connection.id"), nullable=True
+    )
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "purpose IN ('chat', 'paper_parse', 'homework_link', 'report')",
+            name="ck_ai_purpose",
+        ),
+    )

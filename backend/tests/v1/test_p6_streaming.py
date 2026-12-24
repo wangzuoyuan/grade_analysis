@@ -123,8 +123,8 @@ def _install(monkeypatch, messages):
     from app.chat.config import ChatConfig
 
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(
             provider="anthropic", api_key="test-key", base_url="", model="test-model"
         ),
     )

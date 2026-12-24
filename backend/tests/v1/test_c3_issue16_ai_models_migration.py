@@ -1,0 +1,126 @@
+"""0024 -> 0025（ws_ai_model_connection / ws_ai_purpose_binding）旧库升级演练。
+
+可升级、旧数据原样、可回退、单一 head。在独立临时 EXAM_TRACKER_DIR 中以
+子进程运行 alembic（与部署同一路径），分别从 0023（直升路径）与 0024
+（已含 #11 目标线的库升级路径）演练：
+
+- 0023 → head：#11 的 ws_goal_line 与本单两张 AI 连接表同时就位，既有数据逐列不变；
+- 0024 → head：仅追加本单两表，#11 已有记录逐列不变；
+- 回退 0024：本单两表被移除、其余数据完整（迁移可恢复）；
+- 链头单一且与 ALEMBIC_HEAD 常量一致。
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _run(script: str, tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    (tmp_path / "data").mkdir(exist_ok=True)
+    (tmp_path / "backups").mkdir(exist_ok=True)
+    env = {**os.environ, "EXAM_TRACKER_DIR": str(tmp_path / "data"),
+           "EXAM_TRACKER_BACKUP_DIR": str(tmp_path / "backups"), "PYTHONPATH": str(root)}
+    result = subprocess.run([sys.executable, "-c", script], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+SEED_0023 = r'''
+from sqlalchemy import text
+from app.db.schema import ensure_app_schema, _alembic_config
+from app.db.models import engine
+from alembic import command
+
+ensure_app_schema()
+cfg = _alembic_config()
+command.downgrade(cfg, "0023")
+with engine.begin() as c:
+    # 旧结构（0023 及以前）数据：学年 + 身份 + 成绩行
+    c.execute(text("INSERT INTO academic_year(id,name,start_date,end_date) VALUES(1,'合成C3学年','2030-09-01','2031-08-31')"))
+    c.execute(text("INSERT INTO ws_student_identity(id,data_domain,display_name) VALUES(1,'teaching','合成C3学生')"))
+    c.execute(text("INSERT INTO score_fact(data_domain,academic_year_id,exam_name,exam_date,class_ref_id,identity_id,subject,total_type,subject_key,total_key,score,grade_score,source,data_revision,exam_date_precision,field_sources) VALUES('teaching',1,'合成C3考试','2030-11-01',1,1,'物理','', '', '',91.0,66.0,'synthetic',1,'day','{}')"))
+    tables = ["academic_year", "ws_student_identity", "score_fact"]
+    columns = {t: [r[1] for r in c.execute(text("PRAGMA table_info(" + t + ")"))] for t in tables}
+    before = {t: c.execute(text("SELECT " + ",".join(columns[t]) + " FROM " + t + " ORDER BY id")).fetchall() for t in tables}
+
+command.upgrade(cfg, "head")
+with engine.connect() as c:
+    # 单一 head 且与常量一致
+    from app.db.schema import ALEMBIC_HEAD
+    assert c.execute(text("SELECT COUNT(*) FROM alembic_version")).scalar() == 1
+    assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD
+    # 旧数据逐列不变
+    for t in tables:
+        assert c.execute(text("SELECT " + ",".join(columns[t]) + " FROM " + t + " ORDER BY id")).fetchall() == before[t], t
+    # #11 的表与本单两张 AI 表同时就位
+    names = {r[0] for r in c.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
+    assert "ws_goal_line" in names
+    assert "ws_ai_model_connection" in names
+    assert "ws_ai_purpose_binding" in names
+print("0023->head OK")
+'''
+
+SEED_0024 = r'''
+from sqlalchemy import text
+from app.db.schema import ensure_app_schema, _alembic_config
+from app.db.models import engine
+from alembic import command
+
+ensure_app_schema()
+cfg = _alembic_config()
+command.downgrade(cfg, "0024")
+with engine.begin() as c:
+    # 0024 已就位的库：一条 #11 目标线记录（逐列核对升级前后不变）
+    c.execute(text("INSERT INTO ws_goal_line(lineage_key,version_no,data_domain,metric,line_value,band_width,direction,source,enabled) VALUES('synthetic-c3',1,'teaching','raw_score',90.0,2,'higher_better','teacher',1)"))
+    before_goal = c.execute(text("SELECT id,lineage_key,version_no,data_domain,metric,line_value,band_width,direction,source,enabled FROM ws_goal_line ORDER BY id")).fetchall()
+
+# 0024 -> head：仅追加本单两表
+command.upgrade(cfg, "head")
+with engine.begin() as c:
+    from app.db.schema import ALEMBIC_HEAD
+    assert c.execute(text("SELECT COUNT(*) FROM alembic_version")).scalar() == 1
+    assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD
+    # #11 记录逐列不变
+    assert c.execute(text("SELECT id,lineage_key,version_no,data_domain,metric,line_value,band_width,direction,source,enabled FROM ws_goal_line ORDER BY id")).fetchall() == before_goal
+    # 本单两表可用且可写：连接 + 用途绑定（含 FK 约束生效）
+    c.execute(text("INSERT INTO ws_ai_model_connection(id,name,provider,base_url,api_key,model,max_tokens,enabled) VALUES(1,'合成连接','anthropic','https://gw.example','sk-synthetic','claude-synthetic',16384,1)"))
+    c.execute(text("INSERT INTO ws_ai_purpose_binding(purpose,connection_id) VALUES('chat',1)"))
+    assert c.execute(text("SELECT COUNT(*) FROM ws_ai_purpose_binding WHERE purpose='chat' AND connection_id=1")).scalar() == 1
+
+# 回退演练：head -> 0024，本单两表移除、其余数据完整（迁移可恢复）
+command.downgrade(cfg, "0024")
+with engine.connect() as c:
+    names = {r[0] for r in c.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
+    assert "ws_ai_model_connection" not in names
+    assert "ws_ai_purpose_binding" not in names
+    assert "ws_goal_line" in names
+    assert c.execute(text("SELECT COUNT(*) FROM ws_goal_line")).scalar() == 1
+print("0024->head->0024 OK")
+'''
+
+
+def test_upgrade_from_0023_to_head(tmp_path):
+    _run(SEED_0023, tmp_path)
+
+
+def test_upgrade_from_0024_and_rollback(tmp_path):
+    _run(SEED_0024, tmp_path)
+
+
+def test_single_head_matches_constant():
+    """迁移链单一 head，且与 ALEMBIC_HEAD 内置常量一致（漂移防御）。"""
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    heads = ScriptDirectory.from_config(cfg).get_heads()
+    assert heads == ["0025"], heads
+
+    from app.db.schema import ALEMBIC_HEAD
+
+    assert ALEMBIC_HEAD == "0025"

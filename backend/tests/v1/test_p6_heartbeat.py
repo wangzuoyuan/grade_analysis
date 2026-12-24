@@ -22,8 +22,8 @@ def _slow_anthropic(monkeypatch, delay: float):
     from app.chat.config import ChatConfig
 
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(
             provider="anthropic", api_key="test-key", base_url="", model="test-model"
         ),
     )
@@ -79,8 +79,8 @@ def test_ping_frames_while_model_slow_openai(v1_seed, client, monkeypatch):
 
     monkeypatch.setattr(chat_module, "_CHAT_PING_INTERVAL", 0.05)
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(
             provider="openai", api_key="test-key", base_url="", model="test-model"
         ),
     )
@@ -221,8 +221,8 @@ def _anthropic_scripted(monkeypatch):
     from app.chat.config import ChatConfig
 
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(
             provider="anthropic", api_key="test-key", base_url="", model="test-model"
         ),
     )

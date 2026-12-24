@@ -43,12 +43,11 @@ def _frames(text: str) -> list:
 
 @pytest.fixture()
 def no_model_key(monkeypatch):
-    """伪造"未配置 Key"：探测函数返回空 api_key（不依赖真实 .env/环境变量）。"""
-    from app.chat.config import ChatConfig
-
+    """伪造"未配置模型"：按用途解析返回 None（C3 #16 语义：绑定缺失且环境
+    无 Key；不依赖真实 .env/环境变量）。"""
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(provider="anthropic", api_key="", base_url="", model="test-model"),
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: None,
     )
 
 
@@ -58,8 +57,8 @@ def fake_model(monkeypatch):
     from app.chat.config import ChatConfig
 
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(provider="anthropic", api_key="test-key", base_url="", model="test-model"),
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(provider="anthropic", api_key="test-key", base_url="", model="test-model"),
     )
 
     class _Block:
@@ -91,8 +90,8 @@ def scripted_model(monkeypatch):
     from app.chat.config import ChatConfig
 
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(provider="anthropic", api_key="test-key", base_url="", model="test-model"),
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(provider="anthropic", api_key="test-key", base_url="", model="test-model"),
     )
     holder: dict = {"responses": [], "calls": [], "on_call": None}
 
@@ -142,8 +141,8 @@ def scripted_openai_model(monkeypatch):
     from app.chat.config import ChatConfig
 
     monkeypatch.setattr(
-        "app.api.chat.get_chat_config",
-        lambda: ChatConfig(provider="openai", api_key="test-key", base_url="", model="test-model"),
+        "app.api.chat.resolve_model_config",
+        lambda purpose="chat", db=None: ChatConfig(provider="openai", api_key="test-key", base_url="", model="test-model"),
     )
     holder: dict = {"responses": [], "calls": [], "on_call": None}
 
@@ -215,7 +214,8 @@ def test_create_session_without_model_key_409_no_half_open(v1_seed, client, no_m
     assert r.status_code == 409, r.text
     body = r.json()
     assert body["error"] == "workspace_not_configured"
-    assert "ANTHROPIC_API_KEY" in body["detail"]
+    # C3 #16：detail 引导设置页「AI 模型连接」（不再指向具体 env 变量名）
+    assert "AI 模型连接" in body["detail"]
 
     from app.db.models import SessionLocal
     from app.db.workspace_models import ChatSession

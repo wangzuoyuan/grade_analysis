@@ -56,6 +56,9 @@ INTERNAL_HIDDEN_TABLES: frozenset[str] = frozenset({
     "migration_run",
     "source_map",
     "source_projection_map",
+    # C3 #16：AI 模型连接与用途绑定（含明文 api_key，绝不向 MCP 暴露）
+    "ws_ai_model_connection",
+    "ws_ai_purpose_binding",
 })
 
 # 旧版单应用冻结遗留表与迁移归档暂存表（默认隐藏，避免与新版工作台表混淆；

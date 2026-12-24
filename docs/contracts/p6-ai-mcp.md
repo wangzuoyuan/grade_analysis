@@ -2,6 +2,16 @@
 
 v2 依评审意见 Q01–Q03/Q09 修订；v1 其余条款继续有效。
 
+**2026-12-24 AI 模型连接与按用途选取（v3，C3 / #16）**：新增多模型连接管理
+（`/api/v1/ai-models`，见 §3.1），聊天链路改按用途解析（§3.2）——绑定连接
+优先、对话用途回退环境配置，其余用途未绑定即未配置；解析失败绝不静默换用
+其他连接或另一家协议。密钥仅后端保存（表 `ws_ai_model_connection`，迁移
+0025；不在 MCP 可见表内），API 只回掩码。能力实测 text/image/structured
+分别进行，未验证图像能力不承诺处理试卷；作业关联用途默认关闭。向 D5（#21
+系统内解析）与 E3（#26 作业关联）交付 `resolve_model_config(purpose, db)`、
+`GET /api/v1/ai-models/purposes/{purpose}/status`（含 image_verified 门）与
+统一错误语义。
+
 **2026-11-15 Anthropic 分支真流式（v2.4，方案二）**：`_stream_anthropic_reply`
 每轮优先 `stream=True`——text 增量随生成逐帧转发（打字机）、tool_use 参数
 流内拼装（input_json_delta）并在 content_block_stop 即时执行（不再等整份
@@ -211,12 +221,64 @@ HTTP 端点下线（404，主守卫 tests/test_mcp.py，冒烟 tests/v1/test_p6_
 
 ## 3. 模型与配置
 
-- 沿用既有 chat/config 探测（环境变量供 key，不写库不进报告）；无 key → 会话创建 409
-  workspace_not_configured（detail 引导配置），不半开。
+### 3.1 多模型连接管理（v3，C3 / #16，迁移 0025）
+
+- 表 `ws_ai_model_connection`（id、name 唯一、provider('anthropic'|'openai')、
+  base_url、api_key、model、max_tokens、enabled、abilities_json、remark、
+  created_at/updated_at）与 `ws_ai_purpose_binding`（purpose 主键
+  ('chat'|'paper_parse'|'homework_link'|'report')、connection_id FK）。
+  两表均为 MCP 隐藏表（含明文密钥，绝不向 MCP / 导出暴露）。
+- 端点（`backend/app/api/ai_models.py`，全部在登录保护之内）：
+  - `GET /api/v1/ai-models` → 连接清单（密钥只回 `api_key_set` + 掩码
+    `api_key_masked`）+ 四用途绑定状态 + `env_fallback` 视图；
+  - `POST /api/v1/ai-models`（新增）/ `PUT /ai-models/{id}`（编辑：api_key
+    缺省=保持不变、空串=清空、非空=替换）/ `POST /ai-models/{id}/enabled`
+    （停用恢复）/ `DELETE /ai-models/{id}`（删除检查：仍被用途绑定 →
+    409 `ai_connection_in_use` 并列出用途，先解绑再删）；
+  - `POST /api/v1/ai-models/{id}/test` `{capability: text|image|structured}`：
+    对该连接做一次最小化真实调用（30s 超时、64 token 预算，图像用合成
+    PNG、结构化 Anthropic 走 tool_choice 强制 / OpenAI 走 response_format），
+    结果写回 abilities_json 并返回；超时/限流/仅文字/无效 JSON 一律如实记
+    failed 与脱敏 detail，绝不改测其他连接或另一家协议；
+  - `PUT /api/v1/ai-models/purposes/{purpose}` `{connection_id|null}`：绑定 /
+    换绑 / 解绑（换绑是设置页显式操作，非静默切换；解绑后 chat 回落环境
+    配置、homework_link 回到默认关闭）；
+  - `POST /api/v1/ai-models/import-env`：把既有环境配置
+    （CHAT_PROVIDER + ANTHROPIC_*|OPENAI_*）导入为可编辑连接并绑定为默认
+    对话配置（chat 已有显式绑定时绝不覆盖）；环境无 key → 409
+    workspace_not_configured；
+  - `GET /api/v1/ai-models/purposes/{purpose}/status` → 单用途能力检查
+    （configured/provider/model/image_verified/abilities），D5/E3 调用前核查。
+- 参数类错误统一 422 `invalid_scope_param`；连接不存在 404
+  `resource_out_of_scope`；删除冲突 409 `ai_connection_in_use`。
+
+### 3.2 按用途解析（v3 取代「单一环境探测」；环境读取优先级与回退保留）
+
+- 解析顺序（`app.chat.config.resolve_model_config(purpose, db)`）：
+  ①该用途绑定的启用连接（api_key 非占位符）→ ②chat 用途回退
+  `get_chat_config()` 环境读取（.env 优先于 shell env 的内部优先级不变——
+  旧配置原样启动能聊天）→ ③其余用途返回 None（未配置）。
+- 聊天链路：`create_chat_session` 与 `_stream_session_reply` 改用
+  `resolve_model_config("chat", db)`；无可用模型 → 409
+  workspace_not_configured（创建）或流内 `key_not_configured` 帧（发送），
+  detail 引导设置页「AI 模型连接」，不再指向具体 env 变量名。整轮流固定
+  使用流开始时解析出的同一连接，绝不中途静默换用其他连接/协议；解析失败
+  （如 paper_parse 绑定停用）只报本用途不可用，绝不把材料转发另一家。
+- 能力承诺线：`image_verified` = 绑定连接 abilities.image 实测 ok；未验证
+  时 UI 与状态接口均不承诺处理试卷（D5 接入前须先实测）。homework_link
+  默认关闭（无绑定行即不启用，E3 必须处理未配置态）。
+
+### 3.3 既有条款（继续有效）
+
 - 回答长度上限 `CHAT_MAX_TOKENS`（缺省 16384，仅 Anthropic 分支作为 max_tokens 传入——
   该接口必填；OpenAI 分支不传 max_tokens、不设上限）。命中上限被截断时，text 帧末尾
-  追加「（回答达到长度上限被截断，可继续追问让我接着说。）」提示。
+  追加「（回答达到长度上限被截断，可继续追问让我接着说。）」提示。连接级
+  max_tokens（ws_ai_model_connection.max_tokens）优先于环境值。
 - 流式实现沿用 H 版 SSE 帧格式；生成中工作台切换/关联撤销由前端中止流 + 后端下一请求 409 兜底。
+- 密钥安全红线（v3 重申）：api_key 仅后端保存（数据库 + backend/.env），
+  API 响应、日志、备份导出说明、MCP 与公开配置一律只出现掩码；备份
+  db.sqlite 含密钥须妥善保管（备份页既有说明沿用）；错误 detail 经脱敏
+  （密钥原文替换为 ***）。
 
 ## 4. MCP（只读，A01 一致性）
 
