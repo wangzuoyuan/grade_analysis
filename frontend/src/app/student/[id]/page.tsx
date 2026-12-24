@@ -22,6 +22,7 @@ import { useParams } from 'next/navigation'
 import {
   LineChart,
   Line,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip as RTooltip,
   XAxis as RXAxis,
@@ -34,14 +35,17 @@ import {
   ChevronLeft,
   Hash,
   Minus,
+  Target,
   TrendingUp,
 } from 'lucide-react'
 
 import {
   homeworkSemesters,
   fetchStudent,
+  fetchStudentGoalLines,
   fetchTeachingStudents,
   listTerms,
+  type GoalStudentResponse,
   type StudentProfile,
   type TeachingStudentsResponse,
 } from '@/lib/api-v1'
@@ -199,6 +203,7 @@ export default function StudentPage() {
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
+  const [goalLines, setGoalLines] = useState<GoalStudentResponse | null>(null)
   const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
   const [terms, setTerms] = useState<TermWindow[]>([])
   const [localTermId, setLocalTermId] = useState<string | null>(null)
@@ -221,6 +226,7 @@ export default function StudentPage() {
     setError(null)
     setProfile(null)
     setRanks(new Map())
+    setGoalLines(null)
     fetchStudent('teaching', personId, scopeQ)
       .then(async (p) => {
         // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表（使用稳定 exam_key）
@@ -231,6 +237,8 @@ export default function StudentPage() {
             ),
           ),
         )
+        // B4（#11）目标线：可选叠加，无目标线时返回空 lines，不影响任何展示
+        const goals = await fetchStudentGoalLines('teaching', personId, scopeQ).catch(() => null)
         const rows = await Promise.all(
           examKeys.map((name) =>
             fetchTeachingStudents(name, scopeQ)
@@ -238,9 +246,9 @@ export default function StudentPage() {
               .catch(() => [name, null as TeachingStudentsResponse | null] as const),
           ),
         )
-        return { p, rows }
+        return { p, rows, goals }
       })
-      .then(({ p, rows }) => {
+      .then(({ p, rows, goals }) => {
         if (req !== reqRef.current) return
         const map = new Map<string, ExamRankLookup>()
         for (const [name, res] of rows) {
@@ -263,6 +271,7 @@ export default function StudentPage() {
         }
         setProfile(p)
         setRanks(map)
+        setGoalLines(goals)
         setLoading(false)
       })
       .catch((err: unknown) => {
@@ -610,6 +619,30 @@ export default function StudentPage() {
     [scoreTrend, academicYearId, inferredGrade, subject, referenceGroup, populationLabel],
   )
 
+  // B4（#11）：可选目标线叠加。无目标线（或已停用）时为空数组，档案保持
+  // 纯自然变化展示；启用线按「考试名+日期」对齐逐场状态（前端 legacy 键与
+  // 后端事实键空间不同，不直接比 key）。
+  const goalOverlay = useMemo(() => {
+    const lines = (goalLines?.lines ?? []).filter((l) => l.enabled && l.per_exam.length > 0)
+    const byPoint = new Map<string, GoalStudentResponse['lines'][number]['per_exam'][number]>()
+    for (const line of lines) {
+      for (const p of line.per_exam) {
+        byPoint.set(`${line.lineage_key}|${p.exam_name}|${p.exam_date ?? ''}`, p)
+      }
+    }
+    return { lines, pointAt: (lineage: string, examName: string, examDate: string | null) =>
+      byPoint.get(`${lineage}|${examName}|${examDate ?? ''}`) ?? null }
+  }, [goalLines])
+
+  const goalChartLines = useMemo(() => {
+    const metricOfOption = activeMetricOption?.metric
+    if (!metricOfOption) return []
+    return goalOverlay.lines.filter((l) => {
+      if (metricOfOption === 'grade_percentile') return l.line.metric === 'percent_rank'
+      return l.line.metric === metricOfOption
+    })
+  }, [goalOverlay, activeMetricOption])
+
   if (mode === 'homeroom') {
     return (
       <div className="space-y-6">
@@ -807,6 +840,58 @@ export default function StudentPage() {
         <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />
       )}
 
+      {/* B4（#11）目标线（可选）：未设目标或已停用时整卡不渲染，档案保持纯自然变化 */}
+      {goalOverlay.lines.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <Target className="h-4 w-4 text-amber-500" aria-hidden="true" />
+              目标线状态
+            </CardTitle>
+            <CardDescription className="text-xs">
+              按同一条有效线输出跨线迁移（等于线算达标；临界带=线内侧相邻带宽）；
+              缺考/不可比场次显式注明，绝不转 0。目标变化保留历史，可追溯原版本。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {goalOverlay.lines.map((line) => {
+              const lastPoint = line.per_exam[line.per_exam.length - 1]
+              const stateColor =
+                lastPoint?.state === 'met'
+                  ? 'text-success-600'
+                  : lastPoint?.state === 'not_comparable'
+                    ? 'text-slate-400'
+                    : 'text-danger-600'
+              return (
+                <div key={line.lineage_key} className="rounded-lg border border-slate-200 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-slate-900">{line.line_label}</span>
+                    {line.migration ? (
+                      <Badge variant="secondary" className="text-xs">
+                        {line.migration.label}
+                        {line.migration.streak_n > 1 ? ` ${line.migration.streak_n} 场` : ''}
+                      </Badge>
+                    ) : null}
+                    {line.history.length > 1 ? (
+                      <Badge variant="outline" className="text-xs font-normal">v{line.version_no}（共 {line.history.length} 版）</Badge>
+                    ) : null}
+                    <span className={`text-sm ${stateColor}`}>
+                      {lastPoint?.distance_text ?? lastPoint?.reason ?? DASH}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {line.line.source === 'school' ? '学校公布' : '教师自定'}
+                    {line.line.source_note ? ` · ${line.line.source_note}` : ''} · 有效期{' '}
+                    {line.line.valid_from ?? '…'} ~ {line.line.valid_to ?? '…'}
+                  </p>
+                </div>
+              )
+            })}
+          </CardContent>
+        </Card>
+      )}
+
+
       {/* B1 (#8) 联动多场考试矩阵、雷达图与单科趋势（任课视角共享同一考试选择） */}
       {(multiExamRecords.length > 0 || activeTerm != null) && personId != null ? (
         <MultiExamComparisonView
@@ -910,6 +995,20 @@ export default function StudentPage() {
                               isAnimationActive={false}
                             />
                           ))}
+                          {goalChartLines.map((line) => (
+                            <ReferenceLine
+                              key={line.lineage_key}
+                              y={line.line.line_value}
+                              stroke="#d97706"
+                              strokeDasharray="6 4"
+                              label={{
+                                value: `目标线 ${line.line_label}`,
+                                position: 'insideTopLeft',
+                                fontSize: 10,
+                                fill: '#b45309',
+                              }}
+                            />
+                          ))}
                         </LineChart>
                       </ResponsiveContainer>
 
@@ -981,6 +1080,7 @@ export default function StudentPage() {
                     {showGradeColumn && <TableHead className="text-right">等级 / 等级分</TableHead>}
                     {showPercentileColumn && <TableHead className="text-right">年级前%</TableHead>}
                     <TableHead className="text-right">相邻变化</TableHead>
+                    {goalOverlay.lines.length > 0 && <TableHead>目标线</TableHead>}
                     <TableHead>教学班</TableHead>
                     <TableHead className="text-right">范围名次</TableHead>
                     <TableHead>来源</TableHead>
@@ -1019,6 +1119,26 @@ export default function StudentPage() {
                             <span className="text-xs text-slate-400">首场</span>
                           )}
                         </TableCell>
+                        {goalOverlay.lines.length > 0 && (
+                          <TableCell>
+                            <span className="flex flex-col gap-0.5">
+                              {goalOverlay.lines.map((line) => {
+                                const gp = goalOverlay.pointAt(line.lineage_key, p.examName, p.examDate)
+                                const cls =
+                                  gp?.state === 'met'
+                                    ? 'text-success-600'
+                                    : gp?.state === 'not_comparable'
+                                      ? 'text-slate-400'
+                                      : 'text-danger-600'
+                                return (
+                                  <span key={line.lineage_key} className={`text-xs ${cls}`} title={gp?.reason ?? gp?.distance_text ?? ''}>
+                                    {line.line_label}：{gp?.distance_text ?? gp?.reason ?? DASH}
+                                  </span>
+                                )
+                              })}
+                            </span>
+                          </TableCell>
+                        )}
                         <TableCell>
                           {p.classLabel ? (
                             <Badge variant="secondary">{p.classLabel}</Badge>

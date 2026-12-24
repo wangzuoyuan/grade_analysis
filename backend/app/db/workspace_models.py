@@ -955,3 +955,65 @@ class WsAttentionQueueAction(Base):
             "person_id",
         ),
     )
+class WsGoalLine(Base):
+    """可选目标线（B4 / #11）：跨线迁移的判定基准，追加式版本行。
+
+    版本模型：每次创建/修改/停用都追加一行（lineage_key 相同、version_no
+    递增，旧行一律不改写），「当前生效」= 同 lineage 中 version_no 最大的
+    一行；enabled=0 的行表示该目标线已停用。历史复查（转跟进快照）靠
+    lineage_key + version_no 回溯原版本。
+
+    版本行不可变是有意为之：业务分段（长期名次分段/AnalysisConfig）与本表
+    完全独立——分段不自动升级成目标线，目标线也不写回通用阈值存储
+    （#11「不建立第二套通用阈值存储」）。
+
+    metric 为比较单位（app.analysis.comparable.UNIT_META 的键）：
+    grade_score（等级分，越大越好）/ percent_rank（年级前%，越小越好）/
+    raw_score（原始分，越大越好）。direction 冗余存档（随版本快照输出），
+    读取侧仍以 UNIT_META 的 smaller_is_better 为准，两者不一致以
+    UNIT_META 为准并在输出中标注。
+
+    band_width 为临界带宽度（同单位、不含线本身）：higher_better 的临界带
+    = [line - band, line)，lower_better = (line, line + band]；0 = 无临界带。
+    等于线一律算达标（边界规则固定，随输出说明）。
+    """
+
+    __tablename__ = "ws_goal_line"
+    id = Column(Integer, primary_key=True)
+    lineage_key = Column(String(64), nullable=False)
+    version_no = Column(Integer, nullable=False, default=1)
+    data_domain = Column(String(16), nullable=False)
+    academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=True)
+    subject = Column(String(32), nullable=True)
+    metric = Column(String(16), nullable=False)
+    line_value = Column(Float, nullable=False)
+    band_width = Column(Float, nullable=False, default=0)
+    direction = Column(String(16), nullable=False)
+    source = Column(String(16), nullable=False, default="teacher")
+    source_note = Column(String(200), nullable=True)
+    grade = Column(Integer, nullable=True)
+    class_ids = Column(JSON, nullable=True)
+    valid_from = Column(Date, nullable=True)
+    valid_to = Column(Date, nullable=True)
+    enabled = Column(Integer, nullable=False, default=1)
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "data_domain IN ('homeroom', 'teaching')",
+            name="ck_goal_line_domain",
+        ),
+        CheckConstraint(
+            "metric IN ('grade_score', 'percent_rank', 'raw_score')",
+            name="ck_goal_line_metric",
+        ),
+        CheckConstraint(
+            "direction IN ('higher_better', 'lower_better')",
+            name="ck_goal_line_direction",
+        ),
+        CheckConstraint("source IN ('school', 'teacher')", name="ck_goal_line_source"),
+        CheckConstraint("enabled IN (0, 1)", name="ck_goal_line_enabled"),
+        UniqueConstraint("lineage_key", "version_no", name="uq_goal_line_version"),
+        Index("idx_goal_line_scope", "data_domain", "academic_year_id", "subject", "metric"),
+    )

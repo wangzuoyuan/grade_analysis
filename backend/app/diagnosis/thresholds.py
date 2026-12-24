@@ -50,6 +50,22 @@ STABILITY_LABEL_INSUFFICIENT = "数据不足"
 STABILITY_LABEL_UNIDIRECTIONAL = "单向变化"
 STABILITY_LABEL_HIGH_VOLATILE = "高波动"
 
+# ── B4（#11）目标线口径：规则版本与跨线迁移窗口常量 ─────────────────
+# 目标线（ws_goal_line）是独立存储，不进通用阈值表（AnalysisConfig /
+# DiagnosisThresholdConfig）；业务分段不自动升级成个人目标。
+
+GOAL_RULES_VERSION = "goal-v1"        # 目标线判定规则版本（随每次输出）
+GOAL_MIGRATION_MIN_STREAK = 2         # 「持续达到/持续未达」所需连续场次
+GOAL_LABEL_NEWLY_MET = "新进入"
+GOAL_LABEL_SUSTAINED_MET = "持续达到"
+GOAL_LABEL_RECOVERED = "恢复达标"
+GOAL_LABEL_JUST_FELL_OUT = "刚跌出"
+GOAL_LABEL_SUSTAINED_BELOW = "持续未达"
+GOAL_STATE_MET = "met"                # 达标（等于线也算达标）
+GOAL_STATE_CRITICAL = "critical"      # 临界带内未达
+GOAL_STATE_BELOW = "below"            # 未达（临界带外）
+GOAL_STATE_NOT_COMPARABLE = "not_comparable"
+
 
 def get_trend_thresholds(db) -> dict:
     """读取全局自定义值；无行时使用出厂默认，始终以当前请求的会话读取。"""
