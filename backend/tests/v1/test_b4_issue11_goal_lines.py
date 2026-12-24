@@ -522,6 +522,51 @@ def test_payload_validation_guards(client, goal_seed):
 
 
 
+def test_percent_scale_storage_is_normalized(client, goal_seed):
+    """兼容库内百分数刻度：grade_percentile 存 61（意味前 61%）按 0.61 归一化
+    （validity.sanitize_percentile 同一换算），绝不读原始列换算成 6100。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    ident = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B庚")
+    db.add(ident)
+    db.flush()
+    member = wm.TeachingClassMember(teaching_class_id=s.t8_id, identity_id=ident.id)
+    member.valid_from = date(2026, 9, 1)
+    db.add(member)
+    for exam, day, pct_scale in (("B4P三月", "2026-03-10", 61), ("B4P四月", "2026-04-10", 70)):
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(day), class_ref_id=s.t8_id,
+            identity_id=ident.id, subject=SUBJECT, total_type=None,
+            score=80.0, grade_score=61 if pct_scale == 61 else 58,
+            grade_percentile=pct_scale,  # 百分数刻度原始存储
+            source="b4-test",
+        ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed, metric="percent_rank", line_value=61,
+                        band_width=0, source="teacher", source_note=None,
+                        valid_from=None, valid_to=None)
+    body_all = _summary(client, goal_seed)
+    ev = _evaluation_of(body_all, line["lineage_key"])
+    student = next(
+        st for group in ev["groups"].values() for st in group["students"]
+        if st["name"] == "秦B庚"
+    )
+    pts = [p for p in student["distances"] if p["exam_name"] == "B4P三月"]
+    assert pts[0]["value"] == 61.0  # 归一化后=前 61%
+    assert pts[0]["state"] == "met"  # 恰在线上
+    april = next(p for p in student["distances"] if p["exam_name"] == "B4P四月")
+    assert april["value"] == 70.0
+    assert april["state"] == "below"
+
+
 def test_homeroom_domain_main3_line(client, goal_seed):
     """班主任域：subject=None 的线取主三门总分行，percent_rank 生效。"""
     from datetime import date as d

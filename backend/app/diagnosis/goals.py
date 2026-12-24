@@ -78,14 +78,6 @@ BOUNDARY_NOTE = (
     "（长期名次分段等）不自动升级成个人目标。"
 )
 
-# metric → 取值列与单位说明（unit 必须是 UNIT_META 键，方向以 UNIT_META 为准）
-_METRIC_VALUE_FIELDS = {
-    "grade_score": "grade_score",
-    "percent_rank": "grade_percentile",
-    "raw_score": "score",
-}
-
-
 def _key(value) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()
@@ -389,35 +381,27 @@ def _row_for_line(bucket: dict, subject: Optional[str]):
     return bucket.get("subjects", {}).get(subject)
 
 
-def _metric_value(fact, metric: str) -> Optional[float]:
-    raw = getattr(fact, _METRIC_VALUE_FIELDS[metric], None)
-    if raw is None:
-        return None
-    if metric == "percent_rank":
-        # 库内 0–1 小数；目标线与展示一律 0–100「前 X%」（前端
-        # percentileTrendValue 同一换算），定点到 0.01。
-        scaled = round(float(raw) * 10000) / 100
-        if not (0 <= scaled <= 100):
-            return None
-        return scaled
-    return float(raw)
-
-
-def _value_reason(fact, metric: str) -> Optional[str]:
-    """不可比原因（行存在但取不出有效指标值）。"""
+def _metric_value(fact, metric: str) -> Tuple[Optional[float], Optional[str]]:
+    """从 A1 统一口径的清洗值取指标（绝不读原始列：percent_rank 兼容
+    库内百分数刻度——validity 已归一化至 0–1，读原始列会把 61 换算成
+    6100）。返回 (值, 不可比原因)；值 None 时原因必非 None。"""
     fv = val.evaluate_fact_validity(fact, subject=fact.subject, total_type=fact.total_type)
     if fv.status == val.STATUS_INVALID_SCORE:
-        return "原始分无效"
+        return None, "原始分无效"
     if not fv.is_valid:
-        return "缺考"
-    if getattr(fact, _METRIC_VALUE_FIELDS[metric], None) is None:
-        missing = {
-            "grade_score": "等级分未导入",
-            "percent_rank": "年级百分位未导入",
-            "raw_score": "原始分缺失",
-        }[metric]
-        return missing
-    return None
+        return None, "缺考"
+    if metric == "percent_rank":
+        if fv.grade_percentile is None:
+            return None, "年级百分位未导入"
+        # 归一化 0–1 → 0–100「前 X%」（前端 percentileTrendValue 同一换算）
+        return round(float(fv.grade_percentile) * 10000) / 100, None
+    if metric == "grade_score":
+        if fv.grade_score is None:
+            return None, "等级分未导入"
+        return float(fv.grade_score), None
+    if fv.score is None:
+        return None, "原始分缺失"
+    return float(fv.score), None
 
 
 def _state_of(value: float, row: WsGoalLine) -> dict:
@@ -581,14 +565,13 @@ def _evaluate_line_for_students(
                                "reason": "参照人群不符（考试时班级不在适用人群）",
                                "version_no": version.version_no})
                 continue
-            value_reason = _value_reason(fact, current.metric)
-            if value_reason is not None:
+            value, value_reason = _metric_value(fact, current.metric)
+            if value_reason is not None or value is None:
                 points.append({**point, "state": th.GOAL_STATE_NOT_COMPARABLE,
                                "value": None, "delta": None, "in_band": False,
-                               "distance_text": None, "reason": value_reason,
+                               "distance_text": None, "reason": value_reason or "指标缺失",
                                "version_no": version.version_no})
                 continue
-            value = _metric_value(fact, current.metric)
             state = _state_of(value, version)
             points.append({**point,
                            "state": state["state"],
