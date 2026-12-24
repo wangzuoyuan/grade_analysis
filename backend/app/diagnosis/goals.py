@@ -524,10 +524,10 @@ def _evaluate_line_for_students(
     names: Dict[int, Optional[str]],
     aliases: Dict[int, str],
 ) -> dict:
-    """单条线 × 全部范围成员：逐场状态 + 迁移标签 + 名单分组。
+    """单条线 × 全部范围成员：逐场状态 + 迁移标签（分组见 _group_students）。
 
-    分组以「该生最近一次有成绩行的考试」为准：该场可评估 → 按迁移标签
-    分组；不可比 → not_comparable（附最近一次可评估状态作参考）。各组
+    迁移标签只沿可评估场次计算（缺考/不可比打断连续）；每生「最近一次
+    有成绩行的考试」单独记录为 last_point，供分组判定适用性阻断。各组
     人数之和恒等于 applicable_n（范围内全部成员），可对账。"""
     lineage_versions = [r for r in rows if r.lineage_key == current.lineage_key]
     students: Dict[int, dict] = {}
