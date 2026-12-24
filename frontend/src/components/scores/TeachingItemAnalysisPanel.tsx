@@ -288,6 +288,14 @@ export function TeachingItemAnalysisPanel({
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
+            {preview.reuse_info && !preview.reuse_info.complete ? (
+              <div className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-700" data-testid="reuse-mapping-incomplete-warning">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  复用映射不完整：{String(preview.reuse_info.unmapped_source_items.length)} / {String(preview.summary.item_count)} 列未映射到已有计分项，确认将被拒绝。请在下方核对列角色后重新上传预览，或改用全新试卷版本导入。
+                </span>
+              </div>
+            ) : null}
             <div className="overflow-x-auto rounded-md border border-slate-200">
               <Table>
                 <TableHeader>

@@ -1,5 +1,5 @@
 """D2 (#18) automated tests: per-paper storage, dynamic XLS/XLSX item-score import,
-reconciliation, reuse across classes, revert/reimport, auth/permissions, and 0024->0025 migration.
+reconciliation, reuse across classes, revert/reimport, auth/permissions, and 0025->0026 migration.
 
 Uses only synthetic data and isolated temporary directories.
 """
@@ -7,6 +7,7 @@ Uses only synthetic data and isolated temporary directories.
 from __future__ import annotations
 
 import io
+import json
 import os
 import struct
 from datetime import date
@@ -19,6 +20,7 @@ from openpyxl import Workbook
 from app.db.models import SessionLocal, engine
 from app.db.workspace_models import (
     AcademicYear,
+    ImportBatch,
     ScoreFact,
     TeachingClass,
     TeachingClassMember,
@@ -26,6 +28,7 @@ from app.db.workspace_models import (
     WsPaperClassImport,
     WsPaperItemScore,
     WsPaperScoringItem,
+    WsPaperStudentResponse,
     WsPaperVersion,
     WsStudentAlias,
     WsStudentIdentity,
@@ -288,9 +291,12 @@ def _make_biff8_xls_bytes() -> bytes:
     return bytes(hdr) + fat_sector + dir_sector + workbook_stream
 
 
-def _seed_teaching_exam(db):
-    """Create a synthetic teaching workspace with 2 classes, students, and 1 exam event."""
-    ay = AcademicYear(name="2025-2026", start_date=date(2025, 9, 1), end_date=date(2026, 7, 1))
+def _seed_teaching_exam(db, ay_name: str = "2025-2026"):
+    """Create a synthetic teaching workspace with 2 classes, students, and 1 exam event.
+
+    同一模块库可能被多个用例各 seed 一次：学年名是唯一字段，逐次传不同值。
+    """
+    ay = AcademicYear(name=ay_name, start_date=date(2025, 9, 1), end_date=date(2026, 7, 1))
     db.add(ay)
     db.flush()
 
@@ -531,8 +537,180 @@ def test_api_preview_confirm_double_confirm_overview_reuse_revert(client):
     assert unauth_cls.status_code in (400, 403, 404)
 
 
-def test_alembic_0024_to_0025_upgrade_and_downgrade():
-    """Verify old DB at 0024 upgrades cleanly to 0025 and can downgrade/re-upgrade."""
+def _class_state(import_id: int) -> tuple[str, int, int]:
+    """单个班导入的存储状态快照：(状态, 答卷行数, 逐题得分行数)。
+
+    每次调用自开短会话，避免长会话缓存遮蔽 TestClient 写入的数据。
+    """
+    own = SessionLocal()
+    try:
+        ci = own.get(WsPaperClassImport, import_id)
+        resp_ids = [
+            r.id
+            for r in own.query(WsPaperStudentResponse)
+            .filter(WsPaperStudentResponse.class_import_id == import_id)
+            .all()
+        ]
+        score_count = (
+            own.query(WsPaperItemScore)
+            .filter(WsPaperItemScore.response_id.in_(resp_ids))
+            .count()
+            if resp_ids
+            else 0
+        )
+        return (ci.status, len(resp_ids), score_count)
+    finally:
+        own.close()
+
+
+def _make_reuse_xlsx(score_headers: list[str]) -> bytes:
+    """二班两列小题分文件：单行表头 + 单学生（学号带前导零）。"""
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["学号", "姓名", "总分", *score_headers])
+    ws.append(["0101", "赵六", 7, *[3, 4][: len(score_headers)]])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_reuse_confirm_blocked_on_incomplete_mapping_preserves_previous_import(client):
+    """#18 审核 P1：复用映射零匹配/部分匹配必须阻断确认，未映射列绝不能被
+    静默跳过后仍撤销同班旧导入；人工映射显式错误在预览期即拒绝；
+    确认失败后旧导入的答卷与逐题得分逐位不变。"""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, c1_id, c2_id = _seed_teaching_exam(db, ay_name="2026-2027")
+    finally:
+        db.close()
+    exam_key = f"event:{ev_id}"
+
+    # 一班全量导入 38 题卷（3 学生 × 38 题 = 114 行得分），作为要复用的卷
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c1_id),
+            "academic_year_id": str(ay_id),
+            "paper_variant": "A卷",
+        },
+        files={"file": ("一班小题.xlsx", _make_38_item_xlsx(), "application/octet-stream")},
+    )
+    assert resp.status_code == 200, resp.text
+    c_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": resp.json()["token"]})
+    assert c_resp.status_code == 200, c_resp.text
+    pv_id = c_resp.json()["paper_version_id"]
+    imp1_id = c_resp.json()["class_import_id"]
+
+    db = SessionLocal()
+    try:
+        base = _class_state(imp1_id)
+        assert base == ("confirmed", 3, 114), base
+        item_163 = (
+            db.query(WsPaperScoringItem)
+            .filter(WsPaperScoringItem.paper_version_id == pv_id, WsPaperScoringItem.source_label == "16(3)")
+            .one()
+        )
+        # 卷上 "18" 有两列（paired 第 18 题与独立 18 列）同名，人工映射目标
+        # 选用唯一标签 "17(2)" 保证确定性
+        item_172 = (
+            db.query(WsPaperScoringItem)
+            .filter(WsPaperScoringItem.paper_version_id == pv_id, WsPaperScoringItem.source_label == "17(2)")
+            .one()
+        )
+    finally:
+        db.close()
+
+    def _preview_reuse(headers, mapping=None):
+        form = {
+            "exam_key": exam_key,
+            "teaching_class_id": str(c2_id),
+            "academic_year_id": str(ay_id),
+            "reuse_paper_version_id": str(pv_id),
+        }
+        if mapping is not None:
+            form["reuse_mapping_json"] = json.dumps(mapping)
+        return client.post(
+            "/api/v1/teaching/item-analysis/preview",
+            data=form,
+            files={"file": ("二班小题.xlsx", _make_reuse_xlsx(headers), "application/octet-stream")},
+        )
+
+    def _confirm_and_check_reverted(token, bad_token_preserved=True):
+        r = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": token})
+        assert r.status_code == 422, r.text
+        assert r.json()["error"] == "invalid_scope_param"
+        if bad_token_preserved:
+            db = SessionLocal()
+            try:
+                batch = db.query(ImportBatch).filter(ImportBatch.token == token).one()
+                # 失败回滚后凭据回到 pending，绝不卡死在 applying
+                assert batch.status == "pending", batch.status
+            finally:
+                db.close()
+        assert _class_state(imp1_id) == base
+        return r
+
+    # 1) 零匹配（91/92 与卷上任何列都对不上）：预览可见未映射，确认被阻断
+    r_prev = _preview_reuse(["91", "92"])
+    assert r_prev.status_code == 200, r_prev.text
+    ri = r_prev.json()["reuse_info"]
+    assert ri["mapped_count"] == 0
+    assert ri["complete"] is False
+    assert len(ri["unmapped_source_items"]) == 2
+    r_conf = _confirm_and_check_reverted(r_prev.json()["token"])
+    assert "2/2" in r_conf.json()["detail"]
+
+    # 2) 部分匹配（16(3) 自动命中、91 匹配不上）：同样阻断，不允许部分导入
+    r_prev2 = _preview_reuse(["16(3)", "91"])
+    assert r_prev2.status_code == 200, r_prev2.text
+    ri2 = r_prev2.json()["reuse_info"]
+    assert ri2["mapped_count"] == 1
+    assert ri2["complete"] is False
+    assert len(ri2["unmapped_source_items"]) == 1
+    r_conf2 = _confirm_and_check_reverted(r_prev2.json()["token"])
+    assert "1/2" in r_conf2.json()["detail"]
+
+    # 3) 人工映射的显式错误在预览期即拒绝（撞车 / 目标不存在 / 列号不存在）
+    dup = _preview_reuse(["16(3)", "18"], mapping={"3": item_163.item_id, "4": item_163.item_id})
+    assert dup.status_code == 422
+    missing = _preview_reuse(["16(3)", "18"], mapping={"3": "no-such-target-item"})
+    assert missing.status_code == 422
+    bad_col = _preview_reuse(["16(3)", "18"], mapping={"99": item_163.item_id})
+    assert bad_col.status_code == 422
+    assert _class_state(imp1_id) == base
+
+    # 4) 人工把 91→16(3)、92→17(2) 显式映射（列号错位纠正）后可正常确认
+    r_prev3 = _preview_reuse(["91", "92"], mapping={"3": item_163.item_id, "4": item_172.item_id})
+    assert r_prev3.status_code == 200, r_prev3.text
+    ri3 = r_prev3.json()["reuse_info"]
+    assert ri3["mapped_count"] == 2 and ri3["complete"] is True
+    r_conf3 = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": r_prev3.json()["token"]})
+    assert r_conf3.status_code == 200, r_conf3.text
+    assert r_conf3.json()["paper_version_id"] == pv_id
+
+    db = SessionLocal()
+    try:
+        # 二班新导入成立：1 名学生 × 2 个已映射题目
+        imp2 = (
+            db.query(WsPaperClassImport)
+            .filter(
+                WsPaperClassImport.paper_version_id == pv_id,
+                WsPaperClassImport.teaching_class_id == c2_id,
+                WsPaperClassImport.status == "confirmed",
+            )
+            .one()
+        )
+        state2 = _class_state(imp2.id)
+    finally:
+        db.close()
+    # 一班旧导入逐位不变（短会话读取，放在二班写入之后核验）
+    assert _class_state(imp1_id) == base
+    assert state2 == ("confirmed", 1, 2)
+
+
+def test_alembic_0025_to_0026_upgrade_and_downgrade():
+    """Verify old DB at 0025 (B6 head) upgrades cleanly to 0026 and can downgrade/re-upgrade."""
     from app.db.schema import ensure_app_schema
 
     ensure_app_schema()
@@ -540,8 +718,8 @@ def test_alembic_0024_to_0025_upgrade_and_downgrade():
     cfg = Config(os.path.join(backend_dir, "alembic.ini"))
     cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
 
-    command.downgrade(cfg, "0024")
-    command.upgrade(cfg, "0025")
+    command.downgrade(cfg, "0025")
+    command.upgrade(cfg, "0026")
 
     from sqlalchemy import inspect
 

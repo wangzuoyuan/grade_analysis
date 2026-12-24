@@ -112,6 +112,8 @@ export interface ItemImportPreviewResponse {
     unmapped_source_items: string[]
     unmapped_target_items: string[]
     col_to_target: Record<string, string | null>
+    /** 源侧列是否全部映射；false 时确认将被拒绝（422），须人工指定映射后重预览 */
+    complete: boolean
   } | null
   warnings: string[]
   students: ItemStudentPreview[]

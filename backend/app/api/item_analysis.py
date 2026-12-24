@@ -274,11 +274,28 @@ def _compute_reuse_mapping(
     target_items: list[WsPaperScoringItem],
     manual_mapping: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
-    """Map parsed items' source_col_index -> existing WsPaperScoringItem.item_id."""
+    """Map parsed items' source_col_index -> existing WsPaperScoringItem.item_id.
+
+    人工指定（manual_mapping）是显式意图：列号不存在、目标计分项不存在或
+    多列指向同一计分项（破坏一一对应）一律抛 InvalidScopeParam，绝不静默
+    回退到自动匹配。``complete`` 标记源侧是否全部映射；confirm 侧还会
+    基于缓存 payload 做权威校验，未全部映射一律阻断确认。
+    """
     manual = manual_mapping or {}
     by_label: dict[str, list[WsPaperScoringItem]] = {}
     by_qno: dict[tuple[Optional[str], Optional[str]], list[WsPaperScoringItem]] = {}
     valid_target_ids = {t.item_id for t in target_items}
+    source_col_strs = {str(it.source_col_index) for it in parsed.items}
+
+    for col_str, tid in manual.items():
+        if col_str not in source_col_strs:
+            raise InvalidScopeParam(f"复用映射无效：列号 {col_str} 不存在于上传文件中")
+        if tid not in valid_target_ids:
+            raise InvalidScopeParam(
+                f"复用映射无效：列 {col_str} 指向的计分项不存在于要复用的试卷版本"
+            )
+    if len(set(manual.values())) != len(manual):
+        raise InvalidScopeParam("复用映射无效：多个列被指定到同一计分项，破坏一一对应")
 
     for t in target_items:
         by_label.setdefault(t.source_label.strip(), []).append(t)
@@ -291,8 +308,12 @@ def _compute_reuse_mapping(
 
     for it in parsed.items:
         col_str = str(it.source_col_index)
-        if col_str in manual and manual[col_str] in valid_target_ids:
+        if col_str in manual:
             tid = manual[col_str]
+            if tid in used_targets:
+                raise InvalidScopeParam(
+                    f"复用映射冲突：列 {col_str} 指向的计分项已被其他列占用"
+                )
             mapping[it.item_id] = tid
             col_mapping[col_str] = tid
             used_targets.add(tid)
@@ -321,6 +342,7 @@ def _compute_reuse_mapping(
         "mapped_count": len(used_targets),
         "unmapped_source_items": unmapped_source,
         "unmapped_target_items": unmapped_target,
+        "complete": not unmapped_source,
     }
 
 
@@ -569,9 +591,32 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
             )
             target_by_item_id = {it.item_id: it.id for it in existing_items}
             reuse_map = (payload.get("reuse_info") or {}).get("item_to_target") or {}
-            for src_iid, tgt_iid in reuse_map.items():
-                if tgt_iid and tgt_iid in target_by_item_id:
-                    item_id_to_db_id[src_iid] = target_by_item_id[tgt_iid]
+            # 权威校验（不信任预览端预计算值，缓存可能过期/被改）：源侧列必须
+            # 全部映射到存在且唯一的计分项。任何未映射列都会在下方被静默跳过、
+            # 且同班同卷旧导入会先被撤销删除——零匹配/部分匹配必须在此阻断，
+            # 防止无效复用覆盖有效成绩（#18 审核 P1）。
+            source_ids = [it["item_id"] for it in payload["items"]]
+            unmapped = [iid for iid in source_ids if not reuse_map.get(iid)]
+            if unmapped:
+                raise InvalidScopeParam(
+                    f"复用映射不完整（{len(unmapped)}/{len(source_ids)} 列未映射到已有计分项），"
+                    "已阻止确认：请人工指定列映射后重新预览，或改用全新试卷版本导入"
+                )
+            target_refs = []
+            for iid in source_ids:
+                tid = reuse_map[iid]
+                if tid not in target_by_item_id:
+                    raise InvalidScopeParam(
+                        "复用映射指向的计分项在试卷版本中不存在，已阻止确认，请重新预览"
+                    )
+                target_refs.append(tid)
+            if len(set(target_refs)) != len(target_refs):
+                raise InvalidScopeParam(
+                    "复用映射存在多个列指向同一计分项，已阻止确认"
+                )
+            item_id_to_db_id = {
+                iid: target_by_item_id[reuse_map[iid]] for iid in source_ids
+            }
             action_name = "annotation_reused"
         else:
             existing_ver = (

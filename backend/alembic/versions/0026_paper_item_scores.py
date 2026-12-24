@@ -2,8 +2,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0025"
-down_revision = "0024"
+revision = "0026"
+down_revision = "0025"  # 0025 已被 B6 (#13) 占用，本迁移基于其上（#39 审核合并协调）
 branch_labels = depends_on = None
 
 
