@@ -381,17 +381,21 @@ def _queue_evidence_key(
     mode: str,
     academic_year_id: int,
     person_id: int,
-    anchor_exam_key: Optional[str],
     system_sources: List[dict],
     change_window: dict,
     homework_facts: dict,
+    evidence_facts: Optional[List[dict]] = None,
 ) -> str:
-    """生成随系统证据内容变化的稳定哈希 key，用于核实（verify）后区分新旧异常。"""
+    """生成仅随实际证据事实变化的稳定哈希 key，用于核实（verify）后区分新旧异常。
+
+    不依赖页面筛选方式（默认视图 vs 显式选择同一场考试的 exam_key 产生完全相同的 key）；
+    同时包含实际参与比较的考试唯一键、日期、观测值和作业记录标识，确保下一次独立
+    异常即便名字相同、幅度相同也会产生新的 key 并重新入列。
+    """
     payload = {
         "mode": mode,
         "ay": academic_year_id,
         "pid": person_id,
-        "anchor": anchor_exam_key,
         "sources": sorted(
             (
                 {
@@ -405,6 +409,7 @@ def _queue_evidence_key(
         ),
         "change_window": change_window,
         "homework_facts": homework_facts,
+        "evidence_facts": evidence_facts or [],
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -641,9 +646,9 @@ def attention_queue(
     if not teaching:
         cls = (
             _cls_cache
-            if (_cls_cache is not None and anchor_exam_name is None)
+            if (_cls_cache is not None and anchor_exam_key is None)
             else class_features(
-                db, ctx, academic_year_id, anchor_exam=anchor_exam_name
+                db, ctx, academic_year_id, anchor_exam=anchor_exam_key
             )
         )
         for row in cls.get("students") or []:
@@ -728,14 +733,31 @@ def attention_queue(
                     for s in entry["sources"]
                     if s.get("origin") == "system" and s.get("bucket") == "new_check"
                 ]
+                indicators = effective_features.get("indicators") or {}
+                trend_ind = indicators.get("trend") or {}
+                hw_ind = indicators.get("homework_behavior") or {}
+                homeroom_evidence_facts = [
+                    {
+                        "code": "trend",
+                        "last_change": trend_ind.get("last_change"),
+                        "streak": trend_ind.get("streak"),
+                        "valid_exam_count": trend_ind.get("valid_exam_count"),
+                    },
+                    {
+                        "code": "homework",
+                        "missing_30d": hw_ind.get("missing_30d"),
+                        "current_streak_days": hw_ind.get("current_streak_days"),
+                        "missing_by_subject": hw_ind.get("missing_by_subject"),
+                    },
+                ]
                 entry["evidence_key"] = _queue_evidence_key(
                     mode=ctx.mode,
                     academic_year_id=academic_year_id,
                     person_id=pid,
-                    anchor_exam_key=anchor_exam_key,
                     system_sources=sys_risk_sources,
                     change_window=entry["change_window"],
                     homework_facts=entry["homework_facts"],
+                    evidence_facts=homeroom_evidence_facts,
                 )
     else:
         from app.diagnosis.attention import attention_summary, slice_teaching_exams_to_anchor
@@ -759,6 +781,7 @@ def attention_queue(
                     "summary": "；".join(s.get("detail") or s.get("title") or "" for s in hw_signals),
                     "suppressed": pid in excluded_ids,
                 }
+            teaching_evidence_facts = []
             for sig in stu.get("signals") or []:
                 cat = sig.get("category")
                 if cat == "review":
@@ -774,20 +797,30 @@ def attention_queue(
                         "bucket": "new_check",
                     }
                 )
+                teaching_evidence_facts.append(
+                    {
+                        "code": sig.get("code"),
+                        "key": sig.get("key"),
+                        "evidence": sig.get("evidence"),
+                    }
+                )
             if entry["system_check"]:
                 sys_risk_sources = [
                     s
                     for s in entry["sources"]
                     if s.get("origin") == "system" and s.get("bucket") == "new_check"
                 ]
+                teaching_evidence_facts.sort(
+                    key=lambda x: (str(x.get("code")), str(x.get("key")))
+                )
                 entry["evidence_key"] = _queue_evidence_key(
                     mode=ctx.mode,
                     academic_year_id=academic_year_id,
                     person_id=pid,
-                    anchor_exam_key=anchor_exam_key,
                     system_sources=sys_risk_sources,
                     change_window=entry["change_window"],
                     homework_facts=entry["homework_facts"],
+                    evidence_facts=teaching_evidence_facts,
                 )
         # Teaching praise-worthy: check recent improvement on teaching subject (>=2 comparable exams)
         from app.diagnosis.student_homework import _catalog, _observation
@@ -818,13 +851,14 @@ def attention_queue(
                 reason = None if p["pair_reason"] == "insufficient_homework" else p["pair_reason"]
                 if not reason and p["achievement"] is not None:
                     pts.append(p)
-            if len(pts) < 2 or pts[-1]["grade"] != pts[-2]["grade"]:
+            if len(pts) < 2 or pts[-1]["grade"] != pts[-2]["grade"] or pts[-1].get("basis") != pts[-2].get("basis"):
                 continue
+            is_pct = pts[-1].get("basis") == "grade_percentile"
             gain = float(pts[-1]["achievement"]) - float(pts[-2]["achievement"])
-            thresh = pct_th if pts[-1]["grade"] == 1 else gs_th
+            thresh = pct_th if is_pct else gs_th
             if gain + 1e-8 >= thresh:
                 entry = ensure_person(pid, t_names.get(pid))
-                unit = "个百分点" if pts[-1]["grade"] == 1 else "个等级分"
+                unit = "个百分点" if is_pct else "个等级分"
                 entry["change_window"] = _teaching_change_window(pts[-5:])
                 entry["system_praise"] = True
                 entry["sources"].append(

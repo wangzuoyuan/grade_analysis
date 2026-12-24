@@ -43,10 +43,19 @@ PROBLEMS = ("明显偏科型", "持续下滑型", "短期下滑型", "临界下�
 TEACHING_PROBLEMS = ("持续下滑", "明显下滑", "作业风险型", "持续需要支持")
 
 
-def _teaching_rows_at_anchor(db, ctx, anchor_exam_name, problem, suppressed):
-    """教学域按起点考试（或当前）选人，严格限定任教学科，绝不跨域读班主任数据。"""
+def _teaching_rows_at_anchor(
+    db,
+    ctx,
+    problem,
+    suppressed,
+    *,
+    anchor_exam_key=None,
+    anchor_exam_name=None,
+    anchor_exam_date=None,
+):
+    """教学域按起点考试唯一键（或当前）选人，严格限定任教学科，绝不跨域读班主任数据。"""
     from collections import Counter
-    from app.diagnosis.attention import _learning_signals, read_settings
+    from app.diagnosis.attention import _learning_signals, read_settings, slice_teaching_exams_to_anchor
     from app.diagnosis.student_homework import _catalog, _observation
     from app.api.homework import homework_warnings
     from app.db.workspace_models import AcademicYear
@@ -56,12 +65,16 @@ def _teaching_rows_at_anchor(db, ctx, anchor_exam_name, problem, suppressed):
     _classes, exams = _catalog(db, ctx, ctx.subject)
     exams = [e for e in exams if e["date"] is None or e["date"] <= ctx.as_of]
     anchor_date = ctx.as_of
-    if anchor_exam_name is not None:
-        idx = next((i for i, e in enumerate(exams) if e["exam_name"] == anchor_exam_name), None)
-        if idx is None or exams[idx]["date"] is None:
+    if anchor_exam_key or anchor_exam_name:
+        exams, matched_anchor = slice_teaching_exams_to_anchor(
+            exams,
+            anchor_exam_key=anchor_exam_key,
+            anchor_exam_name=anchor_exam_name,
+            anchor_exam_date=anchor_exam_date,
+        )
+        if matched_anchor is None or matched_anchor.get("date") is None:
             return [], False
-        anchor_date = exams[idx]["date"]
-        exams = exams[: idx + 1]
+        anchor_date = matched_anchor["date"]
     names = q.names_for(db, list(ctx.member_person_ids))
     hw_map = {}
     if problem == "作业风险型" and ay is not None:
@@ -168,19 +181,31 @@ def focus_cohorts(db, ctx):
                     "historical_available": has_exact,
                 }
             )
-        for basis, anchor in [("current_time_point", None)] + [
-            ("exam_anchor", e["exam_name"]) for e in exam_meta if e["historical_available"]
+        for basis, entry in [("current_time_point", None)] + [
+            ("exam_anchor", e) for e in exam_meta if e["historical_available"]
         ]:
+            ekey = entry["exam_key"] if entry else None
+            ename = entry["exam_name"] if entry else None
+            edate = entry["exam_date"] if entry else None
             for problem in TEACHING_PROBLEMS:
-                members, ok = _teaching_rows_at_anchor(db, ctx, anchor, problem, suppressed)
+                members, ok = _teaching_rows_at_anchor(
+                    db,
+                    ctx,
+                    problem,
+                    suppressed,
+                    anchor_exam_key=ekey,
+                    anchor_exam_name=ename,
+                    anchor_exam_date=edate,
+                )
                 if not ok:
                     continue
                 cohorts.append(
                     {
-                        "cohort": f"focus:{problem}@{anchor}" if anchor else f"current-focus:{problem}",
+                        "cohort": f"focus:{problem}@{ekey}" if ekey else f"current-focus:{problem}",
                         "kind": "focus",
                         "type_name": problem,
-                        "exam_name": anchor,
+                        "exam_name": ename,
+                        "exam_key": ekey,
                         "membership_basis": basis,
                         "student_count": len(members),
                         "person_ids": [r["person_id"] for r in members],
@@ -226,12 +251,17 @@ def focus_cohorts(db, ctx):
             "display_thresholds": _display_thresholds(db), "limitations": [LIMITATIONS_RETROSPECTIVE]}
 
 
-def _selection(db, ctx, cohort, from_exam):
+def _selection(db, ctx, cohort, from_exam, from_entry=None):
     if cohort.startswith("current-focus:"):
         problem, anchor = cohort[len("current-focus:"):], None
     elif cohort.startswith("focus:") and "@" in cohort:
         problem, anchor = cohort[len("focus:"):].rsplit("@", 1)
-        if anchor != from_exam:
+        valid_anchors = {from_exam}
+        if from_entry is not None:
+            valid_anchors.add(from_entry.get("exam_name"))
+            valid_anchors.add(from_entry.get("exam_key"))
+            valid_anchors.add(_summary_group_key(from_entry))
+        if anchor not in valid_anchors:
             raise InvalidScopeParam("历史关注名单必须按起点考试判定")
     else:
         raise InvalidScopeParam("请选择关注问题")
@@ -239,13 +269,29 @@ def _selection(db, ctx, cohort, from_exam):
     if ctx.mode == "teaching":
         if problem not in TEACHING_PROBLEMS:
             raise InvalidScopeParam("未知的教学关注问题")
-        members, ok = _teaching_rows_at_anchor(db, ctx, anchor, problem, suppressed)
+        if anchor is not None and from_entry is not None:
+            members, ok = _teaching_rows_at_anchor(
+                db,
+                ctx,
+                problem,
+                suppressed,
+                anchor_exam_key=_summary_group_key(from_entry),
+                anchor_exam_name=from_entry["exam_name"],
+                anchor_exam_date=from_entry.get("exam_date"),
+            )
+        else:
+            members, ok = _teaching_rows_at_anchor(
+                db, ctx, problem, suppressed, anchor_exam_key=anchor, anchor_exam_name=anchor
+            )
         if anchor and not ok:
             raise InvalidScopeParam("起点考试日期不足，无法还原当时名单；请切换当前问题学生")
         return problem, members, "exam_anchor" if anchor else "current_time_point"
     if problem not in PROBLEMS:
         raise InvalidScopeParam("未知的关注问题")
-    cls = class_features(db, ctx, ctx.academic_year_id, anchor_exam=anchor)
+    homeroom_anchor = (
+        from_entry.get("exam_key") if (anchor is not None and from_entry is not None) else anchor
+    )
+    cls = class_features(db, ctx, ctx.academic_year_id, anchor_exam=homeroom_anchor)
     if anchor and not (cls.get("anchor") or {}).get("date_resolved"):
         raise InvalidScopeParam("起点考试日期不足，无法还原当时名单；请切换当前问题学生")
     return problem, _rows(cls, problem, suppressed), "exam_anchor" if anchor else "current_time_point"
@@ -380,7 +426,7 @@ def focus_outcome(db, ctx, cohort, from_exam, to_exam, metric):
     from_key, to_key = _summary_group_key(from_entry), _summary_group_key(to_entry)
     if group_keys.index(from_key) <= group_keys.index(to_key):
         raise InvalidScopeParam("终点考试必须晚于起点考试")
-    problem, members, basis = _selection(db, ctx, cohort, from_label)
+    problem, members, basis = _selection(db, ctx, cohort, from_exam, from_entry=from_entry)
     problem_metric = metric in ("problem:imbalance", "problem:homework")
     if metric == "problem:imbalance" and problem != "明显偏科型":
         raise InvalidScopeParam("偏科指标仅适用于偏科关注名单")

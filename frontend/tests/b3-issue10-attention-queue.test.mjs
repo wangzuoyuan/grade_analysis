@@ -211,3 +211,11 @@ test('PR #34 P2 #6: UnifiedAttentionQueue resolves default bound/visible classes
   assert.match(queueUi, /rosterError/)
   assert.match(queueUi, /学生名册加载失败/)
 })
+
+test('PR #34 R2 P1 #3: ResearchView uses unique exam_key values and dated labels for same-name exams', () => {
+  const researchView = readFileSync(new URL('../src/components/research/ResearchView.tsx', import.meta.url), 'utf8')
+  assert.match(researchView, /function examValueKey/)
+  assert.match(researchView, /function examDisplayLabel/)
+  assert.match(researchView, /value=\{examValueKey\(e\)\}/)
+  assert.match(researchView, /\{examDisplayLabel\(e\)\}/)
+})

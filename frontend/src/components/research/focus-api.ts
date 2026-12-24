@@ -10,7 +10,7 @@ import type {
   WorkspaceMode,
 } from '@/lib/api-v1'
 export interface FocusCohort {
-  cohort: string; kind: 'focus'; type_name: string; exam_name: string | null
+  cohort: string; kind: 'focus'; type_name: string; exam_name: string | null; exam_key?: string | null
   membership_basis: 'exam_anchor' | 'current_time_point'; student_count: number; person_ids: number[]
 }
 export interface FocusCohorts {

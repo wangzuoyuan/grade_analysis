@@ -1064,3 +1064,264 @@ def test_pr34_p1_cross_day_dual_target_preserves_historical_evidence_date(b3_env
     assert t_map["total:主三门"]["classroom_evidence"] == "历史课堂证据"
     assert t_map["subject:数学"]["evidence_date"] == today.isoformat()
     assert t_map["subject:数学"]["result_note"] == "今日补写数学结果"
+
+
+def test_pr34_r2_p1_verify_same_evidence_across_views_and_new_same_name_exam(b3_env):
+    """PR #34 R2 P1 #1: 默认视图与显式选同一场考试 evidence_key 一致；新同名同幅度场次重新入列。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, TeachingExamScope, WorkspaceExamEvent
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    t_cls_id = b3_env["t_cls_id"]
+    t_ids = b3_env["t_ids"]
+    d3 = b3_env["d3"]
+
+    def add_weekly(day_offset: int, pct: float, raw: float):
+        db = SessionLocal()
+        try:
+            ev = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+            db.add(ev)
+            db.flush()
+            ex = TeachingExamScope(
+                academic_year_id=ay_id,
+                grade=1,
+                subject="物理",
+                exam_name="周测",
+                exam_event_id=ev.id,
+                exam_date=d3 + timedelta(days=day_offset),
+            )
+            db.add(ex)
+            db.flush()
+            db.add(
+                ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=ay_id,
+                    exam_name="周测",
+                    exam_event_id=ev.id,
+                    exam_date=ex.exam_date,
+                    class_ref_id=t_cls_id,
+                    teaching_exam_id=ex.id,
+                    identity_id=t_ids["manual"],
+                    subject="物理",
+                    score=raw,
+                    grade_percentile=pct,
+                    source="synthetic",
+                )
+            )
+            ev_id = ev.id
+            db.commit()
+            return f"event:{ev_id}"
+        finally:
+            db.close()
+
+    # 基线：将 manual 期末设到前 25%
+    db = SessionLocal()
+    try:
+        sf = db.query(ScoreFact).filter(
+            ScoreFact.data_domain == "teaching",
+            ScoreFact.identity_id == t_ids["manual"],
+            ScoreFact.exam_name == "期末",
+        ).one()
+        sf.grade_percentile = 0.25
+        db.commit()
+    finally:
+        db.close()
+
+    # 同名周测 1（前 35%）、周测 2（前 45%）-> 连续两次下降，三场累计下降 20 个百分点
+    _k1 = add_weekly(1, 0.35, 78.0)
+    k2 = add_weekly(2, 0.45, 70.0)
+
+    q_default = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    ).json()
+    row_def = next(it for it in q_default["items"] if it["person_id"] == t_ids["manual"])
+    assert "new_check" in row_def["buckets"]
+
+    q_explicit = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": k2},
+    ).json()
+    row_exp = next(it for it in q_explicit["items"] if it["person_id"] == t_ids["manual"])
+    # 同一证据在不同视图下 evidence_key 必须完全一致
+    assert row_def["evidence_key"] == row_exp["evidence_key"]
+
+    # 默认视图核实后，显式选周测 2 也必须保持隐藏（不得重复显示同一次异常）
+    assert client.post(
+        "/api/v1/teaching/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+        json={"person_id": t_ids["manual"], "action_type": "verify", "evidence_key": row_def["evidence_key"]},
+    ).status_code == 200
+    q_exp_after = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": k2},
+    ).json()
+    row_exp_after = next((it for it in q_exp_after["items"] if it["person_id"] == t_ids["manual"]), None)
+    assert row_exp_after is None or "new_check" not in row_exp_after["buckets"]
+
+    # 新增同名周测 3（前 55%）：同样是「连续两次下降，三场累计下降 20 个百分点」，但必须产生新 evidence_key 并重新入列！
+    _k3 = add_weekly(3, 0.55, 62.0)
+    q_default_3 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    ).json()
+    row_3 = next(it for it in q_default_3["items"] if it["person_id"] == t_ids["manual"])
+    assert row_3["evidence_key"] != row_def["evidence_key"]
+    assert "new_check" in row_3["buckets"]
+
+
+def test_pr34_r2_p1_homeroom_queue_same_name_exam_keys_and_legacy(b3_env):
+    """PR #34 R2 P1 #2: 班主任队列支持同名多场 event:N 唯一键及 legacy 单场。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, WorkspaceExamEvent
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    h_cls_id = b3_env["h_cls_id"]
+    h_ids = b3_env["h_ids"]
+    d3 = b3_env["d3"]
+
+    db = SessionLocal()
+    try:
+        ev1 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        ev2 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        db.add_all([ev1, ev2])
+        db.flush()
+        db.add(ScoreFact(data_domain="homeroom", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev1.id, exam_date=d3 + timedelta(days=1), class_ref_id=h_cls_id, identity_id=h_ids["multi"], total_type="主三门", score=240.0, xueji_rank=300, grade_rank=300, grade_percentile=0.60, source="synthetic"))
+        db.add(ScoreFact(data_domain="homeroom", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev2.id, exam_date=d3 + timedelta(days=2), class_ref_id=h_cls_id, identity_id=h_ids["multi"], total_type="主三门", score=270.0, xueji_rank=150, grade_rank=150, grade_percentile=0.30, source="synthetic"))
+        k1, k2 = f"event:{ev1.id}", f"event:{ev2.id}"
+        db.commit()
+    finally:
+        db.close()
+
+    q_all = client.get("/api/v1/homeroom/diagnosis/attention-queue", params={"academic_year_id": ay_id, "class_id": h_cls_id})
+    assert q_all.status_code == 200
+    for ek in (k1, k2):
+        res = client.get(
+            "/api/v1/homeroom/diagnosis/attention-queue",
+            params={"academic_year_id": ay_id, "class_id": h_cls_id, "exam_key": ek},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["anchor_exam"]["exam_key"] == ek
+
+    # legacy 单场（无 exam_event_id）也应正常返回 200
+    legacy_exam = next(e for e in q_all.json()["exams"] if e["exam_name"] == "期中")
+    res_legacy = client.get(
+        "/api/v1/homeroom/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id, "exam_key": legacy_exam["exam_key"]},
+    )
+    assert res_legacy.status_code == 200, res_legacy.text
+    assert res_legacy.json()["anchor_exam"]["exam_name"] == "期中"
+
+
+def test_pr34_r2_p1_teaching_fixed_anchor_distinguishes_same_name_exams(b3_env):
+    """PR #34 R2 P1 #3: 教学固定起点复查 cohorts/outcome 全程使用唯一 exam_key 区分同名考试。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, TeachingExamScope, WorkspaceExamEvent
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    t_cls_id = b3_env["t_cls_id"]
+    t_ids = b3_env["t_ids"]
+    d3 = b3_env["d3"]
+
+    db = SessionLocal()
+    try:
+        ev1 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        ev2 = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        db.add_all([ev1, ev2])
+        db.flush()
+        ex1 = TeachingExamScope(academic_year_id=ay_id, grade=1, subject="物理", exam_name="周测", exam_event_id=ev1.id, exam_date=d3 + timedelta(days=1))
+        ex2 = TeachingExamScope(academic_year_id=ay_id, grade=1, subject="物理", exam_name="周测", exam_event_id=ev2.id, exam_date=d3 + timedelta(days=2))
+        db.add_all([ex1, ex2])
+        db.flush()
+        # drop 在周测1 大幅下滑（前 70%），在周测2 恢复到前 20%
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev1.id, exam_date=ex1.exam_date, class_ref_id=t_cls_id, teaching_exam_id=ex1.id, identity_id=t_ids["drop"], subject="物理", score=55.0, grade_percentile=0.70, source="synthetic"))
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev2.id, exam_date=ex2.exam_date, class_ref_id=t_cls_id, teaching_exam_id=ex2.id, identity_id=t_ids["drop"], subject="物理", score=90.0, grade_percentile=0.20, source="synthetic"))
+        k1, k2 = f"event:{ev1.id}", f"event:{ev2.id}"
+        db.commit()
+    finally:
+        db.close()
+
+    cohorts_res = client.get(
+        "/api/v1/teaching/diagnosis/research/focus/cohorts",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    )
+    assert cohorts_res.status_code == 200, cohorts_res.text
+    cohorts = cohorts_res.json()["cohorts"]
+    c1 = next(c for c in cohorts if c["cohort"] == f"focus:明显下滑@{k1}")
+    c2 = next(c for c in cohorts if c["cohort"] == f"focus:明显下滑@{k2}")
+    assert c1["cohort"] != c2["cohort"]
+    assert t_ids["drop"] in c1["person_ids"]
+    assert t_ids["drop"] not in c2["person_ids"]
+
+    out_res = client.get(
+        "/api/v1/teaching/diagnosis/research/focus/outcome",
+        params={
+            "academic_year_id": ay_id,
+            "teaching_class_id": t_cls_id,
+            "subject": "物理",
+            "cohort": c1["cohort"],
+            "from_exam": k1,
+            "to_exam": k2,
+            "metric": "subject:物理",
+        },
+    )
+    assert out_res.status_code == 200, out_res.text
+    drop_stu = next(s for s in out_res.json()["students"] if s["person_id"] == t_ids["drop"])
+    assert drop_stu["improved_preserved"] is True
+
+
+def test_pr34_r2_p2_grade2_core_vs_elective_basis_unit_and_threshold(b3_env):
+    """PR #34 R2 P2: 高二语数英按百分位单位/阈值（5 个百分点），选考按等级分（3 等级分）。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, TeachingClass, TeachingClassMember, TeachingExamScope, WsStudentIdentity
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    d1, d2 = b3_env["d1"], b3_env["d2"]
+
+    db = SessionLocal()
+    try:
+        # 高二数学班（主科 -> grade_percentile，默认门槛 5 个百分点）
+        mc = TeachingClass(academic_year_id=ay_id, grade=2, subject="数学", label="高二数学1班")
+        pc = TeachingClass(academic_year_id=ay_id, grade=2, subject="物理", label="高二物理1班")
+        db.add_all([mc, pc])
+        db.flush()
+        ms = WsStudentIdentity(data_domain="teaching", display_name="高二数学甲")
+        ps = WsStudentIdentity(data_domain="teaching", display_name="高二物理甲")
+        db.add_all([ms, ps])
+        db.flush()
+        db.add(TeachingClassMember(teaching_class_id=mc.id, identity_id=ms.id, valid_from=d1 - timedelta(days=30)))
+        db.add(TeachingClassMember(teaching_class_id=pc.id, identity_id=ps.id, valid_from=d1 - timedelta(days=30)))
+        m1 = TeachingExamScope(academic_year_id=ay_id, grade=2, subject="数学", exam_name="高二一测", exam_date=d1)
+        m2 = TeachingExamScope(academic_year_id=ay_id, grade=2, subject="数学", exam_name="高二二测", exam_date=d2)
+        p1 = TeachingExamScope(academic_year_id=ay_id, grade=2, subject="物理", exam_name="高二一测", exam_date=d1)
+        p2 = TeachingExamScope(academic_year_id=ay_id, grade=2, subject="物理", exam_name="高二二测", exam_date=d2)
+        db.add_all([m1, m2, p1, p2])
+        db.flush()
+        # 数学：前 40% -> 前 36%（提升 4 个百分点 < 5，不得误触发等级分表扬！）
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="高二一测", exam_date=d1, class_ref_id=mc.id, teaching_exam_id=m1.id, identity_id=ms.id, subject="数学", score=80.0, grade_percentile=0.40, source="synthetic"))
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="高二二测", exam_date=d2, class_ref_id=mc.id, teaching_exam_id=m2.id, identity_id=ms.id, subject="数学", score=85.0, grade_percentile=0.36, source="synthetic"))
+        # 物理：70 等级分 -> 74 等级分（提升 4 个等级分 >= 3，应触发等级分表扬）
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="高二一测", exam_date=d1, class_ref_id=pc.id, teaching_exam_id=p1.id, identity_id=ps.id, subject="物理", score=65.0, grade_score=70.0, source="synthetic"))
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="高二二测", exam_date=d2, class_ref_id=pc.id, teaching_exam_id=p2.id, identity_id=ps.id, subject="物理", score=72.0, grade_score=74.0, source="synthetic"))
+        mc_id, pc_id, ms_id, ps_id = mc.id, pc.id, ms.id, ps.id
+        db.commit()
+    finally:
+        db.close()
+
+    mq = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": mc_id, "subject": "数学"},
+    ).json()
+    assert all(it["person_id"] != ms_id for it in mq["items"])
+
+    pq = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": pc_id, "subject": "物理"},
+    ).json()
+    p_row = next(it for it in pq["items"] if it["person_id"] == ps_id)
+    assert "praise_worthy" in p_row["buckets"]
+    assert any("个等级分" in s["detail"] for s in p_row["sources"] if s["kind"] == "praise")

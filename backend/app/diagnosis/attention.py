@@ -81,10 +81,13 @@ def _learning_signals(points, settings):
     if latest["achievement"] is None or latest["reason"]:
         return []
     grade = latest["grade"]
-    threshold = settings.percentile_drop if grade == 1 else settings.grade_score_drop
+    basis = latest.get("basis") or ("grade_percentile" if grade == 1 else "grade_score")
+    is_pct = basis == "grade_percentile"
+    threshold = settings.percentile_drop if is_pct else settings.grade_score_drop
     tail = []
     for p in reversed(points):
-        if p["reason"] or p["achievement"] is None or p["grade"] != grade:
+        p_basis = p.get("basis") or ("grade_percentile" if p.get("grade") == 1 else "grade_score")
+        if p["reason"] or p["achievement"] is None or p["grade"] != grade or p_basis != basis:
             break
         tail.insert(0, p)
         if len(tail) == 3:
@@ -96,7 +99,7 @@ def _learning_signals(points, settings):
     net = tail[0]["achievement"] - latest["achievement"]
     continuous = (len(tail) == 3 and all(a["achievement"] > b["achievement"]
                   for a, b in zip(tail, tail[1:])) and net + 1e-8 >= threshold)
-    unit = "个百分点" if grade == 1 else "个等级分"
+    unit = "个百分点" if is_pct else "个等级分"
     if continuous:
         result.append(_signal("continuous_decline", "learning", "持续下滑",
             f"连续两次下降，三场累计下降{net:g}{unit}",
@@ -105,10 +108,13 @@ def _learning_signals(points, settings):
         result.append(_signal("recent_decline", "learning", "明显下滑",
             f"较上次下降{drop:g}{unit}（提醒门槛{threshold:g}）",
             evidence[-2:], latest["exam_date"], drop / threshold))
-    target = (100 - settings.target_top_percent if settings.target_top_percent is not None else None) if grade == 1 else (
-        settings.target_grade2 if grade == 2 else settings.target_grade3)
+    target = (
+        (100 - settings.target_top_percent if settings.target_top_percent is not None else None)
+        if is_pct
+        else (settings.target_grade2 if grade == 2 else settings.target_grade3)
+    )
     if target is not None and len(tail) == 3 and all(p["achievement"] < target for p in tail):
-        label = f"年级前{settings.target_top_percent:g}%" if grade == 1 else f"{target:g}等级分"
+        label = f"年级前{settings.target_top_percent:g}%" if is_pct else f"{target:g}等级分"
         result.append(_signal("support", "support", "持续需要支持",
             f"连续三场低于设定的学科目标：{label}", evidence, latest["exam_date"], 1))
     return result
