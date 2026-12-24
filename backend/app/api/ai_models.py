@@ -19,6 +19,7 @@
 之外不动原文）。自动化测试全部用替身 SDK / 假密钥，无需真实付费调用。
 """
 
+import hashlib
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -169,6 +170,23 @@ class PurposeStatusResponse(BaseModel):
 # ────────────────────── 工具函数 ──────────────────────
 
 
+def _config_fingerprint(row: WsAiModelConnection) -> str:
+    """连接的配置指纹（审核 P1，#16 整改）：provider/base_url/api_key/model
+    是决定能力实测结果有效性的全部输入——任一实际变化即指纹变化，旧能力
+    结果自动失效（视为 untested），未验证的新模型不再沿用旧模型的图像结论。
+    名称/备注/max_tokens 不参与（改名不影响实测结论）。"""
+
+    raw = "\x1f".join(
+        [
+            row.provider,
+            (row.base_url or "").strip(),
+            (row.api_key or "").strip(),
+            (row.model or "").strip(),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _mask_key(key: str) -> str:
     """密钥掩码：仅展示可辨识前后缀，绝不回显完整原文。"""
     key = (key or "").strip()
@@ -190,21 +208,35 @@ def _sanitize(text: str, *secrets: str) -> str:
 
 
 def _abilities_of(row: WsAiModelConnection) -> Dict[str, AbilityView]:
+    """能力视图（读取侧即校验）：abilities_json 里记录实测时的配置指纹
+    _fp；与连接当前指纹不一致（改模型/换地址/换密钥，或旧数据无指纹）
+    一律失效为 untested——绝不把旧配置的实测结论借给新配置。"""
     raw = {}
     try:
         raw = json.loads(row.abilities_json or "{}")
     except ValueError:
         raw = {}
+    stale = (
+        not isinstance(raw, dict)
+        or raw.get("_fp") != _config_fingerprint(row)
+    )
     out: Dict[str, AbilityView] = {}
     for key in _ABILITY_KEYS:
         item = raw.get(key) if isinstance(raw, dict) else None
         if not isinstance(item, dict):
             item = {}
-        out[key] = AbilityView(
-            status=str(item.get("status") or "untested"),
-            tested_at=str(item.get("tested_at") or ""),
-            detail=str(item.get("detail") or ""),
-        )
+        if stale:
+            out[key] = AbilityView(
+                status="untested",
+                tested_at="",
+                detail="连接配置已变更（协议/地址/密钥/模型），请重新测试",
+            )
+        else:
+            out[key] = AbilityView(
+                status=str(item.get("status") or "untested"),
+                tested_at=str(item.get("tested_at") or ""),
+                detail=str(item.get("detail") or ""),
+            )
     return out
 
 
@@ -282,17 +314,20 @@ def purpose_status(db: Session, purpose: str) -> PurposeStatusResponse:
             abilities=abilities,
             detail=f"绑定连接「{connection.name}」不可用：{reason}",
         )
+    empty_abilities = {key: AbilityView(status="untested") for key in _ABILITY_KEYS}
     if purpose == "chat":
         return PurposeStatusResponse(
             purpose=purpose,
             label=label,
             configured=False,
+            abilities=empty_abilities,
             detail="无绑定连接且环境未配置模型 Key",
         )
     return PurposeStatusResponse(
         purpose=purpose,
         label=label,
         configured=False,
+        abilities=empty_abilities,
         detail="未绑定连接（该用途未启用）",
     )
 
@@ -690,13 +725,19 @@ def test_connection(
             "status": "failed",
             "detail": _sanitize(str(exc), config.api_key)[:300],
         }
+    # 写入时记录当前配置指纹：之后 provider/base_url/api_key/model 任一
+    # 实际变化都会使本批结果失效（读取侧 _abilities_of 比对 _fp）
+    current = _abilities_of(row)
     abilities = {
-        key: (
-            {"status": result["status"], "tested_at": datetime.utcnow().isoformat(), "detail": result["detail"]}
-            if key == req.capability
-            else _abilities_of(row)[key].model_dump()
-        )
-        for key in _ABILITY_KEYS
+        "_fp": _config_fingerprint(row),
+        "text": current["text"].model_dump(),
+        "image": current["image"].model_dump(),
+        "structured": current["structured"].model_dump(),
+    }
+    abilities[req.capability] = {
+        "status": result["status"],
+        "tested_at": datetime.utcnow().isoformat(),
+        "detail": result["detail"],
     }
     row.abilities_json = json.dumps(abilities, ensure_ascii=False)
     row.updated_at = datetime.utcnow()

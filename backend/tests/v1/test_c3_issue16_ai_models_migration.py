@@ -1,13 +1,16 @@
-"""0024 -> 0025（ws_ai_model_connection / ws_ai_purpose_binding）旧库升级演练。
+"""0024 -> 0026（ws_ai_model_connection / ws_ai_purpose_binding）旧库升级演练。
 
 可升级、旧数据原样、可回退、单一 head。在独立临时 EXAM_TRACKER_DIR 中以
 子进程运行 alembic（与部署同一路径），分别从 0023（直升路径）与 0024
-（已含 #11 目标线的库升级路径）演练：
+（当前 main 链头，已含 #11 目标线的库升级路径）演练：
 
 - 0023 → head：#11 的 ws_goal_line 与本单两张 AI 连接表同时就位，既有数据逐列不变；
 - 0024 → head：仅追加本单两表，#11 已有记录逐列不变；
 - 回退 0024：本单两表被移除、其余数据完整（迁移可恢复）；
 - 链头单一且与 ALEMBIC_HEAD 常量一致。
+
+编号说明：0025 已被并行 PR 占用（#38/#39/#43），本单顺延为 0026（审核
+合并协调）；down_revision 暂指 0024，合入前随 rebase 顺延至实际 main 链头。
 """
 import os
 import subprocess
@@ -88,7 +91,8 @@ with engine.begin() as c:
     c.execute(text("INSERT INTO ws_ai_purpose_binding(purpose,connection_id) VALUES('chat',1)"))
     assert c.execute(text("SELECT COUNT(*) FROM ws_ai_purpose_binding WHERE purpose='chat' AND connection_id=1")).scalar() == 1
 
-# 回退演练：head -> 0024，本单两表移除、其余数据完整（迁移可恢复）
+# 回退演练：head -> 0024，本单两表移除、其余数据完整（迁移可恢复；
+# 0024 -> 0026 编号跳跃为有意协调——并行 PR 占用 0025，链路直连合法）
 command.downgrade(cfg, "0024")
 with engine.connect() as c:
     names = {r[0] for r in c.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
@@ -119,8 +123,8 @@ def test_single_head_matches_constant():
     cfg = Config(str(root / "alembic.ini"))
     cfg.set_main_option("script_location", str(root / "alembic"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["0025"], heads
+    assert heads == ["0026"], heads
 
     from app.db.schema import ALEMBIC_HEAD
 
-    assert ALEMBIC_HEAD == "0025"
+    assert ALEMBIC_HEAD == "0026"

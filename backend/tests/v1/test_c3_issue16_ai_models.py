@@ -458,6 +458,58 @@ def test_image_verified_gate(client, fake_sdk):
     assert status["image_verified"] is True
 
 
+def test_config_change_invalidates_ability_results(client, fake_sdk):
+    """审核 P1：provider/base_url/api_key/model 任一实际变化后，旧能力
+    结果失效（untested），新模型绝不沿用旧模型的图像结论；仅改名称
+    保留状态；改回原配置后按指纹匹配恢复旧结果。"""
+    row = _create(client, name="指纹回归", model="claude-img", api_key=FAKE_KEY_A).json()
+    client.put(f"{ENDPOINT}/purposes/paper_parse", json={"connection_id": row["id"]})
+    fake_sdk.clear()
+    fake_sdk["capability"] = "image"
+    assert client.post(f"{ENDPOINT}/{row['id']}/test", json={"capability": "image"}).json()["status"] == "ok"
+
+    # 1) 仅改名称/备注：指纹不变，状态保留
+    client.put(f"{ENDPOINT}/{row['id']}", json={"name": "指纹回归-改名", "remark": "仅改名"})
+    conn = next(c for c in client.get(ENDPOINT).json()["connections"] if c["id"] == row["id"])
+    assert conn["abilities"]["image"]["status"] == "ok"
+    status = client.get(f"{ENDPOINT}/purposes/paper_parse/status").json()
+    assert status["image_verified"] is True
+
+    # 2) 换模型（审核复现场景）：abilities 失效为 untested、image_verified=false，
+    #    status 已是新 model——下游不再把未测模型当作已验证
+    updated = client.put(f"{ENDPOINT}/{row['id']}", json={"model": "claude-other"}).json()
+    assert updated["model"] == "claude-other"
+    assert updated["abilities"]["image"]["status"] == "untested"
+    assert "配置已变更" in updated["abilities"]["image"]["detail"]
+    status = client.get(f"{ENDPOINT}/purposes/paper_parse/status").json()
+    assert status["model"] == "claude-other"
+    assert status["image_verified"] is False
+    assert status["abilities"]["image"]["status"] == "untested"
+
+    # 3) 换 api_key 同样失效（凭据实际变化）
+    client.put(f"{ENDPOINT}/{row['id']}", json={"api_key": FAKE_KEY_B})
+    conn = next(c for c in client.get(ENDPOINT).json()["connections"] if c["id"] == row["id"])
+    assert conn["abilities"]["image"]["status"] == "untested"
+
+    # 4) 改回原配置（原 model + 原 api_key）：指纹匹配，旧结果恢复
+    client.put(f"{ENDPOINT}/{row['id']}", json={"model": "claude-img", "api_key": FAKE_KEY_A})
+    status = client.get(f"{ENDPOINT}/purposes/paper_parse/status").json()
+    assert status["abilities"]["image"]["status"] == "ok"
+    assert status["image_verified"] is True
+
+
+def test_status_without_any_tested_ability(client):
+    """旧数据（abilities_json 无指纹）/ 从未测试：一律按 untested 处理。
+    绑定走 report 用途（不碰 chat 绑定状态，避免污染后续用例）。"""
+    row = _create(client, name="从未测试").json()
+    status = client.get(f"{ENDPOINT}/purposes/report/status").json()
+    client.put(f"{ENDPOINT}/purposes/report", json={"connection_id": row["id"]})
+    status = client.get(f"{ENDPOINT}/purposes/report/status").json()
+    assert status["configured"] is True
+    assert status["image_verified"] is False
+    assert all(a["status"] == "untested" for a in status["abilities"].values())
+
+
 # ────────────────────── import-env（迁移为默认对话配置） ──────────────────────
 
 

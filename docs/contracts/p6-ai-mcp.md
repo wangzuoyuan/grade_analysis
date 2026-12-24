@@ -6,7 +6,7 @@ v2 依评审意见 Q01–Q03/Q09 修订；v1 其余条款继续有效。
 （`/api/v1/ai-models`，见 §3.1），聊天链路改按用途解析（§3.2）——绑定连接
 优先、对话用途回退环境配置，其余用途未绑定即未配置；解析失败绝不静默换用
 其他连接或另一家协议。密钥仅后端保存（表 `ws_ai_model_connection`，迁移
-0025；不在 MCP 可见表内），API 只回掩码。能力实测 text/image/structured
+0026；不在 MCP 可见表内），API 只回掩码。能力实测 text/image/structured
 分别进行，未验证图像能力不承诺处理试卷；作业关联用途默认关闭。向 D5（#21
 系统内解析）与 E3（#26 作业关联）交付 `resolve_model_config(purpose, db)`、
 `GET /api/v1/ai-models/purposes/{purpose}/status`（含 image_verified 门）与
@@ -221,13 +221,15 @@ HTTP 端点下线（404，主守卫 tests/test_mcp.py，冒烟 tests/v1/test_p6_
 
 ## 3. 模型与配置
 
-### 3.1 多模型连接管理（v3，C3 / #16，迁移 0025）
+### 3.1 多模型连接管理（v3，C3 / #16，迁移 0026）
 
 - 表 `ws_ai_model_connection`（id、name 唯一、provider('anthropic'|'openai')、
   base_url、api_key、model、max_tokens、enabled、abilities_json、remark、
   created_at/updated_at）与 `ws_ai_purpose_binding`（purpose 主键
   ('chat'|'paper_parse'|'homework_link'|'report')、connection_id FK）。
   两表均为 MCP 隐藏表（含明文密钥，绝不向 MCP / 导出暴露）。
+  迁移编号说明：0025 已被并行 PR 占用（#38/#39/#43），本单顺延为 0026，
+  down_revision 合入前随 rebase 顺延至实际 main 链头。
 - 端点（`backend/app/api/ai_models.py`，全部在登录保护之内）：
   - `GET /api/v1/ai-models` → 连接清单（密钥只回 `api_key_set` + 掩码
     `api_key_masked`）+ 四用途绑定状态 + `env_fallback` 视图；
@@ -238,8 +240,11 @@ HTTP 端点下线（404，主守卫 tests/test_mcp.py，冒烟 tests/v1/test_p6_
   - `POST /api/v1/ai-models/{id}/test` `{capability: text|image|structured}`：
     对该连接做一次最小化真实调用（30s 超时、64 token 预算，图像用合成
     PNG、结构化 Anthropic 走 tool_choice 强制 / OpenAI 走 response_format），
-    结果写回 abilities_json 并返回；超时/限流/仅文字/无效 JSON 一律如实记
-    failed 与脱敏 detail，绝不改测其他连接或另一家协议；
+    结果写回 abilities_json 并返回（同时记录配置指纹 `_fp`）；超时/限流/
+    仅文字/无效 JSON 一律如实记 failed 与脱敏 detail，绝不改测其他连接或
+    另一家协议；**能力结果按配置版本匹配**（审核 P1）：provider/base_url/
+    api_key/model 任一实际变化后旧结果自动失效为 untested（读取侧比对
+    指纹），仅改名称/备注不影响；image_verified 因此不跨配置沿用；
   - `PUT /api/v1/ai-models/purposes/{purpose}` `{connection_id|null}`：绑定 /
     换绑 / 解绑（换绑是设置页显式操作，非静默切换；解绑后 chat 回落环境
     配置、homework_link 回到默认关闭）；

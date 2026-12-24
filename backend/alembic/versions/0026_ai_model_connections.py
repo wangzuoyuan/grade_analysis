@@ -1,6 +1,9 @@
 """AI model connections & purpose bindings (C3 / #16).
 
-顺延为 0025：0024 已被 #11（goal lines）占用。新增两张纯追加表：
+顺延为 0026：0025 已被并行 PR 占用（#38/#39/#43 均从 0024 起定义各自的
+0025），本单让出编号错开冲突；down_revision 暂指当前 main 链头 0024，
+合入前若 main 已含他人 0025，则随 rebase 把 down_revision 顺延至该链头。
+新增两张纯追加表：
 - ws_ai_model_connection：多模型连接（协议/地址/密钥/模型名/启用/能力实测）；
 - ws_ai_purpose_binding：用途（chat/paper_parse/homework_link/report）→ 连接绑定。
 均为全新表，不改动既有表；旧库升级后既有数据逐列不变。
@@ -8,7 +11,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0025"
+revision = "0026"
 down_revision = "0024"
 branch_labels = depends_on = None
 
