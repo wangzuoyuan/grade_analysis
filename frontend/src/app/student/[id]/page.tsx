@@ -82,7 +82,7 @@ import {
 } from '@/lib/multi-exam-comparison'
 import { ProfileActions, ProfileAttention, ProfilePresentation, ProfileSection, RecentProfileExams } from '@/components/students/StudentProfileOverview'
 import { parsePositiveInt } from '@/lib/follow-up-sync'
-import { profileScope, teachingProfileTermFilter } from '@/lib/student-profile'
+import { profileScope, teachingProfileTermFilter, updateProfileTermQuery } from '@/lib/student-profile'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -362,19 +362,20 @@ export default function StudentPage() {
 
   const handleSelectTerm = useCallback(
     (term: TermWindow | null) => {
+      const termId = term?.is_shared_term && typeof term.id === 'number' ? term.id : undefined
+      const nextLocalTermId = term && !term.is_shared_term ? String(term.id) : null
+      if (termId === scopeQ.term_id && nextLocalTermId === localTermId) return
       const url = new URL(window.location.href)
       const hadUrlTerm = url.searchParams.has('term_id')
-      if (hadUrlTerm) {
-        url.searchParams.delete('term_id')
+      if (updateProfileTermQuery(url.searchParams, scopeQ.term_id, termId)) {
         window.history.replaceState(null, '', url)
       }
-      const termId = term?.is_shared_term && typeof term.id === 'number' ? term.id : undefined
-      setLocalTermId(term && !term.is_shared_term ? String(term.id) : null)
+      setLocalTermId(nextLocalTermId)
       if (termId !== scopeQ.term_id || hadUrlTerm) {
         setFilter(teachingProfileTermFilter(scopeQ, termId))
       }
     },
-    [scopeQ, setFilter],
+    [localTermId, scopeQ, setFilter],
   )
   const teachingClassId =
     typeof scopeQ.teaching_class_id === 'number'

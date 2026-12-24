@@ -66,6 +66,7 @@ import {
 } from '@/lib/comparable-series'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
+import { updateProfileTermQuery } from '@/lib/student-profile'
 import { parsePositiveInt, resolveHomeroomUrlScope } from '@/lib/follow-up-sync'
 import { displayStudentId } from '@/lib/student-id'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -423,9 +424,11 @@ export function HomeroomProfileView() {
 
   const handleSelectTerm = useCallback(
     (term: TermWindow | null) => {
+      const termId = term?.is_shared_term && typeof term.id === 'number' ? term.id : undefined
+      const nextLocalTermId = term && !term.is_shared_term ? String(term.id) : null
+      if (termId === scopeQ.term_id && nextLocalTermId === localTermId) return
       const url = new URL(window.location.href)
-      if (url.searchParams.has('term_id')) {
-        url.searchParams.delete('term_id')
+      if (updateProfileTermQuery(url.searchParams, scopeQ.term_id, termId)) {
         window.history.replaceState(null, '', url)
       }
       if (term == null) {
@@ -437,11 +440,11 @@ export function HomeroomProfileView() {
         setLocalTermId(null)
         setFilter({ term_id: term.id })
       } else {
-        setLocalTermId(String(term.id))
+        setLocalTermId(nextLocalTermId)
         if (filter.term_id !== undefined) setFilter({ term_id: undefined })
       }
     },
-    [filter.term_id, setFilter],
+    [filter.term_id, localTermId, scopeQ.term_id, setFilter],
   )
 
   // 过滤后的学生列表（按拼音/姓名/学号）

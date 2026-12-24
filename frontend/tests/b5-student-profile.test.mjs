@@ -11,7 +11,7 @@ const asModule = (source) => 'data:text/javascript;base64,' + Buffer.from(source
 const followUp = asModule(compile(read('lib/follow-up-sync.ts')))
 const {
   isTeachingStudentProfilePath, profileScope, readStudentReportAnchor, setTeachingProfileClass,
-  stageParentPreview, studentProfileHref, studentReportHref, takeParentPreview, teachingProfileTermFilter,
+  stageParentPreview, studentProfileHref, studentReportHref, takeParentPreview, teachingProfileTermFilter, updateProfileTermQuery,
 } = await import(asModule(
   compile(read('lib/student-profile.ts')).replace("'@/lib/follow-up-sync'", JSON.stringify(followUp)),
 ))
@@ -74,6 +74,21 @@ test('B5 档案主报告入口只在同一预览地址交接一次历史考次',
     stageParentPreview(href, anchor)
     assert.equal(takeParentPreview(studentReportHref(mode, 24, { academic_year_id: 9 })), undefined)
     assert.equal(takeParentPreview(href), undefined)
+  }
+})
+
+test('B5 切换学期清除历史考试范围，重选同一学期保留来源', () => {
+  for (const [current, next, explicit] of [
+    [undefined, 2, false], [1, 2, true], [1, undefined, true], [1, 1, true],
+    [undefined, undefined, false],
+  ]) {
+    const search = new URLSearchParams('academic_year_id=9&exam_key=event%3A7&ws=teaching')
+    if (explicit) search.set('term_id', String(current))
+    assert.equal(updateProfileTermQuery(search, current, next), explicit || current !== next)
+    assert.equal(search.get('exam_key'), current === next ? 'event:7' : null)
+    assert.equal(search.has('term_id'), false)
+    assert.equal(search.get('academic_year_id'), '9')
+    assert.equal(search.get('ws'), 'teaching')
   }
 })
 

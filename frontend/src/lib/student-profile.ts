@@ -32,6 +32,18 @@ export function profileScope(
   }
 }
 
+export function updateProfileTermQuery(
+  search: URLSearchParams,
+  currentTermId: number | undefined,
+  nextTermId: number | undefined,
+): boolean {
+  const hadUrlTerm = search.has('term_id')
+  const clearExam = currentTermId !== nextTermId && search.has('exam_key')
+  search.delete('term_id')
+  if (clearExam) search.delete('exam_key')
+  return hadUrlTerm || clearExam
+}
+
 export function teachingProfileTermFilter(scope: NoteScopeQuery, termId?: number) {
   return {
     academic_year_id: scope.academic_year_id,
