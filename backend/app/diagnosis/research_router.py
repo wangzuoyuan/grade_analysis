@@ -160,6 +160,29 @@ def homeroom_focus_outcome(cohort: str, from_exam: str, to_exam: str, metric: st
     return focus_outcome(db, ctx, cohort, from_exam, to_exam, metric)
 
 
+@router.get('/teaching/diagnosis/research/focus/cohorts')
+@domain_endpoint
+def teaching_focus_cohorts(academic_year_id: Optional[int] = None,
+                           teaching_class_id: Optional[int] = None,
+                           subject: Optional[str] = None,
+                           db: Session = Depends(get_db)) -> dict:
+    ctx = _resolve_ctx(db, current_teacher_id(db), 'teaching', academic_year_id,
+                       teaching_class_id=teaching_class_id, subject=subject)
+    return focus_cohorts(db, ctx)
+
+
+@router.get('/teaching/diagnosis/research/focus/outcome')
+@domain_endpoint
+def teaching_focus_outcome(cohort: str, from_exam: str, to_exam: str, metric: str,
+                           academic_year_id: Optional[int] = None,
+                           teaching_class_id: Optional[int] = None,
+                           subject: Optional[str] = None,
+                           db: Session = Depends(get_db)) -> dict:
+    ctx = _resolve_ctx(db, current_teacher_id(db), 'teaching', academic_year_id,
+                       teaching_class_id=teaching_class_id, subject=subject)
+    return focus_outcome(db, ctx, cohort, from_exam, to_exam, metric)
+
+
 @router.get('/homeroom/diagnosis/research/follow-ups')
 @domain_endpoint
 def homeroom_research_follow_ups(

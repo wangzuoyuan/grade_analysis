@@ -22,7 +22,11 @@ from app.diagnosis.research import (
     _check_year, _metric_options, _metric_change_of, _intervention_notes,
     LIMITATIONS_RETROSPECTIVE, rules_version_combined,
 )
-from app.diagnosis.interventions import query_follow_ups, target_items
+from app.diagnosis.interventions import (
+    query_follow_ups,
+    recommended_action_for_reason,
+    target_items,
+)
 from app.diagnosis.review import metric_meta_or_422, unit_of_metric, metric_points, review_contrast
 from app.diagnosis.types import LEGACY_TYPE_FACT_CODES, classify_student
 
@@ -38,6 +42,116 @@ def _display_thresholds(db):
 # 11 个历史类型名（A5 / #7 起只作兼容筛选口径）：事实引擎按 legacy_types 映射，
 # 选人不再依赖「唯一主类型」；综合风险型保留为筛选（≥2 个风险维度），不作为标签。
 PROBLEMS = ("明显偏科型", "持续下滑型", "短期下滑型", "临界下滑型", "稳定临界型", "临界上升型", "作业风险型", "综合风险型", "持续进步型", "稳定优秀型", "高位波动型")
+TEACHING_PROBLEMS = ("持续下滑", "明显下滑", "作业风险型", "持续需要支持")
+
+
+def _teaching_rows_at_anchor(
+    db,
+    ctx,
+    problem,
+    suppressed,
+    *,
+    anchor_exam_key=None,
+    anchor_exam_name=None,
+    anchor_exam_date=None,
+):
+    """教学域按起点考试唯一键（或当前）选人，严格限定任教学科，绝不跨域读班主任数据。"""
+    from collections import Counter
+    from app.diagnosis.attention import _learning_signals, read_settings, slice_teaching_exams_to_anchor
+    from app.diagnosis.student_homework import _catalog, _observation
+    from app.api.homework import homework_warnings
+    from app.db.workspace_models import AcademicYear
+
+    settings = read_settings(db, ctx)
+    ay = db.get(AcademicYear, ctx.academic_year_id)
+    _classes, exams = _catalog(db, ctx, ctx.subject)
+    exams = [e for e in exams if e["date"] is None or e["date"] <= ctx.as_of]
+    anchor_date = ctx.as_of
+    if anchor_exam_key or anchor_exam_name:
+        exams, matched_anchor = slice_teaching_exams_to_anchor(
+            exams,
+            anchor_exam_key=anchor_exam_key,
+            anchor_exam_name=anchor_exam_name,
+            anchor_exam_date=anchor_exam_date,
+        )
+        if matched_anchor is None or matched_anchor.get("date") is None:
+            return [], False
+        anchor_date = matched_anchor["date"]
+    names = q.names_for(db, list(ctx.member_person_ids))
+    hw_map = {}
+    if problem == "作业风险型" and ay is not None:
+        end = min(anchor_date, ay.end_date)
+        start = max(ay.start_date, end - timedelta(days=29))
+        if start <= end:
+            warnings = homework_warnings(
+                mode="teaching",
+                academic_year_id=ctx.academic_year_id,
+                teaching_class_id=ctx.class_ids[0] if len(ctx.class_ids) == 1 else None,
+                subject=ctx.subject,
+                min_missing=1,
+                min_streak=2,
+                date_from=start.isoformat(),
+                date_to=end.isoformat(),
+                db=db,
+            ).model_dump()
+            for w in warnings.get("students", []):
+                hw_map[w["person_id"]] = f"连续缺交 {w['current_streak']} 天"
+    result = []
+    for pid in ctx.member_person_ids:
+        if problem == "作业风险型":
+            if pid in suppressed or pid not in hw_map:
+                continue
+            result.append(
+                {
+                    "person_id": pid,
+                    "name": names.get(pid),
+                    "reason": hw_map[pid],
+                    "main_type": "作业风险型",
+                    "is_secondary": False,
+                    "features": {},
+                }
+            )
+            continue
+        relevant = [e for e in exams if pid in e["members"]]
+        days = Counter(e["date"] for e in relevant if e["date"])
+        pts = []
+        for ex in relevant:
+            ex["window_days"] = 14
+            p = _observation(ex, pid, [], None, bool(ex["date"] and days[ex["date"]] > 1))
+            reason = None if p["pair_reason"] == "insufficient_homework" else p["pair_reason"]
+            pts.append(
+                {
+                    **{
+                        k: p[k]
+                        for k in (
+                            "exam_key",
+                            "exam_name",
+                            "exam_date",
+                            "grade",
+                            "basis",
+                            "achievement",
+                            "percentile",
+                        )
+                    },
+                    "reason": reason,
+                }
+            )
+        sigs = _learning_signals(pts, settings)
+        hit = next((s for s in sigs if s["title"] == problem), None)
+        if hit is not None:
+            result.append(
+                {
+                    "person_id": pid,
+                    "name": names.get(pid),
+                    "reason": hit["detail"],
+                    "main_type": hit["title"],
+                    "is_secondary": False,
+                    "features": {},
+                }
+            )
+    return result, True
+
+
 LEGACY_TYPE_LABELS = {
     "明显偏科型": "相对偏弱", "持续下滑型": "持续下降", "短期下滑型": "短期下降",
     "临界下滑型": "临界段 + 下降", "稳定临界型": "临界段 + 稳定", "临界上升型": "临界段 + 进步",
@@ -78,33 +192,93 @@ def _rows(cls, problem, suppressed):
 
 
 def focus_cohorts(db, ctx):
-    """当前名单一次提供；历史日期不可证明时不生成伪历史队列。"""
+    """当前名单一次提供；历史日期不可证明时不生成伪历史队列（支持班主任与教学双域）。"""
     exams = q.readable_exam_summaries(db, ctx)
-    anchored = class_features_at_anchors(db, ctx, ctx.academic_year_id, [e["exam_name"] for e in exams])
-    current = anchored[None]  # 多锚点读取已包含当前桶，无须再次查询整班事实
     suppressed = _stats_excluded_ids(db, ctx.data_domain, ctx.class_ids)
     cohorts = []
-    for basis, anchor, cls in [("current_time_point", None, current)] + [
-        ("exam_anchor", e["exam_name"], anchored[e["exam_name"]]) for e in exams
-        if (anchored[e["exam_name"]].get("anchor") or {}).get("date_resolved")
+    if ctx.mode == "teaching":
+        exam_meta = []
+        for e in exams:
+            has_exact = bool(e.get("exam_date") and len(str(e["exam_date"])) == 10)
+            exam_meta.append(
+                {
+                    "exam_name": e["exam_name"],
+                    "exam_key": _summary_group_key(e),
+                    "exam_date": e["exam_date"],
+                    "historical_available": has_exact,
+                }
+            )
+        for basis, entry in [("current_time_point", None)] + [
+            ("exam_anchor", e) for e in exam_meta if e["historical_available"]
+        ]:
+            ekey = entry["exam_key"] if entry else None
+            ename = entry["exam_name"] if entry else None
+            edate = entry["exam_date"] if entry else None
+            for problem in TEACHING_PROBLEMS:
+                members, ok = _teaching_rows_at_anchor(
+                    db,
+                    ctx,
+                    problem,
+                    suppressed,
+                    anchor_exam_key=ekey,
+                    anchor_exam_name=ename,
+                    anchor_exam_date=edate,
+                )
+                if not ok:
+                    continue
+                cohorts.append(
+                    {
+                        "cohort": f"focus:{problem}@{ekey}" if ekey else f"current-focus:{problem}",
+                        "kind": "focus",
+                        "type_name": problem,
+                        "exam_name": ename,
+                        "exam_key": ekey,
+                        "membership_basis": basis,
+                        "student_count": len(members),
+                        "person_ids": [r["person_id"] for r in members],
+                    }
+                )
+        from app.diagnosis.interventions import options_for
+
+        return {
+            "calc_version": CALC_VERSION,
+            "mode": "teaching",
+            "default_membership_basis": "exam_anchor",
+            "as_of": ctx.as_of.isoformat(),
+            "academic_year_id": ctx.academic_year_id,
+            "exams": exam_meta,
+            "cohorts": cohorts,
+            "metric_options": options_for(db, ctx),
+            "display_thresholds": _display_thresholds(db),
+            "limitations": [LIMITATIONS_RETROSPECTIVE],
+        }
+    anchor_keys = [e.get("exam_key") or e["exam_name"] for e in exams]
+    anchored = class_features_at_anchors(db, ctx, ctx.academic_year_id, anchor_keys)
+    current = anchored[None]  # 多锚点读取已包含当前桶，无须再次查询整班事实
+    for basis, entry, cls in [("current_time_point", None, current)] + [
+        ("exam_anchor", e, anchored[e.get("exam_key") or e["exam_name"]]) for e in exams
+        if (anchored[e.get("exam_key") or e["exam_name"]].get("anchor") or {}).get("date_resolved")
     ]:
+        ekey = _summary_group_key(entry) if entry is not None else None
+        ename = entry["exam_name"] if entry is not None else None
         for problem in PROBLEMS:
             members = _rows(cls, problem, suppressed)
             # 保留零人数供切换时说明，避免老师不知道该问题能否筛选。
             cohorts.append({
-                "cohort": f"focus:{problem}@{anchor}" if anchor else f"current-focus:{problem}",
-                "kind": "focus", "type_name": problem, "exam_name": anchor,
+                "cohort": f"focus:{problem}@{ekey}" if ekey else f"current-focus:{problem}",
+                "kind": "focus", "type_name": problem, "exam_name": ename, "exam_key": ekey,
                 # 历史类型名对应的事实口径名称（展示用；筛选仍用 type_name）
                 "type_label": LEGACY_TYPE_LABELS.get(problem, problem),
                 "membership_basis": basis, "student_count": len(members),
                 "person_ids": [r["person_id"] for r in members],
             })
-    return {"calc_version": CALC_VERSION, "as_of": ctx.as_of.isoformat(), "academic_year_id": ctx.academic_year_id,
+    return {"calc_version": CALC_VERSION, "mode": "homeroom", "default_membership_basis": "exam_anchor",
+            "as_of": ctx.as_of.isoformat(), "academic_year_id": ctx.academic_year_id,
             # 展示用名称 + 稳定定位键（修复 3，键空间=B1 分组键：无事件事实
             # exam_key==exam_name），前端切换/回看传 key 或唯一名均可
             "exams": [{"exam_name": e["exam_name"], "exam_key": _summary_group_key(e),
                        "exam_date": e["exam_date"],
-                       "historical_available": bool((anchored[e["exam_name"]].get("anchor") or {}).get("date_resolved"))} for e in exams],
+                       "historical_available": bool((anchored[e.get("exam_key") or e["exam_name"]].get("anchor") or {}).get("date_resolved"))} for e in exams],
             "cohorts": cohorts, "metric_options": _metric_options(db, ctx),
             # A5 / #7：规则版本随输出（选人按事实规则 + 历史类型兼容口径）
             "rules_version": rules_version_combined(),
@@ -114,21 +288,49 @@ def focus_cohorts(db, ctx):
             "display_thresholds": _display_thresholds(db), "limitations": [LIMITATIONS_RETROSPECTIVE]}
 
 
-def _selection(db, ctx, cohort, from_exam):
+def _selection(db, ctx, cohort, from_exam, from_entry=None):
     if cohort.startswith("current-focus:"):
         problem, anchor = cohort[len("current-focus:"):], None
     elif cohort.startswith("focus:") and "@" in cohort:
         problem, anchor = cohort[len("focus:"):].rsplit("@", 1)
-        if anchor != from_exam:
+        valid_anchors = {from_exam}
+        if from_entry is not None:
+            valid_anchors.add(from_entry.get("exam_name"))
+            valid_anchors.add(from_entry.get("exam_key"))
+            valid_anchors.add(_summary_group_key(from_entry))
+        if anchor not in valid_anchors:
             raise InvalidScopeParam("历史关注名单必须按起点考试判定")
     else:
         raise InvalidScopeParam("请选择关注问题")
+    suppressed = _stats_excluded_ids(db, ctx.data_domain, ctx.class_ids)
+    if ctx.mode == "teaching":
+        if problem not in TEACHING_PROBLEMS:
+            raise InvalidScopeParam("未知的教学关注问题")
+        if anchor is not None and from_entry is not None:
+            members, ok = _teaching_rows_at_anchor(
+                db,
+                ctx,
+                problem,
+                suppressed,
+                anchor_exam_key=_summary_group_key(from_entry),
+                anchor_exam_name=from_entry["exam_name"],
+                anchor_exam_date=from_entry.get("exam_date"),
+            )
+        else:
+            members, ok = _teaching_rows_at_anchor(
+                db, ctx, problem, suppressed, anchor_exam_key=anchor, anchor_exam_name=anchor
+            )
+        if anchor and not ok:
+            raise InvalidScopeParam("起点考试日期不足，无法还原当时名单；请切换当前问题学生")
+        return problem, members, "exam_anchor" if anchor else "current_time_point"
     if problem not in PROBLEMS:
         raise InvalidScopeParam("未知的关注问题")
-    cls = class_features(db, ctx, ctx.academic_year_id, anchor_exam=anchor)
+    homeroom_anchor = (
+        from_entry.get("exam_key") if (anchor is not None and from_entry is not None) else anchor
+    )
+    cls = class_features(db, ctx, ctx.academic_year_id, anchor_exam=homeroom_anchor)
     if anchor and not (cls.get("anchor") or {}).get("date_resolved"):
         raise InvalidScopeParam("起点考试日期不足，无法还原当时名单；请切换当前问题学生")
-    suppressed = _stats_excluded_ids(db, ctx.data_domain, ctx.class_ids)
     return problem, _rows(cls, problem, suppressed), "exam_anchor" if anchor else "current_time_point"
 
 
@@ -261,7 +463,7 @@ def focus_outcome(db, ctx, cohort, from_exam, to_exam, metric):
     from_key, to_key = _summary_group_key(from_entry), _summary_group_key(to_entry)
     if group_keys.index(from_key) <= group_keys.index(to_key):
         raise InvalidScopeParam("终点考试必须晚于起点考试")
-    problem, members, basis = _selection(db, ctx, cohort, from_label)
+    problem, members, basis = _selection(db, ctx, cohort, from_exam, from_entry=from_entry)
     problem_metric = metric in ("problem:imbalance", "problem:homework")
     if metric == "problem:imbalance" and problem != "明显偏科型":
         raise InvalidScopeParam("偏科指标仅适用于偏科关注名单")
@@ -291,29 +493,50 @@ def focus_outcome(db, ctx, cohort, from_exam, to_exam, metric):
             row.update(imbalance=details, direction=direction, comparable=comparable)
             if not comparable:
                 row["missing_reason"] = "原短板学科或主三门基准缺考／缺少百分位，暂不可比"
+                row["incomparable_reason_code"] = "percentile_missing"
+                row["recommended_action"] = recommended_action_for_reason(
+                    "percentile_missing", ctx.mode, allow_classroom_evidence=False
+                )
         elif metric == "problem:homework":
             h = _homework_compare(db, ctx, pid, from_day, to_day)
             row.update(homework=h, comparable=h["comparable"], direction="核对作业覆盖" if h["comparable"] else "暂不可比")
             if not h["comparable"]:
                 row["missing_reason"] = h["reason"]
+                row["incomparable_reason_code"] = "homework_incomparable"
+                row["recommended_action"] = recommended_action_for_reason(
+                    "homework_incomparable", ctx.mode, allow_classroom_evidence=False
+                )
         else:
             change, reason = _metric_change_of(decomposition, meta, unit)
             sides = _metric_sides(decomposition, meta, unit)
             row.update(change=change, from_value=sides["from"], to_value=sides["to"], comparable=change is not None,
                        missing_reason=reason, direction=_direction(change, unit, display_thresholds) if change is not None else "暂不可比")
+            if change is None:
+                code = reason or "no_comparable_exam"
+                row["incomparable_reason_code"] = code
+                row["recommended_action"] = recommended_action_for_reason(
+                    code, ctx.mode, allow_classroom_evidence=False
+                )
             points = metric_points(db, ctx, pid, metric)
             row["timeline"] = [{**p, "value": round(p["value"] * 100, 2) if unit == "percentile" and p["value"] is not None else p["value"]}
                                for p in points if p.get("exam_key") in window_keys]
+        row["improved_preserved"] = bool(
+            basis == "exam_anchor" and row["direction"] in ("进步", "短板有所改善")
+        )
         if row["comparable"]:
             students.append(row)
         else:
             excluded.append(row)
     # 先呈现需要核查的人；不把关注排序当风险概率。
     students.sort(key=lambda r: (0 if any(s in r["direction"] for s in ("退步", "扩大", "需核查")) else 1, r["person_id"]))
-    return {"calc_version": CALC_VERSION, "as_of": ctx.as_of.isoformat(), "cohort": cohort, "problem": problem,
+    return {"calc_version": CALC_VERSION, "mode": ctx.mode, "as_of": ctx.as_of.isoformat(), "cohort": cohort, "problem": problem,
             "membership_basis": basis, "from_exam": from_label, "to_exam": to_label,
             "from_exam_key": from_key, "to_exam_key": to_key,
             "from_exam_date": from_day.isoformat() if from_day else None, "to_exam_date": to_day.isoformat() if to_day else None,
+            "fixed_headers": {
+                "from_label": f"起点：{from_label}（{from_day.isoformat() if from_day else '日期未知'}）",
+                "to_label": f"终点：{to_label}（{to_day.isoformat() if to_day else '日期未知'}）",
+            },
             "metric": metric, "metric_unit": unit, "threshold": display_thresholds.get(unit),
             "threshold_provisional": unit in ("percentile", "grade_score"),
             "selected_n": len(members), "comparable_n": len(students), "excluded_n": len(excluded),

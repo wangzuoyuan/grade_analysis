@@ -35,6 +35,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { localTodayIso, notifyFollowUpChanged } from '@/lib/follow-up-sync'
+import { outcomeStatusLabel } from '@/lib/attention-queue'
 import { cn } from '@/lib/utils'
 import {metricUnit, buildTargetPayload, type TargetDraft} from './intervention-targets'
 
@@ -344,10 +345,19 @@ export default function InterventionCard({mode, personId, scopeQ: scopeInput = D
             <span className="text-xs text-slate-500">已结束{targets.filter(t => t.status !== 'open').length}/{targets.length}项</span>
           </div>
           <p className="font-medium">{n.problem || n.content}</p>{n.measures && <p className="text-sm text-slate-600">措施：{n.measures}</p>}
-          {targets.map(t => <div key={t.metric} className="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 p-2 text-sm">
-            <span>{metricLabel(t.metric)}</span><Badge variant="secondary">{STATUS_META[t.status].label}</Badge>
-            <span className="text-xs text-slate-500">基线：{formatValue(t.baseline_value?.value == null ? null : Number(t.baseline_value.value), t.baseline_value?.unit ?? metricUnit(t.metric))}{t.baseline_value?.exam_name ? `（${t.baseline_value.exam_name}）` : ''}{t.baseline_value ? t.baseline_value.source === 'teacher' ? ' · 手填' : ' · 自动捕获' : ''}</span>
-            {t.status === 'open' && <div className="flex flex-wrap gap-1"><Button size="sm" variant="outline" disabled={saving} aria-label={`${metricLabel(t.metric)}完成跟进`} onClick={() => closeTarget(n, t.metric, 'done')}><CalendarCheck className="mr-1 h-3 w-3"/>完成跟进</Button><Button size="sm" variant="ghost" disabled={saving} aria-label={`${metricLabel(t.metric)}不再跟进`} onClick={() => closeTarget(n, t.metric, 'dismissed')}>不再跟进</Button></div>}
+          {targets.map(t => <div key={t.metric} className="space-y-1 rounded-md bg-slate-50 p-2 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{metricLabel(t.metric)}</span><Badge variant="secondary">{STATUS_META[t.status].label}</Badge>
+              {t.outcome_status && <Badge variant="outline" className="text-[11px]">{outcomeStatusLabel(t.outcome_status)}</Badge>}
+              <span className="text-xs text-slate-500">基线：{formatValue(t.baseline_value?.value == null ? null : Number(t.baseline_value.value), t.baseline_value?.unit ?? metricUnit(t.metric))}{t.baseline_value?.exam_name ? `（${t.baseline_value.exam_name}）` : ''}{t.baseline_value ? t.baseline_value.source === 'teacher' ? ' · 手填' : ' · 自动捕获' : ''}</span>
+              {t.status === 'open' ? (
+                <div className="flex flex-wrap gap-1"><Button size="sm" variant="outline" disabled={saving} aria-label={`${metricLabel(t.metric)}完成跟进`} onClick={() => closeTarget(n, t.metric, 'done')}><CalendarCheck className="mr-1 h-3 w-3"/>完成跟进</Button><Button size="sm" variant="ghost" disabled={saving} aria-label={`${metricLabel(t.metric)}不再跟进`} onClick={() => closeTarget(n, t.metric, 'dismissed')}>不再跟进</Button></div>
+              ) : (
+                <Button size="sm" variant="ghost" disabled={saving} aria-label={`${metricLabel(t.metric)}重新打开`} onClick={() => closeTarget(n, t.metric, 'open')}>重新打开该目标</Button>
+              )}
+            </div>
+            {t.classroom_evidence && <p className="text-xs text-emerald-700">课堂证据{t.evidence_date ? `（${t.evidence_date}）` : ''}：{t.classroom_evidence}</p>}
+            {t.result_note && <p className="text-xs text-slate-600">复查记录：{t.result_note}</p>}
           </div>)}
           {targets.length === 0 && n.status === 'open' && <div className="flex gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'done')}>标记完成并关闭</Button><Button size="sm" variant="ghost" disabled={saving} onClick={() => closeTarget(n, null, 'dismissed')}>不再跟进</Button></div>}
           <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => edit(n)}>编辑干预</Button>{n.status !== 'open' && <Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'open')}>重新打开</Button>}{targets.length > 0 && <Button size="sm" variant="ghost" onClick={() => toggleExpand(n.id)}>{expanded.has(n.id) ? '收起复查对照' : '查看复查对照'}</Button>}</div>

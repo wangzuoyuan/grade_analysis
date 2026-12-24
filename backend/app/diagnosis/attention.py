@@ -108,17 +108,20 @@ def _learning_signals(points, settings, person_id=None, subject=None):
     if latest["achievement"] is None or latest["reason"]:
         return []
     grade = latest["grade"]
-    threshold = settings.percentile_drop if grade == 1 else settings.grade_score_drop
+    basis = latest.get("basis") or ("grade_percentile" if grade == 1 else "grade_score")
+    is_pct = basis == "grade_percentile"
+    threshold = settings.percentile_drop if is_pct else settings.grade_score_drop
     tail = []
     for p in reversed(points):
-        if p["reason"] or p["achievement"] is None or p["grade"] != grade:
+        p_basis = p.get("basis") or ("grade_percentile" if p.get("grade") == 1 else "grade_score")
+        if p["reason"] or p["achievement"] is None or p["grade"] != grade or p_basis != basis:
             break
         tail.insert(0, p)
         if len(tail) == LEARNING_WINDOW_N:
             break
     evidence = [dict(exam_key=p["exam_key"], exam_name=p["exam_name"],
                      date=p["exam_date"], value=_display(p)) for p in tail]
-    unit = "个百分点" if grade == 1 else "个等级分"
+    unit = "个百分点" if is_pct else "个等级分"
     # 定点整数比较：下降幅度 = 上次 − 本次（成就值越大越好）
     values = [_fixed(p["achievement"]) for p in tail]
     threshold_fixed = _fixed(threshold)
@@ -142,11 +145,14 @@ def _learning_signals(points, settings, person_id=None, subject=None):
             f"较上次下降{drop / FIXED_SCALE:g}{unit}（提醒门槛{threshold:g}）",
             evidence[-2:], latest["exam_date"], drop / FIXED_SCALE / threshold,
             **{**rule, "evidence_count": min(len(tail), 2)}))
-    target = (100 - settings.target_top_percent if settings.target_top_percent is not None else None) if grade == 1 else (
-        settings.target_grade2 if grade == 2 else settings.target_grade3)
+    target = (
+        (100 - settings.target_top_percent if settings.target_top_percent is not None else None)
+        if is_pct
+        else (settings.target_grade2 if grade == 2 else settings.target_grade3)
+    )
     # 未设定学科目标时不判「持续需要支持」；目标只是提醒门槛，不是达标评价
     if target is not None and len(tail) == LEARNING_WINDOW_N and all(value < _fixed(target) for value in values):
-        label = f"年级前{settings.target_top_percent:g}%" if grade == 1 else f"{target:g}等级分"
+        label = f"年级前{settings.target_top_percent:g}%" if is_pct else f"{target:g}等级分"
         result.append(_signal("support", "support", "持续需要支持",
             f"连续三场低于设定的学科目标：{label}", evidence, latest["exam_date"], 1,
             **{**rule, "threshold": target}))
@@ -173,16 +179,69 @@ def _notes(db, ctx, ay):
     return result
 
 
-def attention_summary(db, ctx):
+def slice_teaching_exams_to_anchor(
+    exams,
+    *,
+    anchor_exam_key=None,
+    anchor_exam_name=None,
+    anchor_exam_date=None,
+):
+    """按唯一 exam_key（优先）、(exam_name, exam_date) 或唯一 exam_name 截断教学考试列表。
+
+    返回 ``(sliced_exams, matched_exam_or_None)``。同名不同场优先靠唯一 key 或日期区分。
+    """
+    if not (anchor_exam_key or anchor_exam_name):
+        return exams, None
+    idx = None
+    if anchor_exam_key:
+        idx = next((i for i, e in enumerate(exams) if e.get("key") == anchor_exam_key), None)
+    if idx is None and anchor_exam_name and anchor_exam_date:
+        target_date = str(anchor_exam_date)[:10]
+        matches = [
+            i
+            for i, e in enumerate(exams)
+            if e.get("exam_name") == anchor_exam_name
+            and e.get("date") is not None
+            and e["date"].isoformat() == target_date
+        ]
+        if len(matches) == 1:
+            idx = matches[0]
+    if idx is None and anchor_exam_name:
+        matches = [i for i, e in enumerate(exams) if e.get("exam_name") == anchor_exam_name]
+        if len(matches) == 1:
+            idx = matches[0]
+    if idx is None:
+        return [], None
+    return exams[: idx + 1], exams[idx]
+
+
+def attention_summary(
+    db,
+    ctx,
+    *,
+    anchor_exam_key=None,
+    anchor_exam_name=None,
+    anchor_exam_date=None,
+):
     settings = read_settings(db, ctx)
     ay = db.get(AcademicYear, ctx.academic_year_id)
     classes, exams = _catalog(db, ctx, ctx.subject)
     # Unknown dates remain explicit gaps. Future dated exams are not current evidence.
     exams = [e for e in exams if e["date"] is None or e["date"] <= ctx.as_of]
-    member_classes = {cid: set(q.members_at(db, "teaching", [cid], ctx.as_of)) for cid in classes}
+    effective_as_of = ctx.as_of
+    if anchor_exam_key or anchor_exam_name:
+        exams, matched_anchor = slice_teaching_exams_to_anchor(
+            exams,
+            anchor_exam_key=anchor_exam_key,
+            anchor_exam_name=anchor_exam_name,
+            anchor_exam_date=anchor_exam_date,
+        )
+        if matched_anchor is not None and matched_anchor.get("date") is not None:
+            effective_as_of = min(ctx.as_of, matched_anchor["date"])
+    member_classes = {cid: set(q.members_at(db, "teaching", [cid], effective_as_of)) for cid in classes}
     ids = list(ctx.member_person_ids)
     names, aliases = q.names_for(db, ids), q.aliases_for(db, ids, "teaching", ctx.academic_year_id)
-    end = min(ctx.as_of, ay.end_date)
+    end = min(effective_as_of, ay.end_date)
     start = max(ay.start_date, end - timedelta(days=29))
     warnings = {}
     if start <= end:

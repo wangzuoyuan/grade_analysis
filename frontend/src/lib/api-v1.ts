@@ -2347,11 +2347,29 @@ export interface StudentNote {
   status?: 'open' | 'done' | 'dismissed' | null
 }
 
+export type TargetOutcomeStatus =
+  | 'improved'
+  | 'unchanged'
+  | 'worsened'
+  | 'classroom_observed'
+  | 'pending'
+
+export interface RecommendedAction {
+  action: 'backfill' | 'wait' | 'check_record' | 'check_roster' | 'record_classroom_evidence'
+  label: string
+  detail: string
+  href: string
+}
+
 export interface InterventionTarget {
   metric: string
   baseline_value?: BaselineValue | null
   status: 'open' | 'done' | 'dismissed'
   closed_at?: string | null
+  result_note?: string | null
+  classroom_evidence?: string | null
+  evidence_date?: string | null
+  outcome_status?: TargetOutcomeStatus | null
 }
 
 export function fetchInterventionMetrics(mode: WorkspaceMode, q: NoteScopeQuery = {}): Promise<{options: Array<{value: string; label: string; kind: string}>}> {
@@ -2460,7 +2478,7 @@ export function patchFollowUp(
   })
 }
 
-export type AttentionScopeQuery = { academic_year_id?: number; teaching_class_id?: number }
+export type AttentionScopeQuery = { academic_year_id?: number; teaching_class_id?: number; subject?: string }
 export function fetchTeachingAttention(q: AttentionScopeQuery = {}): Promise<import('./attention').AttentionResponse> {
   return request(withQuery(`${API_V1_BASE}/teaching/diagnosis/attention`, q))
 }
@@ -2482,8 +2500,25 @@ export function finishAttentionFollowUp(noteId: number, result: string, q: Atten
 
 /** 复查对照（契约 §5.2）：ready={baseline,latest,change,note}；pending+reason 绝不判定成败。 */
 export interface ReviewContrast {
-  results?: Array<ReviewContrast & {target_status: InterventionTarget["status"]; closed_at?: string | null}>
-  target_summary?: {total_n: number; open_n: number; ready_n: number; pending_n: number}
+  results?: Array<
+    ReviewContrast & {
+      target_status: InterventionTarget['status']
+      closed_at?: string | null
+      result_note?: string | null
+      classroom_evidence?: string | null
+      evidence_date?: string | null
+      outcome_status?: TargetOutcomeStatus | null
+    }
+  >
+  target_summary?: {
+    total_n: number
+    open_n: number
+    done_n?: number
+    dismissed_n?: number
+    ready_n: number
+    pending_n: number
+    classroom_evidence_n?: number
+  }
   calc_version: string
   follow_up_id: number
   person_id: number
@@ -2503,7 +2538,152 @@ export interface ReviewContrast {
   latest?: { value: number; unit: string; exam_name: string | null; exam_date: string | null }
   change?: { value: number; smaller_is_better: boolean }
   reason?: string
+  recommended_action?: RecommendedAction | null
   note?: string
+}
+
+export type AttentionQueueBucketKey =
+  | 'due_ready'
+  | 'due_pending'
+  | 'new_check'
+  | 'praise_worthy'
+
+export interface AttentionQueueSource {
+  kind: 'score_decline' | 'homework_risk' | 'follow_up' | 'praise' | 'manual' | 'teaching_learning'
+  origin: 'system' | 'manual'
+  label: string
+  detail: string
+  record_id: number | null
+  bucket: string
+}
+
+export interface AttentionQueueFollowUpItem {
+  id: number
+  record_kind?: 'intervention' | 'reminder'
+  record_status: string
+  problem: string | null
+  measures: string | null
+  start_date: string | null
+  review_date: string | null
+  due: boolean
+  schedule_bucket?: string
+  targets: InterventionTarget[]
+  target_summary?: ReviewContrast['target_summary'] | null
+  contrast: ReviewContrast
+}
+
+export interface AttentionQueueItem {
+  person_id: number
+  name: string | null
+  in_current_roster: boolean
+  buckets: AttentionQueueBucketKey[]
+  origin: 'system' | 'manual' | 'both'
+  is_manual_added: boolean
+  manual_queue_state: {
+    state: 'manual' | 'deferred' | 'verified'
+    defer_until: string | null
+    reason: string | null
+    updated_at: string | null
+  } | null
+  sources: AttentionQueueSource[]
+  change_window: {
+    from_exam: string | null
+    to_exam: string | null
+    direction: string | null
+    rank_change: number | null
+    streak_count: number | null
+    summary: string
+  }
+  homework_facts: {
+    missing_30d: number
+    current_streak_days: number
+    summary: string
+    suppressed: boolean
+  }
+  follow_up_summary: {
+    open_record_count: number
+    due_record_count: number
+    due_ready_count: number
+    due_pending_count: number
+    records: AttentionQueueFollowUpItem[]
+  }
+  last_measures: string | null
+  next_step: string
+  praise_records_count: number
+  evidence_key: string | null
+  evidence_ref: { types: boolean; features: boolean; person_id: number }
+  feedback_slot: {
+    subject_type: 'attention_queue_item'
+    mode: WorkspaceMode
+    person_id: number
+    as_of: string
+    source_kinds: string[]
+    origin: 'system' | 'manual' | 'both'
+    buckets: AttentionQueueBucketKey[]
+  }
+}
+
+export interface AttentionQueueBucketCount {
+  person_count: number
+  record_count: number
+}
+
+export interface AttentionQueueResponse {
+  calc_version: string
+  mode: WorkspaceMode
+  as_of: string
+  anchor_exam: { exam_key: string; exam_name: string; exam_date: string | null } | null
+  exams: Array<{ exam_key: string; exam_name: string; exam_date: string | null }>
+  buckets: Record<AttentionQueueBucketKey, AttentionQueueBucketCount>
+  totals: {
+    person_count: number
+    record_count: number
+    open_follow_up_records: number
+    due_follow_up_records: number
+    manual_person_count: number
+    deferred_person_count: number
+  }
+  items: AttentionQueueItem[]
+}
+
+export interface AttentionQueueActionPayload {
+  person_id: number
+  action_type: 'manual_add' | 'defer' | 'verify' | 'praise' | 'clear'
+  reason?: string | null
+  defer_until?: string | null
+  evidence_key?: string | null
+  clear_action_type?: 'manual_add' | 'defer' | 'verify' | 'praise'
+}
+
+export function fetchAttentionQueue(
+  mode: WorkspaceMode,
+  q: NoteScopeQuery & { exam_key?: string } = {},
+  signal?: AbortSignal,
+): Promise<AttentionQueueResponse> {
+  return request<AttentionQueueResponse>(
+    withQuery(`${API_V1_BASE}/${mode}/diagnosis/attention-queue`, { ...q }),
+    { signal },
+  )
+}
+
+export function postAttentionQueueAction(
+  mode: WorkspaceMode,
+  payload: AttentionQueueActionPayload,
+  q: NoteScopeQuery = {},
+): Promise<{
+  ok: boolean
+  id?: number
+  action_type: string
+  person_id: number
+  defer_until?: string | null
+  reason?: string | null
+  note_id?: number | null
+  cleared?: number
+}> {
+  return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/attention-queue/actions`, { ...q }), {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 /**

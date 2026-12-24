@@ -22,7 +22,78 @@ from app.db.workspace_models import (
 
 # ── 统一口径常量 ──
 INTERVENTION_STATUSES = ("open", "done", "dismissed")
+TARGET_OUTCOME_STATUSES = ("improved", "unchanged", "worsened", "classroom_observed", "pending")
 NEXT_7D_DAYS = 7
+
+
+def recommended_action_for_reason(
+    reason: Optional[str],
+    mode: str = "homeroom",
+    *,
+    allow_classroom_evidence: bool = True,
+) -> Optional[Dict[str, str]]:
+    """将不可比/待数据原因映射为明确操作提示（补录、等待、查登记、核对名册、登记课堂证据）。"""
+    if not reason:
+        return None
+    code = str(reason).strip()
+    if code in (
+        "absent",
+        "no_total_row",
+        "no_subject_row",
+        "rank_missing",
+        "percentile_missing",
+        "grade_score_missing",
+        "invalid_score",
+        "exact_date_missing",
+        "no_exams",
+    ) or any(k in code for k in ("缺考", "缺科", "缺指标", "缺少百分位", "缺少名次")):
+        return {
+            "action": "backfill",
+            "label": "补录成绩",
+            "detail": "存在缺考、缺科或缺失指标，可补录/核对原始成绩表。",
+            "href": f"/upload?ws={mode}",
+        }
+    if code in ("no_comparable_exam", "not_due_yet", "one_exam"):
+        if allow_classroom_evidence and code == "no_comparable_exam":
+            return {
+                "action": "record_classroom_evidence",
+                "label": "等待新考试／登记课堂证据",
+                "detail": "尚无新可比考试，可等待下次考试，或先登记课堂观察证据。",
+                "href": "",
+            }
+        return {
+            "action": "wait",
+            "label": "等待新考试",
+            "detail": "尚未到新考试节点，继续观察并等待下次可比考试。",
+            "href": "",
+        }
+    if code in (
+        "homework_incomparable",
+        "no_baseline",
+        "baseline_incomparable",
+        "no_target_metric",
+        "unsupported_metric",
+        "reminder_only",
+    ):
+        return {
+            "action": "check_record",
+            "label": "查登记",
+            "detail": "请核对基线、目标指标或作业/跟进登记记录。",
+            "href": f"/{mode}/homework" if code == "homework_incomparable" else "",
+        }
+    if code == "transferred_out":
+        return {
+            "action": "check_roster",
+            "label": "核对名册",
+            "detail": "该生已离班，保留历史跟进记录供查阅。",
+            "href": f"/{mode}/members" if mode == "teaching" else "/homeroom/students",
+        }
+    return {
+        "action": "check_record",
+        "label": "查登记",
+        "detail": "请结合学生档案核对原始数据与跟进记录。",
+        "href": "",
+    }
 PAST_7D_DAYS = 7  # P1 §0.7 自然日回溯窗口（含当日）：[as_of - 6d, as_of]
 
 FOLLOW_UP_FILTERS = (
@@ -545,6 +616,9 @@ def query_follow_ups(
                 "status": "pending",
                 "reason": "transferred_out",
                 "note": "已离班，本页不跨当前名册读取后续成绩",
+                "recommended_action": recommended_action_for_reason(
+                    "transferred_out", ctx.mode, allow_classroom_evidence=False
+                ),
             }
         else:
             try:
@@ -554,8 +628,18 @@ def query_follow_ups(
                     "status": "pending",
                     "reason": "unsupported_metric",
                     "note": "目标指标不适用于当前学段，请在学生档案核对",
+                    "recommended_action": recommended_action_for_reason(
+                        "unsupported_metric", ctx.mode
+                    ),
                 }
+        if contrast.get("status") == "pending" and "recommended_action" not in contrast:
+            contrast["recommended_action"] = recommended_action_for_reason(
+                contrast.get("reason"), ctx.mode
+            )
         targets = target_items(note)
+        classroom_evidence_n = sum(
+            1 for t in targets if (t.get("classroom_evidence") or "").strip()
+        )
         priority = (
             4
             if not is_open
@@ -593,6 +677,7 @@ def query_follow_ups(
                 "days_until_due": schedule["days_until_due"],
                 "metric": note.target_metric,
                 "targets": targets,
+                "classroom_evidence_n": classroom_evidence_n,
                 "target_summary": contrast.get("target_summary"),
                 "metric_label": (
                     "普通跟进提醒（无成绩指标）"
@@ -637,11 +722,36 @@ def query_follow_ups(
 def target_items(note):
     rows = list(note.targets)
     if rows:
-        return [dict(metric=t.metric, baseline_value=t.baseline_value, status=t.status,
-                     closed_at=t.closed_at.isoformat() if t.closed_at else None) for t in rows]
+        return [
+            dict(
+                metric=t.metric,
+                baseline_value=t.baseline_value,
+                status=t.status,
+                closed_at=t.closed_at.isoformat() if t.closed_at else None,
+                result_note=getattr(t, "result_note", None),
+                classroom_evidence=getattr(t, "classroom_evidence", None),
+                evidence_date=(
+                    t.evidence_date.isoformat()
+                    if getattr(t, "evidence_date", None)
+                    else None
+                ),
+                outcome_status=getattr(t, "outcome_status", None),
+            )
+            for t in rows
+        ]
     if note.status and note.target_metric:
-        return [dict(metric=note.target_metric, baseline_value=note.baseline_value,
-                     status=note.status, closed_at=None)]
+        return [
+            dict(
+                metric=note.target_metric,
+                baseline_value=note.baseline_value,
+                status=note.status,
+                closed_at=None,
+                result_note=None,
+                classroom_evidence=None,
+                evidence_date=None,
+                outcome_status=None,
+            )
+        ]
     return []
 
 
@@ -722,6 +832,41 @@ def apply_targets(db, ctx, note, inputs, anchor_changed=False):
         if row.status != item.status or (item.status != 'open' and row.closed_at is None):
             row.closed_at = None if item.status == 'open' else datetime.utcnow()
         row.status = item.status
+        # B3 (#10): per-target result, classroom evidence & outcome_status (independent of close status)
+        evidence_updated = False
+        if 'result_note' in item.model_fields_set:
+            text = (item.result_note or '').strip()
+            new_note = text or None
+            if new_note != row.result_note and new_note is not None:
+                evidence_updated = True
+            row.result_note = new_note
+        if 'classroom_evidence' in item.model_fields_set:
+            text = (item.classroom_evidence or '').strip()
+            new_ev = text or None
+            if new_ev != row.classroom_evidence and new_ev is not None:
+                evidence_updated = True
+            row.classroom_evidence = new_ev
+        if 'evidence_date' in item.model_fields_set:
+            raw_date = (item.evidence_date or '').strip()
+            if raw_date:
+                try:
+                    row.evidence_date = date.fromisoformat(raw_date)
+                except ValueError as exc:
+                    raise InvalidScopeParam(
+                        'evidence_date must be YYYY-MM-DD',
+                        details={'param': 'targets', 'metric': metric, 'evidence_date': raw_date},
+                    ) from exc
+            else:
+                row.evidence_date = None
+        if 'outcome_status' in item.model_fields_set:
+            if item.outcome_status is not None and item.outcome_status not in TARGET_OUTCOME_STATUSES:
+                raise InvalidScopeParam(
+                    'invalid outcome_status',
+                    details={'param': 'targets', 'metric': metric, 'outcome_status': item.outcome_status},
+                )
+            row.outcome_status = item.outcome_status
+        if evidence_updated and 'evidence_date' not in item.model_fields_set and row.evidence_date is None:
+            row.evidence_date = getattr(ctx, 'as_of', None) or today_in_timezone()
     for metric, row in existing.items():
         if metric not in seen and row.status == 'open':
             row.status, row.closed_at = 'dismissed', datetime.utcnow()

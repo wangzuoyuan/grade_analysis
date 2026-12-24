@@ -351,10 +351,25 @@ NOTE_INTERVENTION_FIELDS = (
 )
 
 
+TARGET_OUTCOME_STATUSES = (
+    "improved",
+    "unchanged",
+    "worsened",
+    "classroom_observed",
+    "pending",
+)
+
+
 class InterventionTargetInput(BaseModel):
     metric: str
     baseline_value: Optional[Dict] = None
     status: Literal["open", "done", "dismissed"] = "open"
+    result_note: Optional[str] = None
+    classroom_evidence: Optional[str] = None
+    evidence_date: Optional[str] = None
+    outcome_status: Optional[
+        Literal["improved", "unchanged", "worsened", "classroom_observed", "pending"]
+    ] = None
 
 
 class InterventionTargetItem(BaseModel):
@@ -362,6 +377,10 @@ class InterventionTargetItem(BaseModel):
     baseline_value: Optional[Dict] = None
     status: str
     closed_at: Optional[str] = None
+    result_note: Optional[str] = None
+    classroom_evidence: Optional[str] = None
+    evidence_date: Optional[str] = None
+    outcome_status: Optional[str] = None
 
 
 class NoteItem(BaseModel):

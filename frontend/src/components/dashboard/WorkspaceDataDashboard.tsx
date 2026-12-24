@@ -860,9 +860,12 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
 
       {mode === 'teaching' && currentSemester && !scopeLoading && !scopeError ? (
         <TeachingAttention
-          key={JSON.stringify([analysisQ, generation, nonce])}
-          scopeQuery={{ academic_year_id: analysisQ.academic_year_id,
-            teaching_class_id: typeof analysisQ.teaching_class_id === 'number' ? analysisQ.teaching_class_id : undefined }}
+          key={JSON.stringify([analysisQ, scope?.subject, generation, nonce])}
+          scopeQuery={{
+            academic_year_id: analysisQ.academic_year_id,
+            teaching_class_id: typeof analysisQ.teaching_class_id === 'number' ? analysisQ.teaching_class_id : undefined,
+            subject: scope?.subject ?? undefined,
+          }}
         />
       ) : null}
 

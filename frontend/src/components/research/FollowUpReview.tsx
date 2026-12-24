@@ -1,14 +1,15 @@
 'use client'
 import {useEffect, useRef, useState} from 'react'
 import Link from 'next/link'
-import {patchFollowUp, patchNote} from '@/lib/api-v1'
+import {patchFollowUp, patchNote, type WorkspaceMode} from '@/lib/api-v1'
+import {outcomeStatusLabel} from '@/lib/attention-queue'
 import {
   notifyFollowUpChanged,
   subscribeFollowUpChanged,
   type FollowUpFilterKey,
 } from '@/lib/follow-up-sync'
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '@/components/ui/table'
-import {FOLLOW_UPS_ENDPOINT, researchGet, formatValue, formatChange, profileHref, type FollowUps, type ScopeQuery, type FollowUpRecord} from './focus-api'
+import {FOLLOW_UPS_ENDPOINT, TEACHING_FOLLOW_UPS_ENDPOINT, researchGet, formatValue, formatChange, profileHref, type FollowUps, type ScopeQuery, type FollowUpRecord} from './focus-api'
 
 const pendingLabels: Record<string, string> = {
   no_target_metric: '未设定复查目标，请在学生档案中补充。',
@@ -32,10 +33,18 @@ const scheduleBadgeMeta: Record<string, {label: string; className: string}> = {
 function ReviewValues({record}: {record: FollowUpRecord}) {
   const c = record.contrast
   if (c.results?.length) return <div className="space-y-3">{c.results.map(result => <div key={result.metric} className="border-b border-slate-100 pb-2 last:border-0">
-    <p className="mb-1 text-xs font-medium">{result.metric?.replace('subject_grade:', '').replace('subject:', '').replace('total:', '')} · {result.target_status === 'open' ? '进行中' : result.target_status === 'done' ? '已关闭' : '不再跟进'}</p>
+    <p className="mb-1 text-xs font-medium">
+      {result.metric?.replace('subject_grade:', '').replace('subject:', '').replace('total:', '')} · {result.target_status === 'open' ? '进行中' : result.target_status === 'done' ? '已关闭' : '不再跟进'}
+      {result.outcome_status ? ` · ${outcomeStatusLabel(result.outcome_status)}` : ''}
+    </p>
+    {result.classroom_evidence ? <p className="mb-1 text-xs text-emerald-700">课堂证据：{result.classroom_evidence}</p> : null}
+    {result.result_note ? <p className="mb-1 text-xs text-slate-600">复查记录：{result.result_note}</p> : null}
     <ReviewValues record={{...record, contrast: {...result, results: undefined, note: result.note ?? ''}}}/>
   </div>)}</div>
-  if (c.status !== 'ready') return <div><span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">暂不可评价</span><p className="mt-2 max-w-sm text-xs leading-5 text-slate-500">{pendingLabels[c.reason ?? ''] ?? '证据不足，请查看学生档案中的复查详情。'}</p></div>
+  if (c.status !== 'ready') return <div>
+    <span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">暂不可评价</span>
+    <p className="mt-2 max-w-sm text-xs leading-5 text-slate-500">{pendingLabels[c.reason ?? ''] ?? '证据不足，请查看学生档案中的复查详情。'}</p>
+  </div>
   const factor = c.unit === 'percentile' ? 100 : 1
   return <div className="space-y-2">
     <p className="font-medium">{formatValue(c.baseline!.value * factor, c.unit!)} → {formatValue(c.latest!.value * factor, c.unit!)}</p>
@@ -45,10 +54,12 @@ function ReviewValues({record}: {record: FollowUpRecord}) {
   </div>
 }
 export function FollowUpReview({
+  mode = 'homeroom',
   scopeQ,
   initialFilter = 'actionable',
   onFilterChange,
 }: {
+  mode?: WorkspaceMode
   scopeQ: ScopeQuery
   initialFilter?: FollowUpFilterKey
   onFilterChange?: (next: FollowUpFilterKey) => void
@@ -80,13 +91,16 @@ export function FollowUpReview({
     const current = ++seq.current
     const abort = new AbortController()
     setData(null); setError(null)
-    researchGet<FollowUps>(FOLLOW_UPS_ENDPOINT, {...scopeQ, filter}, abort.signal).then(result => {
+    const req = mode === 'teaching'
+      ? researchGet<FollowUps>(TEACHING_FOLLOW_UPS_ENDPOINT, {...scopeQ, filter}, abort.signal)
+      : researchGet<FollowUps>(FOLLOW_UPS_ENDPOINT, {...scopeQ, filter}, abort.signal)
+    req.then(result => {
       if (current === seq.current) setData(result)
     }).catch(reason => {
       if (!abort.signal.aborted && current === seq.current) setError(reason instanceof Error ? reason.message : '复查加载失败')
     })
     return () => {seq.current += 1; abort.abort()}
-  }, [filter, scopeQ.academic_year_id, scopeQ.class_id, reload])
+  }, [filter, scopeQ.academic_year_id, scopeQ.class_id, reload, mode, scopeQ.teaching_class_id, scopeQ.subject])
 
   async function toggleRecordStatus(record: FollowUpRecord) {
     if (busyId != null) return
@@ -95,9 +109,9 @@ export function FollowUpReview({
     setActionError(null)
     try {
       if (record.record_kind === 'reminder') {
-        await patchNote('homeroom', record.id, {follow_up_done: isOpen ? 1 : 0}, scopeQ)
+        await patchNote(mode, record.id, {follow_up_done: isOpen ? 1 : 0}, scopeQ)
       } else {
-        await patchFollowUp('homeroom', record.id, {status: isOpen ? 'done' : 'open'}, scopeQ)
+        await patchFollowUp(mode, record.id, {status: isOpen ? 'done' : 'open'}, scopeQ)
       }
       notifyFollowUpChanged()
       setReload((r) => r + 1)
@@ -195,7 +209,7 @@ export function FollowUpReview({
           return <TableRow key={record.id} data-testid="review-record-row" data-record-id={record.id}>
           <TableCell className="min-w-[130px] align-top">
             <div className="flex flex-wrap items-center gap-1.5">
-              {record.in_current_roster ? <Link href={profileHref(record.person_id, scopeQ)} className="font-semibold text-brand-700 hover:underline">{record.name ?? `学生 ${record.person_id}`}</Link> : <span className="font-semibold text-slate-600">{record.name ?? `学生 ${record.person_id}`}</span>}
+              {record.in_current_roster ? <Link href={mode === 'teaching' ? profileHref(record.person_id, scopeQ, mode) : profileHref(record.person_id, scopeQ)} className="font-semibold text-brand-700 hover:underline">{record.name ?? `学生 ${record.person_id}`}</Link> : <span className="font-semibold text-slate-600">{record.name ?? `学生 ${record.person_id}`}</span>}
               <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">{record.record_kind === 'reminder' ? '普通提醒' : '干预记录'}</span>
             </div>
             <p className="mt-1 text-xs text-slate-500">{record.problem || record.follow_up || record.content || '未填写关注问题'}</p>
@@ -225,7 +239,7 @@ export function FollowUpReview({
                 {busyId === record.id ? '处理中…' : record.record_status === 'open' ? '结案关闭' : '重新打开'}
               </button>
             ) : null}
-            {record.in_current_roster ? <Link href={profileHref(record.person_id, scopeQ)} className="block text-xs font-medium text-brand-700 hover:underline">查看／记录观察</Link> : <span className="text-xs text-slate-500">已离班，保留记录</span>}
+            {record.in_current_roster ? <Link href={mode === 'teaching' ? profileHref(record.person_id, scopeQ, mode) : profileHref(record.person_id, scopeQ)} className="block text-xs font-medium text-brand-700 hover:underline">查看／记录观察</Link> : <span className="text-xs text-slate-500">已离班，保留记录</span>}
           </TableCell>
         </TableRow>})}</TableBody>
       </Table>}
