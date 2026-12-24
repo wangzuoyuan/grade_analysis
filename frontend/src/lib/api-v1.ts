@@ -855,6 +855,10 @@ export interface HomeroomFocusStudent {
   rank_change: number | null
   rank_range: number | null
   exam_count: number
+  /** 进退步与极差实际取值的名次列（xueji_rank / grade_rank）；比较前锁定同一列 */
+  rank_column?: string | null
+  /** 锁定的不是默认优先列时的说明，如「按年级排名列比较」 */
+  rank_note?: string | null
 }
 
 export interface HomeroomFocusResponse {
@@ -862,6 +866,8 @@ export interface HomeroomFocusResponse {
   exam_name: string
   total_type: string
   basis: string
+  /** A5 / #7：事实规则版本（与 calc_version 分开：口径形状不变，规则变则版本变） */
+  rules_version?: string
   config: {
     high_score_max: number
     critical_min: number
@@ -870,6 +876,12 @@ export interface HomeroomFocusResponse {
     subject_weakness_diff: number
     progress_rank_threshold: number
     volatility_rank_threshold: number
+    /** 判「波动」所需的相邻变化幅度（名次）：极差只描述跨度，须有方向反转 */
+    volatility_min_swing?: number
+    /** 稳定优秀所需的有效名次点数 */
+    stable_min_points?: number
+    /** 严重偏科所需的同科连续场数 */
+    imbalance_min_consecutive?: number
   }
   students: HomeroomFocusStudent[]
   coverage?: ScoreCoverage | null

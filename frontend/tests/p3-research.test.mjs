@@ -43,18 +43,23 @@ test('关注回看：连接可编辑学生档案，不会直链不存在的画�
   assert.match(reviews, /查看／记录观察/)
 })
 
-test('关注回看：按后端时点选人，问题专用指标保留主次标签证据', () => {
+test('关注回看：按后端时点选人，问题专用指标保留历史类型兼容口径证据', () => {
   assert.match(api, /research\/focus\/cohorts/)
   assert.match(api, /research\/focus\/outcome/)
   assert.match(api, /research\/follow-ups/)
   assert.match(view, /当时的问题学生/)
   assert.match(view, /现在的问题学生/)
-  assert.match(view, /主类型和次标签都纳入/)
+  // A5 / #7：成员按历史类型兼容口径选人（任一命中即纳入），不再依赖唯一主类型
+  assert.match(view, /任一历史类型命中即纳入/)
   assert.match(view, /historical_available/)
   assert.match(view, /problem:imbalance/)
   assert.match(view, /problem:homework/)
-  assert.match(results, /次标签入选/)
+  assert.match(results, /并列命中/)
   assert.match(results, /student.reason/)
+  // 展示名优先后端 cohorts 的 type_label（事实口径名称）；规则版本随口径面板输出
+  assert.match(api, /type_label\?: string/)
+  assert.match(api, /rules_version_detail\?: \{features\?: string; facts\?: string/)
+  assert.match(view, /规则版本 \{outcome\?\.rules_version_detail\?\.facts \?\? data\?\.rules_version_detail\?\.facts \?\? '—'\}/)
 })
 
 test('关注回看：缺考与不可比名单可查，不把差距缩小一律当改善', () => {

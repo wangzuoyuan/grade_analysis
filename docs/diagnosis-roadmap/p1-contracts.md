@@ -180,3 +180,90 @@ def class_change_decomposition(db, scope, from_exam, to_exam) -> dict
 - `diff_pct_point` = 单科百分位 − 总体百分位（正值=该科更弱），B1 实现与路线图公式一致；§2 示例原 -22.0 系主控笔误，已改为 +22.0。
 - B2 types 端点已接线 B1.student_features（临时最小提取器删除）；scope 双载体（WorkspaceContext / 快照 dict）经 _ScopeShim 等价（as_of 字符串自动转 date），与 changes.py 先例一致。
 - B4 班级路径 classify 入参修正为 row.features（wrapper 形状），兼容裸 dict。
+
+## 10. A5 事实化修订（Issue #7，2026-12-24）
+
+§3 的 11 类型规则与 §6 的「唯一主类型 + 类型优先级」自本节起由**可查证的事实**取代；§3 的响应字段保留为兼容投影，旧筛选继续可用。§3、§6 原文仅作历史记录。
+
+### 10.1 输出：`facts` 为唯一判定输出
+
+```jsonc
+{
+  "person_id": 9, "calc_version": "p1-v1", "rules_version": "facts-v1",
+  "facts": [                                 // 可并列；按（学生、事实码、事件、指标、窗口、来源）去重
+    {"code": "sustained_decline", "kind": "change", "label": "持续下降", "direction": "退步",
+     "detail": "连续 2 场相邻考试主三门名次下降（250→330→410，每次下降 ≥50 名）",
+     "metric": "total:主三门", "event": "2025期中", "window": "recent_5_points",
+     "source": "score_fact", "rules_version": "facts-v1",
+     "evidence": {"ranks": [250, 330, 410], "comparisons": [/* 只含连续后缀的逐次比较，每项带 rank_column */],
+                  "consecutive_streak": 2, "spans_gap": false, "rank_column": "xueji_rank", "rank_column_excluded": []},
+     "thresholds": {"streak_rank_change": 50, "direction_rank_change": 80},
+     "legacy_types": ["持续下滑型"], "key": "<去重键摘要前 16 位>"}
+  ],
+  "legacy_types": ["持续下滑型", "临界下滑型", "综合风险型", "作业风险型"],  // 旧筛选兼容口径（含综合风险型）
+  "main_type": "持续下滑型", "secondary_tags": ["作业风险型"],           // 兼容投影；综合风险型与派生重复类型不出现
+  "evidence": [{"type": "持续下滑型", "basis": "<支撑该历史类型的事实句>"}],
+  "classification_status": "classified|insufficient_data|not_computable",
+  "thresholds": { /* 当前生效阈值快照，见 rule_thresholds */ },
+  "evidence_counts": { /* 有效考试、趋势有效点、相邻有效比较、其中隔着无有效名次考试的比较、连续考试连击、稳定性有效点与反转次数、名次取值列（rank_column / rank_column_label / rank_column_switched / rank_column_note） */ }
+}
+```
+
+- `kind` ∈ `position / change / span / relative / homework`；`code` 为稳定键：`position_high|position_critical|position_weak`、`sustained_progress|progress|recovery`、`short_term_decline|sustained_decline`、`stable|volatile`、`relative_weakness`、`homework_missing_30d|homework_streak`。
+- 同一（事件、指标、窗口、来源）至多一条变化事实：持续与短期互斥、进步与下降互斥，方向单列在 `direction`。
+- **事实码进去重键**：段位阈值重叠时同一场可同时命中两个段位（如临界 400–500、薄弱 ≥450，第 480 名），两条位置事实的事件、指标、窗口、来源完全相同，须都保留（位置事实的 `evidence.band` 标明命中的段位）；薄弱段位置仍是历史口径「综合风险型」的一个风险面。
+- `calc_version`（口径形状）与 `rules_version`（判定规则）分开：口径形状不变、规则变则仅 `rules_version` 变。
+- 有效考试 < 2 场 → `insufficient_data`：位置事实照常给（单场只显示本场位置），不判趋势/稳定性/相对弱科。
+
+### 10.2 判定口径（取代 §3 的 11 条规则）
+
+1. **百分比定点**：百分位的比较与相减一律先 `definitions.percentile_fixed`（0–1 口径 4 位小数 = 0.01 个百分点）。相对弱科 = 单科年级百分位 − 主三门年级百分位 ≥ `SUBJECT_WEAKNESS_PCT_DIFF`（20 个百分点：20.00 判、19.99 不判），两侧须同为年级百分位（等级分不与百分比相减），且同科连续 ≥ `IMBALANCE_MIN_CONSECUTIVE` 场；单场只展示本场差距。跨度事实直接复用 B1 的 `stability.span_pct_point`（百分点定点值），不再把 0–1 的跨度换算后二次定点。
+2. **相邻有效比较 ≠ 连续考试**：`trend.streak` = 相邻有效比较连击（语义不变）；`trend.consecutive_streak` = 连续考试连击（两次有效成绩之间隔着缺考/未导入/名次不可得的考试即断开，`adjacent_changes[].consecutive/gap_exams` 逐次标注）。只有 `consecutive_streak.count ≥ 2` 才写「连续 N 场进步/下降」，且事实句、`evidence.ranks` 与 `evidence.comparisons` **只取连续后缀**（500→缺考→400→300→200 的连续进步只写 400→300→200；`evidence.streak_adjacent_valid` 仍如实记相邻有效比较连击 3）；跨缺考的连击写「相邻 N 次有效比较…其中 M 次之间隔着该生无有效名次的考试（缺考、未导入或名次不可得），不构成连续场次」。「恢复」事实（由降转升）的正文与证据同取前一次下降 + 最近一次进步两段，`spans_gap` 据此计算（第三轮审核 P2）。
+3. **名次比较锁定同一排名列**：`resolve_year_rank` 逐场选列（学籍=1 或未采集：学籍排名优先、缺则年级排名；学籍非 1 只认年级排名），逐场解析的值直接相减会跨参照群体（学籍排名 310 对年级排名 440，进步被写成下降）。名次序列（趋势、极差、波动）进入比较窗口**之前**先由 `definitions.lock_rank_column` 锁定一列：锁定列必须是最近一个有效点上可用的列（最近一场一定在序列里）；候选列中取窗口内有效点最多的一列；并列按 `year_rank_columns` 的优先序。**所有入口共用同一选列窗口**（`EVIDENCE_WINDOW_N`）：诊断趋势、`data_quality` 备注与 v1 重点关注名单都按「最近 5 个有效点」选列（第三轮审核 P1：按全年选列会在两列点数不同时选出另一列，同一学生同一场在两处方向相反）；极差、波动、稳定优秀与有效考试数覆盖全年时，在锁定列上按 `sequence` 单独扩展历史。窗口内所有点只取这一列，方向、连续性、首末差与事实证据都基于同一份序列。`trend.rank_column` / `rank_column_label`（`xueji_rank` 学籍排名、`grade_rank` 年级排名，与学籍档案趋势的取值列标识一致）、`rank_column_switched`（锁定的不是该生默认优先列）、`rank_column_excluded`（只有另一列名次而未进序列的考试）；`adjacent_changes[].rank_column`、`last_change.rank_column` 同标；位置是单场事实不相减，`current_level.main3.rank_column / rank_column_label` 标明本场取自哪一列。`evidence_counts.rank_column_note` 是给界面的一句话说明：有场次因只有另一列名次未参与时点名是哪几场，否则只在偏离默认优先列时说明按哪一列比较。
+4. **极差只描述跨度**：`stability.span_pct_point` 仅描述跨度；判「波动」须极差达阈值且出现方向反转（`reversal_count ≥ VOLATILITY_MIN_REVERSALS`，相邻两段各 ≥ `VOLATILITY_MIN_SWING_PCT`）。单调序列（如 340→260→180）只判进步、不判波动；无反转的大跨度输出 `stability.label = "单向变化"`。
+5. **位置与方向分列**：高分段/临界段/薄弱段是位置事实，本场有名次即输出（单场第 50 → 只显示本场位置，不判稳定/严重偏科）；进步/下降是变化事实，另列。位置事实正文按本场实际取值列描述（`主三门学籍排名第 X 名` / `主三门年级排名第 X 名`），旧数据没有列标识时写 `主三门名次第 X 名`，与 `evidence.rank_column` 一致（第三轮审核 P2）。
+6. **作业事实**不依赖考试数：`missing_30d ≥ HOMEWORK_RISK_30D`、`current_streak_days ≥ HOMEWORK_RISK_STREAK_DAYS` 各成一条，与其他事实并列。
+7. **不再自动升级**：取消综合风险型升级、类型优先级排序与唯一主类型；仅凭极差、单次结果或重复事实不升级。
+
+### 10.3 旧筛选兼容
+
+11 个历史类型名继续作为筛选口径（`legacy_types` 任一命中即入选）：关注回看 `focus:` / `current-focus:` 队列、教研 `type:` 队列、`focus.PROBLEMS` 全部保留。「综合风险型」只在这里保留（≥2 个风险面），不进入任何标签。
+
+### 10.4 阈值常量补充（§4 续）
+
+```python
+RULES_VERSION = "facts-v1"            # 事实规则版本（与 calc_version 分开）
+EVIDENCE_WINDOW_N = 5                # 趋势/稳定性统一比较窗口：最近 5 个有效点（至多 4 次相邻有效比较）
+VOLATILITY_MIN_REVERSALS = 1         # 判「波动」所需方向反转次数
+VOLATILITY_MIN_SWING_PCT = 0.05      # 百分位反转的幅度证据：相邻两段各 ≥5 个百分点
+VOLATILITY_MIN_SWING_RANK = 50       # v1 重点关注（名次）反转的幅度证据（app/analysis/config.py）
+STABILITY_LABEL_UNIDIRECTIONAL = "单向变化"
+```
+
+### 10.5 消费端（取代 §6 第 1、2 条的类型表述）
+
+- 学生页诊断卡 / 诊断报告（P2 §4）：事实徽章与事实句逐条并列；折叠展示规则版本、阈值快照与证据计数。
+- 班主任首页：事实分布（每生可命中多行，各行人数不可相加）+ 优先关注（直接读 `priority_persons`，前端不复算排序），见 P2 §3 修订。
+- AI 工具 `get_diagnosis_summary`：返回同一份 `facts` 与 `rules_version`。
+- 教学关注 `teaching/diagnosis/attention`：学习信号按定点整数比较（成就值定点到 0.01），每条信号带 `rules_version` / `source` / `metric` / `window` / `threshold` / `evidence_count`；响应带 `rules_version` 与 `rules` 说明。未设定学科目标不判「持续需要支持」（目标只是提醒门槛，不是达标评价）。信号 `key` 公式保持不变——已存跟进快照（`ws_student_note.baseline_value.signals[].key`）靠它识别「已处理证据」，不得改动。
+- v1 重点关注 `/analysis/exams/{exam}/focus` 与旧库按场工具（`/api/focus-list`、旧 chat `focus_list`）：波动须方向反转、稳定优秀须 ≥3 个有效点且极差小于阈值、严重偏科须同科连续多场（旧库按「同年级时间升序、截至指定考试」取逐场证据）；响应带 `rules_version`。名次序列与诊断趋势同一锁定规则（`lock_rank_column`）：v1 每生带 `rank_column`，锁定的不是默认优先列或有场次因只有另一列名次未参与时带 `rank_note`（如「按年级排名列比较」）；「较前次」只在锁定序列的末点就是本场时计算。旧库按场工具的本场各科成绩与偏科历史证据按请求批量读取（`legacy_evidence.load_weakness_history`，查询次数固定，不随学生数、学科数、考试数增长）。
+
+### 10.6 审核修复（PR #32，2026-12-24）
+
+按 Issue #7 的 PR 审核意见修订，口径以 10.1–10.5 的现行文本为准：
+
+1. **名次比较锁定同一排名列**（10.2 第 3 条）：学籍排名与年级排名参照群体不同，逐场解析的值不再直接相减；诊断趋势与 v1 重点关注名单共用 `definitions.lock_rank_column`。
+2. **跨度复用百分点定点值**：跨度 ≤1 个百分点时曾被二次定点放大（0.5 个百分点写成 50），现直接用 B1 的 `stability.span_pct_point`。
+3. **连续事实只取连续后缀**：跨缺考的相邻有效比较不混进「连续 N 场」的文本、比较列表与名次路径。
+4. **事实码进去重键**：段位阈值重叠时命中的全部位置都保留（10.1）。
+5. **旧关注名单批量读取**：两个旧库按场入口的查询次数固定为 7 次（段位配置、本场总分、本场各科、历史证据 4 次）。
+
+回归用例：`backend/tests/v1/test_a5_issue7_facts.py`（正反向切换、两列齐全、跨列排除、跨度 0.5 / 1 / 1.01、连续后缀、重叠段位）、`test_p0_a1_definitions.py` 与 `test_chat_tools_union.py`（查询次数不随人数增长）。
+
+### 10.7 审核修复（PR #32 第三轮，2026-12-24）
+
+1. **选列窗口统一**（10.2 第 3 条）：趋势、`data_quality` 备注与 v1 重点关注名单共用同一有窗口的选列结果；`lock_rank_column` 返回 `sequence`（锁定列全年序列）供极差/场数扩展。
+2. **位置事实正文带取值列**（10.2 第 5 条）。
+3. **恢复事实证据两段**（10.2 第 2 条）。
+
+回归用例：`test_rank_column_window_consistent_across_interfaces`（六场、两列反向的跨接口一致）、`test_rank_column_locked_when_xueji_rank_missing_earlier`（位置正文 + 证据列）、`test_recovery_evidence_keeps_the_gap_before_the_turn`（100→缺考→300→180）。

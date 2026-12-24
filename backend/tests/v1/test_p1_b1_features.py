@@ -275,7 +275,8 @@ def _by_subject(rows):
 
 
 def test_thresholds_constants_match_contract():
-    """§4 常量名与默认值照抄；stability_label 按 (0.10, 0.25] 两档分界。"""
+    """§4 常量名与默认值照抄；stability_label 的幅度分档只在有方向反转时
+    用于「中等/高波动」（A5 / #7：极差只描述跨度）。"""
     from app.diagnosis import thresholds as th
 
     assert th.STABILITY_WINDOW_N == 5
@@ -289,10 +290,16 @@ def test_thresholds_constants_match_contract():
     assert th.CHANGE_DECOMPOSITION_TOP_N == 3
     assert th.CLASS_GROUP_MIN_SIZE == 3
     assert th.CALC_VERSION == "p1-v1"
+    # 跨度 ≤0.10 一律稳定（有无反转都一样）
     assert th.stability_label(0.10) == "稳定"
-    assert th.stability_label(0.10 + 1e-9) == "中等波动"
-    assert th.stability_label(0.25) == "中等波动"
-    assert th.stability_label(0.26) == "高波动"
+    assert th.stability_label(0.10, 1) == "稳定"
+    # 跨度 >0.10 但无方向反转：单向变化，不判波动
+    assert th.stability_label(0.10 + 1e-9) == "单向变化"
+    assert th.stability_label(0.26) == "单向变化"
+    # 有方向反转才按幅度分档
+    assert th.stability_label(0.12, 1) == "中等波动"
+    assert th.stability_label(0.25, 1) == "中等波动"
+    assert th.stability_label(0.26, 1) == "高波动"
 
 
 # ────────────── 单生特征：班主任域完整形状 ──────────────
@@ -337,6 +344,8 @@ def test_homeroom_features_full_shape(client, p1b1_seed):
     assert trend["last_change"] == {
         "from": EXAM_FINAL, "to": EXAM_YIMO, "rank_change": -12,
         "from_exam_key": EXAM_FINAL, "to_exam_key": EXAM_YIMO,
+        # A5 / #7 审核修复：比较前锁定同一排名列，本场取自学籍排名
+        "rank_column": "xueji_rank",
     }
     # 百分位方向语义：名次 120→96（变小）= 进步（方向正确性）
     assert trend["direction_recent"] == "进步"
@@ -349,8 +358,12 @@ def test_homeroom_features_full_shape(client, p1b1_seed):
     assert stability["window_n"] == 5
     assert stability["statistic"] == "range"
     assert stability["min_points"] == 3
-    assert stability["value"] == 0.12  # 0.30-0.18 极差 → 中等波动
-    assert stability["label"] == "中等波动"
+    assert stability["value"] == 0.12  # 0.30→0.24→0.18 跨度 0.12
+    # A5 / #7：百分位 30%→24%→18% 单调改善，极差只描述跨度，不判波动
+    assert stability["label"] == "单向变化"
+    assert stability["reversal_count"] == 0
+    assert stability["span_pct_point"] == 12.0
+    assert stability["valid_points"] == 3
 
     imbalance = body["indicators"]["imbalance"]
     assert imbalance["status"] == "ok"
@@ -524,6 +537,7 @@ def test_teaching_domain_scope_isolation(client, p1b1_seed):
     }
     assert cl["main3"] == {
         "rank": None, "percentile": None, "basis": None, "missing_reason": "teaching_no_total",
+        "rank_column": None, "rank_column_label": None,
     }
     assert cl["bands"] == {"high_score": False, "critical": False, "weak": False}
 
@@ -692,9 +706,14 @@ def test_class_features_homeroom(client, p1b1_seed):
     jia = types[s.jia_h_id]
     assert jia["valid_exam_count"] == 3
     assert jia["bands"] == {"high_score": False, "critical": False, "weak": False}
-    assert jia["stability_label"] == "中等波动"
+    # 30%→24%→18% 单调改善：跨度 0.12 但无方向反转 → 单向变化（A5 / #7）
+    assert jia["stability_label"] == "单向变化"
+    assert jia["stability_reversal_count"] == 0
+    assert jia["stability_valid_points"] == 3
     assert jia["direction_recent"] == "进步"
     assert jia["streak_kind"] is None and jia["streak_count"] == 0
+    # 三场相邻（考试轴上无缺考）：相邻有效比较与连续考试连击一致
+    assert jia["consecutive_streak_kind"] is None and jia["consecutive_streak_count"] == 0
     assert jia["imbalance_severe"] == ["英语"]
     assert jia["homework_missing_30d"] == 5
     assert jia["homework_current_streak_days"] == 2

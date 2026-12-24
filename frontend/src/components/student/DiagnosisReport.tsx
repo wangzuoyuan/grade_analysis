@@ -38,6 +38,13 @@ import {
 
 import type { WorkspaceMode } from '@/lib/api-v1'
 import { diagnosisMissingReasonLabel } from '@/lib/diagnosis-labels'
+import {
+  diagnosisFactLabel,
+  diagnosisFactSourceNote,
+  diagnosisFactTone,
+  diagnosisThresholdRows,
+  type DiagnosisFact,
+} from '@/lib/diagnosis-facts'
 import { useWorkspace } from '@/lib/workspace'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { Badge } from '@/components/ui/badge'
@@ -64,6 +71,8 @@ export interface DiagnosisReportData {
   scope_mode: WorkspaceMode
   data_domain: string
   calc_version: string
+  /** A5 / #7：事实规则版本（与 calc_version 分开：口径形状不变，规则变则版本变） */
+  rules_version?: string
   as_of: string
   exam_name: string | null
   exam_name_source: string
@@ -71,10 +80,19 @@ export interface DiagnosisReportData {
   learning_state: {
     layer: string
     summary_source: string
+    /** 事实规则版本（学习状态一节的判定规则） */
+    rules_version?: string
+    /** 唯一判定输出：可并列的可查证事实 */
+    facts?: DiagnosisFact[]
+    /** 历史类型名（旧筛选兼容口径，含综合风险型；只作筛选，不作标签） */
+    legacy_types?: string[]
+    /** 以下三项为旧客户端的兼容投影；本页只渲染其中的状态说明行 */
     main_type: string | null
     secondary_tags: string[]
     classification_status: 'classified' | 'insufficient_data' | 'not_computable'
     evidence: Array<{ type: string; basis: string }>
+    /** 当前生效的规则阈值快照 */
+    thresholds?: Record<string, unknown>
     latest_exam_name: string | null
     latest_exam_as_of: string | null
     main3: {
@@ -161,21 +179,8 @@ const LAYER_LABELS: Record<string, string> = {
 
 const LAYER_ORDER = ['fact', 'rule_judgment', 'suggestion'] as const
 
-/** 主类型徽章色调（风险红/橙、进步绿、优秀蓝、中性灰；仅展示映射）。 */
-function reportTypeTone(
-  mainType: string | null,
-): 'default' | 'secondary' | 'destructive' | 'success' | 'warning' {
-  if (mainType == null) return 'secondary'
-  if (mainType === '综合风险型' || mainType === '持续下滑型' || mainType === '临界下滑型') {
-    return 'destructive'
-  }
-  if (mainType === '短期下滑型' || mainType === '作业风险型' || mainType === '高位波动型') {
-    return 'warning'
-  }
-  if (mainType === '持续进步型' || mainType === '临界上升型') return 'success'
-  if (mainType === '稳定优秀型') return 'default'
-  return 'secondary'
-}
+/** 状态说明行在兼容投影 evidence 里的类型名（数据不足 / 类型不可计算）。 */
+const STATUS_NOTE_TYPES = new Set(['数据不足', '类型不可计算'])
 
 function formatPercent(v: number | null | undefined): string {
   if (v == null) return DASH
@@ -361,8 +366,13 @@ export function DiagnosisReportView({
   const obs = report.teacher_observations
   const sug = report.suggestions
   const insufficient = ls.classification_status === 'insufficient_data'
-  // 教学域无总分口径：总分依赖的类型不可计算（作业风险型可单独成立）
+  // 教学域无总分口径：总分依赖的事实不可计算（作业事实可单独成立）
   const notComputable = ls.classification_status === 'not_computable'
+  // A5 / #7：事实可并列，逐条展示；不再压缩成唯一主类型 + 次标签
+  const facts = ls.facts ?? []
+  const statusNotes = (ls.evidence ?? []).filter((item) => STATUS_NOTE_TYPES.has(item.type))
+  const thresholdRows = diagnosisThresholdRows(ls.thresholds)
+  const rulesVersion = ls.rules_version ?? report.rules_version
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 bg-white p-6 text-slate-900 print:p-0">
@@ -412,41 +422,45 @@ export function DiagnosisReportView({
         <SectionHeading index="一" title="学习状态" layer={ls.layer} />
         <p className="mb-2 text-xs text-slate-400">{ls.summary_source}</p>
         <div className="mb-2 flex flex-wrap items-center gap-2">
-          {insufficient ? (
-            <Badge variant="secondary">数据不足，不强行归类</Badge>
-          ) : notComputable ? (
-            <>
-              <Badge variant="secondary">类型不可计算（教学域无总分口径）</Badge>
-              {ls.main_type ? (
-                <Badge variant={reportTypeTone(ls.main_type)}>{ls.main_type}</Badge>
-              ) : null}
-            </>
-          ) : (
-            <Badge variant={reportTypeTone(ls.main_type)}>{ls.main_type ?? DASH}</Badge>
-          )}
-          {ls.secondary_tags.map((tag) => (
-            <Badge key={tag} variant="outline">
-              {tag}
+          {insufficient ? <Badge variant="secondary">数据不足，不强行归类</Badge> : null}
+          {notComputable ? <Badge variant="secondary">类型不可计算（教学域无总分口径）</Badge> : null}
+          {facts.length === 0 && !insufficient && !notComputable ? (
+            <Badge variant="secondary">未触发任何诊断规则</Badge>
+          ) : null}
+          {facts.map((fact) => (
+            <Badge key={fact.key} variant={diagnosisFactTone(fact)}>
+              {diagnosisFactLabel(fact)}
             </Badge>
           ))}
         </div>
-        {ls.evidence.length > 0 ? (
+        {facts.length > 0 ? (
           <ul className="mb-3 space-y-1.5">
-            {ls.evidence.map((item) => (
+            {facts.map((fact) => (
               <li
-                key={`${item.type}-${item.basis}`}
+                key={fact.key}
                 className="flex flex-wrap items-baseline gap-x-2 rounded-lg bg-slate-50 px-3 py-2 text-xs"
+                title={diagnosisFactSourceNote(fact)}
               >
-                <Badge variant="outline" className="text-[10px]">
-                  {item.type}
+                <Badge variant={diagnosisFactTone(fact)} className="text-[10px]">
+                  {diagnosisFactLabel(fact)}
                 </Badge>
-                <span className="text-slate-600">{item.basis}</span>
+                <span className="text-slate-600">{fact.detail}</span>
               </li>
             ))}
           </ul>
         ) : (
-          <p className="mb-3 text-xs text-slate-400">暂无可引用的判定证据。</p>
+          <p className="mb-3 text-xs text-slate-400">
+            {insufficient
+              ? '有效考试不足 2 场（或关键指标缺失），不做趋势判定。'
+              : '暂无可引用的判定事实。'}
+          </p>
         )}
+        {statusNotes.map((note) => (
+          <p key={`${note.type}-${note.basis}`} className="mb-2 text-xs text-slate-500">
+            <span className="mr-1.5 font-medium text-slate-600">{note.type}</span>
+            {note.basis}
+          </p>
+        ))}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="rounded-lg border border-slate-100 px-3 py-2.5">
             <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
@@ -495,6 +509,21 @@ export function DiagnosisReportView({
                 .join(' ｜ ') || DASH}
             </div>
           </div>
+        </div>
+        {/* 规则版本与阈值（A5 / #7：判定可追溯；随报告打印） */}
+        <div className="mt-3 rounded-lg border border-slate-100 px-3 py-2.5 text-xs leading-5 text-slate-500">
+          <p>
+            <span className="font-medium text-slate-600">规则版本</span> {rulesVersion || DASH}
+            <span className="ml-2 text-slate-400">口径版本 {report.calc_version}</span>
+          </p>
+          {thresholdRows.length > 0 ? (
+            <p>{thresholdRows.map((row) => `${row.label} ${row.value}`).join('；')}</p>
+          ) : (
+            <p>当前生效阈值未随判定输出。</p>
+          )}
+          <p>
+            极差只描述跨度：判「波动」须出现方向反转；相对弱科须同科连续多场可比；缺考/未导入的考试不构成连续场次。
+          </p>
         </div>
       </section>
 
@@ -716,7 +745,8 @@ export function DiagnosisReportView({
       ) : null}
 
       <div className="border-t border-slate-300 pt-3 text-xs text-slate-400 print:fixed print:bottom-2">
-        本报告由学情追踪系统基于数据与规则生成（口径 {report.calc_version}）；
+        本报告由学情追踪系统基于数据与规则生成（口径 {report.calc_version}
+        {rulesVersion ? `，规则版本 ${rulesVersion}` : ''}）；
         「规则判断」与「建议」为分节标注的非事实内容，不构成因果结论或提分保证，仅供教师参考。
       </div>
     </div>

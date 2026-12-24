@@ -99,6 +99,7 @@ from app.analysis import validity as val
 from app.analysis.config import (
     PROGRESS_RANK_THRESHOLD,
     SUBJECT_WEAKNESS_PCT_DIFF,
+    VOLATILITY_MIN_SWING_RANK,
     VOLATILITY_RANK_THRESHOLD,
     get_band_config,
 )
@@ -1299,11 +1300,23 @@ def homeroom_exam_focus(
         facts_by_person.setdefault(entry.person_id, []).append(entry.fact)
 
     band = get_band_config(db)
+    # A5 / #7：相对弱科需同科多场可比（连续 ≥ IMBALANCE_MIN_CONSECUTIVE 场），
+    # 单场只展示本场差距、不判「严重偏科」；名次选列窗口与诊断趋势同一
+    from app.diagnosis.thresholds import EVIDENCE_WINDOW_N, IMBALANCE_MIN_CONSECUTIVE, RULES_VERSION
+
     names = q.names_for(db, member_ids)
     aliases = q.aliases_for(db, member_ids, "homeroom", ctx.academic_year_id)
     roots = q.canonical_map(db, ctx.academic_year_id)
     target_key = scope.exam_key
     focus: List[HomeroomFocusStudent] = []
+
+    def _history_key(fact: ScoreFact) -> str:
+        return q.fact_key(db, fact, roots)
+
+    def _bucket_date(bucket: dict) -> Optional[str]:
+        shown = [q.display_exam_date(f) for f in (bucket["main3"], *bucket["subjects"].values()) if f is not None]
+        return max((d for d in shown if d is not None), default=None)
+
     for person_id in member_ids:
         facts = facts_by_person.get(person_id, [])
         total = next((f for f in facts if f.total_type == "主三门"), None)
@@ -1319,46 +1332,87 @@ def homeroom_exam_focus(
         rank = total_fv.year_rank
         issues: List[str] = []
 
-        historical_totals = {
-            q.fact_key(db, e.fact, roots): e.fact
-            for e in history_entries
-            if e.person_id == person_id and e.fact.total_type == "主三门"
-        }
-        ordered_totals = sorted(
-            historical_totals.values(),
-            key=lambda fact: (
-                q.display_exam_date(fact) is not None,
-                q.display_exam_date(fact) or "",
-                q.fact_key(db, fact, roots),
+        # 本人逐场历史（主三门 + 单科），按统一时间线排序
+        history: Dict[str, dict] = {}
+        for entry in history_entries:
+            if entry.person_id != person_id:
+                continue
+            fact = entry.fact
+            bucket = history.setdefault(_history_key(fact), {"main3": None, "subjects": {}})
+            if fact.total_type == "主三门":
+                bucket["main3"] = fact
+            elif fact.subject and fact.total_type is None:
+                bucket["subjects"].setdefault(fact.subject, fact)
+        ordered_history = sorted(
+            history,
+            key=lambda key: (
+                _bucket_date(history[key]) is not None,
+                _bucket_date(history[key]) or "",
+                key,
             ),
         )
         selected_index = next(
             (
                 i
-                for i, fact in enumerate(ordered_totals)
-                if q.fact_key(db, fact, roots) == target_key or fact.exam_name == exam_name
+                for i, key in enumerate(ordered_history)
+                if key == target_key or key == exam_name
+                or any(f.exam_name == exam_name for f in (history[key]["main3"], *history[key]["subjects"].values()) if f is not None)
             ),
             None,
         )
+        selected_key = ordered_history[selected_index] if selected_index is not None else None
         if selected_index is not None:
-            ordered_totals = ordered_totals[: selected_index + 1]
-        # 缺考/非法原始分/名次缺失的场次不进名次序列：不转 0、不取残留值
-        ranks = []
-        for fact in ordered_totals:
-            hist_fv = val.evaluate_fact_validity(
-                fact, xueji=person_xueji, total_type="主三门"
-            )
-            if hist_fv.is_valid and hist_fv.year_rank is not None:
-                ranks.append(hist_fv.year_rank)
-        previous_rank = ranks[-2] if len(ranks) >= 2 else None
-        rank_change = previous_rank - rank if previous_rank is not None and rank is not None else None
-        rank_range = max(ranks) - min(ranks) if ranks else None
+            ordered_history = ordered_history[: selected_index + 1]
 
-        # 进退步/波动/段位判定：统一走 app.analysis.definitions
+        def _valid_percentile(fact: Optional[ScoreFact], **kwargs) -> Optional[float]:
+            # 缺考/非法原始分/名次缺失的场次不进序列：不转 0、不取残留值
+            fv = val.evaluate_fact_validity(fact, **kwargs) if fact is not None else None
+            return fv.grade_percentile if fv is not None and fv.is_valid else None
+
+        # 缺考/非法原始分的场次不进名次序列：不转 0、不取残留值。进比较之前
+        # 先锁定同一排名列（A5 / #7 审核修复）：学籍排名与年级排名参照群体
+        # 不同，逐场解析的值不跨列相减。选列窗口与诊断趋势同一（最近
+        # EVIDENCE_WINDOW_N 个有效点，第三轮审核 P1）——同一学生同一场在诊断
+        # 与重点关注必须同一列、同一方向；「较上次」取锁定序列末两段，极差、
+        # 波动、稳定优秀与场数覆盖全年（锁定列后按 sequence 单独扩展）
+        rank_history = []
+        for key in ordered_history:
+            main3_fact = history[key]["main3"]
+            hist_fv = (
+                val.evaluate_fact_validity(main3_fact, xueji=person_xueji, total_type="主三门")
+                if main3_fact is not None
+                else None
+            )
+            if hist_fv is not None and hist_fv.is_valid:
+                rank_history.append((key, hist_fv.xueji_rank, hist_fv.grade_rank))
+        locked = defs.lock_rank_column(
+            rank_history, xueji=person_xueji, window_n=EVIDENCE_WINDOW_N
+        )
+        full_points = locked["sequence"]
+        full_ranks = [rank for _key, rank in full_points]
+        # 「较上次」只在锁定序列的末点就是本场时计算（序列内任意两点同列，可比）；
+        # 不足 2 个可比点时没有首末差，不输出极差（单点的「极差 0」没有意义）
+        on_current_exam = bool(full_points) and full_points[-1][0] == selected_key
+        previous_rank = full_ranks[-2] if on_current_exam and len(full_ranks) >= 2 else None
+        rank_change = previous_rank - full_ranks[-1] if previous_rank is not None else None
+        rank_range = max(full_ranks) - min(full_ranks) if len(full_ranks) >= 2 else None
+        rank_column = locked["column"]
+        rank_switched = (
+            rank_column is not None and rank_column != defs.year_rank_columns(person_xueji)[0]
+        )
+        rank_note = (
+            f"按{locked['label']}列比较"
+            if locked["label"] and (rank_switched or locked["excluded"])
+            else None
+        )
+
+        # 进退步/波动/段位判定：统一走 app.analysis.definitions（波动/稳定优秀
+        # 沿用锁定列的全年序列，阈值口径不变）
         change_issue = defs.progress_issue(rank_change)
         if change_issue is not None:
             issues.append(change_issue)
-        if defs.volatility_issue(ranks) is not None:
+        # 极差只描述跨度：有方向反转才判波动（340→260→180 单调改善不判）
+        if defs.volatility_issue(full_ranks) is not None:
             issues.append(defs.ISSUE_VOLATILE)
         issues.extend(defs.band_issues(rank, band))
 
@@ -1371,17 +1425,30 @@ def homeroom_exam_focus(
                 )
                 if sfv.is_valid and sfv.grade_percentile is not None:
                     valid_subject_pcts.append((f.subject, sfv.grade_percentile))
-        weak_subjects: List[str] = defs.subject_weakness_subjects(
+        same_exam_weak = defs.subject_weakness_subjects(
             valid_subject_pcts,
             total_fv.grade_percentile,
         )
+        # 严重偏科需同科多场可比：从本场向前数，连续 IMBALANCE_MIN_CONSECUTIVE 场
+        # 差距均达阈值才判；两侧只取年级百分位（等级分不与百分位相减）
+        weak_subjects: List[str] = []
+        for subject in same_exam_weak:
+            pairs = []
+            for key in ordered_history:
+                bucket = history[key]
+                pairs.append(
+                    (
+                        _valid_percentile(bucket["subjects"].get(subject), xueji=person_xueji, grade=scope.exam_grade, subject=subject),
+                        _valid_percentile(bucket["main3"], xueji=person_xueji, total_type="主三门"),
+                    )
+                )
+            if defs.trailing_weak_count(pairs) >= IMBALANCE_MIN_CONSECUTIVE:
+                weak_subjects.append(subject)
         issues.extend(f"严重偏科（{subject}）" for subject in weak_subjects)
-        if (
-            rank is not None
-            and rank <= band["high_score_max"]
-            and (rank_range is None or rank_range < VOLATILITY_RANK_THRESHOLD)
-        ):
-            issues.append("稳定优秀")
+        # 稳定优秀：高分段 且有效名次点 ≥ 3 且无大幅跨度——单场只显示本场位置
+        stable_issue = defs.stable_high_issue(full_ranks, band)
+        if stable_issue is not None:
+            issues.append(stable_issue)
         if issues:
             focus.append(
                 HomeroomFocusStudent(
@@ -1395,7 +1462,10 @@ def homeroom_exam_focus(
                     previous_rank=previous_rank,
                     rank_change=rank_change,
                     rank_range=rank_range,
-                    exam_count=len(ranks),
+                    exam_count=len(full_ranks),
+                    # 进退步/极差实际取值的名次列（与诊断趋势同一锁定规则）
+                    rank_column=rank_column,
+                    rank_note=rank_note,
                 )
             )
 
@@ -1413,6 +1483,7 @@ def homeroom_exam_focus(
             fact_revisions=[entry.fact.data_revision for entry in entries],
         ),
         exam_name=scope.exam_label,
+        rules_version=RULES_VERSION,
         config=FocusBandConfig(
             high_score_max=band["high_score_max"],
             critical_min=band["critical_min"],
@@ -1421,6 +1492,9 @@ def homeroom_exam_focus(
             subject_weakness_diff=SUBJECT_WEAKNESS_PCT_DIFF,
             progress_rank_threshold=PROGRESS_RANK_THRESHOLD,
             volatility_rank_threshold=VOLATILITY_RANK_THRESHOLD,
+            volatility_min_swing=VOLATILITY_MIN_SWING_RANK,
+            stable_min_points=3,
+            imbalance_min_consecutive=IMBALANCE_MIN_CONSECUTIVE,
         ),
         students=focus,
         coverage=ScoreCoverage(**main3_avail.coverage),
