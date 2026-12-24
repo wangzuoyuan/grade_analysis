@@ -12,7 +12,7 @@
  *   完全不受影响。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ChevronDown,
@@ -176,16 +176,27 @@ export function GoalLineSettingsCard() {
   const [followupMeasures, setFollowupMeasures] = useState('')
   const [followupDate, setFollowupDate] = useState('')
 
+  // 请求代数守卫：切换班级/学年时旧请求若晚到，不得覆盖当前范围的数据
+  //（响应一律比对最新请求代数，过期响应直接丢弃）。
+  const reqIdRef = useRef(0)
   const reload = useCallback(() => {
+    const reqId = ++reqIdRef.current
     setLoading(true)
     setLoadError(null)
     fetchGoalSummary(mode, scopeQ)
       .then((data) => {
+        if (reqId !== reqIdRef.current) return
         setSummary(data)
         setActionError(null)
       })
-      .catch((err: unknown) => setLoadError(apiErrorMessage(err)))
-      .finally(() => setLoading(false))
+      .catch((err: unknown) => {
+        if (reqId !== reqIdRef.current) return
+        setLoadError(apiErrorMessage(err))
+      })
+      .finally(() => {
+        if (reqId !== reqIdRef.current) return
+        setLoading(false)
+      })
   }, [mode, scopeQ])
 
   useEffect(() => {

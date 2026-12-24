@@ -71,6 +71,45 @@ GROUP_LABELS = {
 EVALUABLE_STATES = (th.GOAL_STATE_MET, th.GOAL_STATE_CRITICAL, th.GOAL_STATE_BELOW)
 MAIN3_TOTAL_TYPE = "主三门"
 
+# ── 不可比原因码（稳定标识，输出仍附人类可读 reason 文本） ─────────────
+# 分组/统计一律按 code 匹配（人群不符的展示文本带括注，靠文本相等匹配会漏）。
+GOAL_REASON_POPULATION = "population_mismatch"
+GOAL_REASON_VALIDITY = "out_of_validity"
+GOAL_REASON_DISABLED = "line_disabled"
+GOAL_REASON_UNKNOWN_DATE = "unknown_exam_date"
+GOAL_REASON_NO_ROW = "no_score_row"
+GOAL_REASON_ABSENT = "absent"
+GOAL_REASON_INVALID_SCORE = "invalid_score"
+GOAL_REASON_METRIC_MISSING = "metric_missing"
+
+GOAL_REASON_TEXT = {
+    GOAL_REASON_POPULATION: "参照人群不符（考试时班级不在适用人群）",
+    GOAL_REASON_VALIDITY: "不在目标线有效期内",
+    GOAL_REASON_DISABLED: "目标线已停用",
+    GOAL_REASON_UNKNOWN_DATE: "考试日期未知，无法核对目标线有效期",
+    GOAL_REASON_NO_ROW: "无此成绩行",
+    GOAL_REASON_ABSENT: "缺考",
+    GOAL_REASON_INVALID_SCORE: "原始分无效",
+    GOAL_REASON_METRIC_MISSING: "指标缺失",
+}
+
+# 缺指标文案按线指标区分（reason_code 仍是同一个 metric_missing）
+_METRIC_MISSING_TEXT = {
+    "grade_score": "等级分未导入",
+    "percent_rank": "年级百分位未导入",
+    "raw_score": "原始分缺失",
+}
+
+# 适用性阻断（按原因码）：最近一场命中这些原因 = 学生当前对这条线整体
+# 不可比（人群/有效期变化），进「不可比」名单；其余原因（缺考、缺指标、
+# 无行、日期未知）是数据缺口——分组回落到「最近一次可评估场次」的迁移
+# 标签，缺口本身仍显示在历次离线距离里。（线停用不进评估，防御性保留。）
+_APPLICABILITY_REASON_CODES = frozenset({
+    GOAL_REASON_POPULATION,
+    GOAL_REASON_VALIDITY,
+    GOAL_REASON_DISABLED,
+})
+
 BOUNDARY_NOTE = (
     "边界规则：等于线即算达标；临界带=线内侧相邻带宽（等级分/原始分为 "
     "[线-带宽, 线)，前%为 (线, 线+带宽]），恰在带边算临界带内；达标带不含"
@@ -344,18 +383,16 @@ def goal_line_history(db: Session, ctx: WorkspaceContext, line_id: int) -> dict:
 
 
 def _exam_axis(db: Session, entries) -> Dict[str, dict]:
-    """范围考试轴：key → {exam_name, date}。键空间与 features._group_exams
-    一致（事件事实 event:<root_id>，无事件事实=考试名）；日期=全场事实行
-    最大 exam_date（与既有口径一致），未知日期保持 None（显式缺口）。"""
+    """范围考试轴：key → {exam_name, date}。键空间一律用 canonical fact key
+    （事件事实 event:<root_id>；legacy 事实 legacy:<名>|<日期>——readable_facts
+    刻意保留同名异日的旧考试为独立场次，用裸名当键会把它们折叠成一场、
+    用一场的日期评估另一场的成绩）；日期=全场事实行最大 exam_date（与既有
+    口径一致），未知日期保持 None（显式缺口）。"""
     axis: Dict[str, dict] = {}
     for entry in entries:
         fact = entry.fact
-        if fact.exam_event_id:
-            key = q.fact_key(db, fact)
-            name = q.exam_label(db, key)
-        else:
-            key = fact.exam_name
-            name = fact.exam_name
+        key = q.fact_key(db, fact)
+        name = q.exam_label(db, key)
         meta = axis.setdefault(key, {"exam_name": name, "date": fact.exam_date})
         if meta["date"] is None or (fact.exam_date is not None and fact.exam_date > meta["date"]):
             meta["date"] = fact.exam_date
@@ -381,27 +418,27 @@ def _row_for_line(bucket: dict, subject: Optional[str]):
     return bucket.get("subjects", {}).get(subject)
 
 
-def _metric_value(fact, metric: str) -> Tuple[Optional[float], Optional[str]]:
+def _metric_value(fact, metric: str) -> Tuple[Optional[float], str]:
     """从 A1 统一口径的清洗值取指标（绝不读原始列：percent_rank 兼容
     库内百分数刻度——validity 已归一化至 0–1，读原始列会把 61 换算成
-    6100）。返回 (值, 不可比原因)；值 None 时原因必非 None。"""
+    6100）。返回 (值, 不可比原因码)；值 None 时原因码必非 None。"""
     fv = val.evaluate_fact_validity(fact, subject=fact.subject, total_type=fact.total_type)
     if fv.status == val.STATUS_INVALID_SCORE:
-        return None, "原始分无效"
+        return None, GOAL_REASON_INVALID_SCORE
     if not fv.is_valid:
-        return None, "缺考"
+        return None, GOAL_REASON_ABSENT
     if metric == "percent_rank":
         if fv.grade_percentile is None:
-            return None, "年级百分位未导入"
+            return None, GOAL_REASON_METRIC_MISSING
         # 归一化 0–1 → 0–100「前 X%」（前端 percentileTrendValue 同一换算）
-        return round(float(fv.grade_percentile) * 10000) / 100, None
+        return round(float(fv.grade_percentile) * 10000) / 100, GOAL_REASON_METRIC_MISSING
     if metric == "grade_score":
         if fv.grade_score is None:
-            return None, "等级分未导入"
-        return float(fv.grade_score), None
+            return None, GOAL_REASON_METRIC_MISSING
+        return float(fv.grade_score), GOAL_REASON_METRIC_MISSING
     if fv.score is None:
-        return None, "原始分缺失"
-    return float(fv.score), None
+        return None, GOAL_REASON_METRIC_MISSING
+    return float(fv.score), GOAL_REASON_METRIC_MISSING
 
 
 def _state_of(value: float, row: WsGoalLine) -> dict:
@@ -459,11 +496,11 @@ def _version_for_exam(
 ) -> Tuple[Optional[WsGoalLine], Optional[str]]:
     """按考试日期解析该场适用的版本：当前版本停用 → 整条线不评估；
     日期未知 → 不可比；无覆盖窗口的版本 → 有效期外。候选取 version_no
-    最大者（换线后按新线判定，旧场次仍按旧线）。"""
+    最大者（换线后按新线判定，旧场次仍按旧线）。返回 (版本, 原因码)。"""
     if not current.enabled:
-        return None, "目标线已停用"
+        return None, GOAL_REASON_DISABLED
     if exam_date is None:
-        return None, "考试日期未知，无法核对目标线有效期"
+        return None, GOAL_REASON_UNKNOWN_DATE
     candidates = [
         v
         for v in versions
@@ -472,7 +509,7 @@ def _version_for_exam(
         and (v.valid_to is None or exam_date <= v.valid_to)
     ]
     if not candidates:
-        return None, "不在目标线有效期内"
+        return None, GOAL_REASON_VALIDITY
     return max(candidates, key=lambda v: v.version_no), None
 
 
@@ -485,9 +522,10 @@ def _population_ok(row: WsGoalLine, fact) -> bool:
 
 
 def _migration_label(seq: List[dict]) -> Optional[dict]:
-    """跨线迁移标签（只沿可评估场次；不可比打断连续）：
+    """跨线迁移标签（只沿可评估场次；不可比场次经 ``gap_before`` 打断连续，
+    中间隔着缺考等不可比场次的两点不算相邻连续）：
     - 达标且连续 ≥2 场 → 持续达到；首场/首次跨入 → 新进入；
-      曾达标后跌出再回 → 恢复达标。
+      曾达标后跌出再回（含跨缺口回归）→ 恢复达标。
     - 未达且连续 ≥2 场 → 持续未达；前一场达标 → 刚跌出；
       首场未达 → None（基线未达，不编造迁移）。"""
     if not seq:
@@ -498,6 +536,8 @@ def _migration_label(seq: List[dict]) -> Optional[dict]:
         if point["met"] != last:
             break
         streak += 1
+        if point.get("gap_before"):
+            break  # 缺口打断连续：连续计数止于缺口后的第一个可评估点
     if last:
         if streak >= th.GOAL_MIGRATION_MIN_STREAK:
             return {"label": th.GOAL_LABEL_SUSTAINED_MET, "key": "sustained_met", "streak_n": streak}
@@ -508,7 +548,7 @@ def _migration_label(seq: List[dict]) -> Optional[dict]:
         return {"label": th.GOAL_LABEL_NEWLY_MET, "key": "newly_met", "streak_n": 1}
     if streak >= th.GOAL_MIGRATION_MIN_STREAK:
         return {"label": th.GOAL_LABEL_SUSTAINED_BELOW, "key": "sustained_below", "streak_n": streak}
-    if len(seq) >= 2 and seq[-2]["met"]:
+    if len(seq) >= 2 and seq[-2]["met"] and not seq[-1].get("gap_before"):
         return {"label": th.GOAL_LABEL_JUST_FELL_OUT, "key": "just_fell_out", "streak_n": 1}
     return None
 
@@ -545,31 +585,44 @@ def _evaluate_line_for_students(
                 "exam_name": meta["exam_name"],
                 "exam_date": meta["date"].isoformat() if meta["date"] else None,
             }
-            version, reason = _version_for_exam(lineage_versions, current, meta["date"])
+            version, reason_code = _version_for_exam(lineage_versions, current, meta["date"])
             if version is None:
                 points.append({**point, "state": th.GOAL_STATE_NOT_COMPARABLE,
                                "value": None, "delta": None, "in_band": False,
-                               "distance_text": None, "reason": reason,
+                               "distance_text": None,
+                               "reason": GOAL_REASON_TEXT.get(reason_code, reason_code),
+                               "reason_code": reason_code,
                                "version_no": None})
                 continue
             if fact is None:
                 points.append({**point, "state": th.GOAL_STATE_NOT_COMPARABLE,
                                "value": None, "delta": None, "in_band": False,
-                               "distance_text": None, "reason": "无此成绩行",
+                               "distance_text": None,
+                               "reason": GOAL_REASON_TEXT[GOAL_REASON_NO_ROW],
+                               "reason_code": GOAL_REASON_NO_ROW,
                                "version_no": version.version_no})
                 continue
             if not _population_ok(version, fact):
                 points.append({**point, "state": th.GOAL_STATE_NOT_COMPARABLE,
                                "value": None, "delta": None, "in_band": False,
                                "distance_text": None,
-                               "reason": "参照人群不符（考试时班级不在适用人群）",
+                               "reason": GOAL_REASON_TEXT[GOAL_REASON_POPULATION],
+                               "reason_code": GOAL_REASON_POPULATION,
                                "version_no": version.version_no})
                 continue
-            value, value_reason = _metric_value(fact, current.metric)
-            if value_reason is not None or value is None:
+            # 按该场解析出的版本取值与展示：换线改指标时，历史场次仍按
+            # 当时有效的版本（指标/线值/带宽）判定，绝不拿当前指标读旧版本。
+            value, missing_code = _metric_value(fact, version.metric)
+            if value is None:
+                reason_text = GOAL_REASON_TEXT.get(missing_code, missing_code)
+                if missing_code == GOAL_REASON_METRIC_MISSING:
+                    # 缺指标文案按线指标区分（等级分/前%/原始分未导入）
+                    reason_text = _METRIC_MISSING_TEXT[version.metric]
                 points.append({**point, "state": th.GOAL_STATE_NOT_COMPARABLE,
                                "value": None, "delta": None, "in_band": False,
-                               "distance_text": None, "reason": value_reason or "指标缺失",
+                               "distance_text": None,
+                               "reason": reason_text,
+                               "reason_code": missing_code,
                                "version_no": version.version_no})
                 continue
             state = _state_of(value, version)
@@ -578,16 +631,25 @@ def _evaluate_line_for_students(
                            "value": value,
                            "delta": state["delta"],
                            "in_band": state["in_band"],
-                           "distance_text": _distance_text(state["delta"], state["state"], current.metric),
+                           "distance_text": _distance_text(state["delta"], state["state"], version.metric),
                            "reason": None,
+                           "reason_code": None,
                            "version_no": version.version_no,
-                           "display_value": _display_value(value, current.metric)})
+                           "display_value": _display_value(value, version.metric)})
         # 最近一次有成绩行的考试 = 最后一帧（axis 升序，缺行场次自然跳过）
         last_point = points[-1] if points else None
-        evaluable = [p for p in points if p["state"] in EVALUABLE_STATES]
-        migration = _migration_label(
-            [{"met": p["state"] == th.GOAL_STATE_MET} for p in evaluable]
-        )
+        # 迁移输入：可评估点 + 缺口标记（两点之间隔着不可比场次 → gap_before，
+        # 连续性被打断）；尾部缺口不影响「最近一次可评估」的回落。
+        migration_input: List[dict] = []
+        gap_since_last = False
+        for p in points:
+            if p["state"] in EVALUABLE_STATES:
+                migration_input.append({"met": p["state"] == th.GOAL_STATE_MET,
+                                        "gap_before": gap_since_last})
+                gap_since_last = False
+            else:
+                gap_since_last = True
+        migration = _migration_label(migration_input)
         students[pid] = {
             "person_id": pid,
             "name": names.get(pid),
@@ -595,23 +657,16 @@ def _evaluate_line_for_students(
             "points": points,
             "migration": migration,
             "last_point": last_point,
-            "evaluable_n": len(evaluable),
+            "evaluable_n": len(migration_input),
         }
     return {"students": students}
-
-
-# 适用性阻断：最近一场命中这些原因 = 学生当前对这条线整体不可比
-#（人群/有效期变化），进「不可比」名单；其余不可比原因（缺考、缺指标、
-# 无行、日期未知）是数据缺口——分组回落到「最近一次可评估场次」的迁移
-# 标签，缺口本身仍显示在历次离线距离里。（线停用不进评估，无需在此列出。）
-_APPLICABILITY_BLOCKERS = ("参照人群不符", "不在目标线有效期内")
 
 
 def _group_students(evaluation: dict) -> dict:
     """名单分组（以「最近一次可评估场次」的迁移标签为准）：
 
-    - 最近一场因适用性变化（参照人群不符/线过期/线停用）不可比 →
-      not_comparable（当前对这条线整体不可比）；
+    - 最近一场因适用性变化（原因码 population_mismatch / out_of_validity /
+      line_disabled）不可比 → not_comparable（当前对这条线整体不可比）；
     - 无任何可评估场次（全缺考/全无行/全缺指标）→ not_comparable；
     - 其余按迁移标签分组；最近一场的缺考等数据缺口不抹掉已有轨迹
       （缺口显示在历次离线距离中，连续性已被缺口打断）。"""
@@ -619,15 +674,18 @@ def _group_students(evaluation: dict) -> dict:
     for pid, student in evaluation["students"].items():
         last = student["last_point"]
         if (last is not None and last["state"] == th.GOAL_STATE_NOT_COMPARABLE
-                and (last["reason"] or "") in _APPLICABILITY_BLOCKERS):
+                and last.get("reason_code") in _APPLICABILITY_REASON_CODES):
             groups["not_comparable"].append(
-                {**student, "group_reason": last["reason"]}
+                {**student,
+                 "group_reason": last["reason"],
+                 "group_reason_code": last["reason_code"]}
             )
             continue
         if not student["evaluable_n"]:
             reason = (last or {}).get("reason") or "范围内无可评估的成绩行"
+            code = (last or {}).get("reason_code") or GOAL_REASON_NO_ROW
             groups["not_comparable"].append(
-                {**student, "group_reason": reason}
+                {**student, "group_reason": reason, "group_reason_code": code}
             )
             continue
         key = student["migration"]["key"] if student["migration"] else "below_baseline"
@@ -662,6 +720,7 @@ def _student_public(student: dict) -> dict:
                 "delta": p["delta"],
                 "distance_text": p["distance_text"],
                 "reason": p["reason"],
+                "reason_code": p.get("reason_code"),
                 "version_no": p["version_no"],
             }
             for p in student["points"]
@@ -692,7 +751,9 @@ def goal_line_summary(db: Session, ctx: WorkspaceContext) -> dict:
     facts_by_person: Dict[int, Dict[str, dict]] = {}
     for entry in entries:
         fact = entry.fact
-        key = q.fact_key(db, fact) if fact.exam_event_id else fact.exam_name
+        # 键空间与 _exam_axis 一致：一律 canonical fact key（legacy 同名异日
+        # 保留为独立场次，绝不折叠）
+        key = q.fact_key(db, fact)
         bucket = facts_by_person.setdefault(entry.person_id, {}).setdefault(key, {"subjects": {}, "totals": {}})
         bucket[_fact_bucket(fact)][fact.subject if fact.total_type is None else fact.total_type] = fact
 
@@ -716,7 +777,7 @@ def goal_line_summary(db: Session, ctx: WorkspaceContext) -> dict:
         mismatch_pids = sorted(
             s["person_id"]
             for s in groups["not_comparable"]
-            if (s.get("group_reason") or "").startswith("参照人群不符")
+            if s.get("group_reason_code") == GOAL_REASON_POPULATION
         )
         evaluations.append({
             "lineage_key": row.lineage_key,
@@ -772,7 +833,7 @@ def student_goal_lines(db: Session, ctx: WorkspaceContext, person_id: int) -> di
     buckets: Dict[str, dict] = {}
     for entry in entries:
         fact = entry.fact
-        key = q.fact_key(db, fact) if fact.exam_event_id else fact.exam_name
+        key = q.fact_key(db, fact)  # 与 _exam_axis 同一 canonical 键空间
         bucket = buckets.setdefault(key, {"subjects": {}, "totals": {}})
         bucket[_fact_bucket(fact)][fact.subject if fact.total_type is None else fact.total_type] = fact
 
@@ -819,8 +880,10 @@ def create_goal_followup(
     db: Session, ctx: WorkspaceContext, person_id: int, req: GoalFollowUpRequest
 ) -> dict:
     """把目标线名单里的学生转为跟进（WsStudentNote，干预口径与 attention
-    follow-up 一致）：快照记录判定时的原版本线定义与历次离线距离，
-    复查可追溯原版本；同一目标线同一学生已有未关闭跟进时拒绝重复。"""
+    follow-up 一致）：快照按「最近一次实际参与判定的版本」记录线定义与
+    历次离线距离——存在尚未生效的新版本时绝不把它写成历史判定依据，
+    混合版本时保留各版定义（versions_used）；复查可追溯原版本。同一目标线
+    同一学生已有未关闭跟进时拒绝重复。"""
     if person_id not in set(ctx.member_person_ids):
         raise ResourceOutOfScope("学生不在当前范围", details={"person_id": person_id})
     rows = _scoped_rows(db, ctx)
@@ -860,21 +923,51 @@ def create_goal_followup(
         raise InvalidScopeParam("请填写跟进措施")
     if req.review_date < ctx.as_of:
         raise InvalidScopeParam("复查日不得早于今天")
-    label = _line_label(row)
-    migration = entry.get("migration") or {}
-    problem = (
-        f"目标线（{label}）{migration.get('label', GROUP_LABELS[group_key])}"
-        f"：最近一场 {entry['distances'][-1]['distance_text'] or entry.get('group_reason') or '不可比'}"
+    distances = entry.get("distances") or []
+    # 快照顶层 = 最近一次实际参与判定的版本（distances 中最后一个带版本
+    # 号的点位；从未被判定的学生回退当前版本）。最新版本可能尚未生效
+    # （valid_from 在未来），直接取「当前版本」会把没参与判定的线写成依据。
+    judged_version_no = next(
+        (p["version_no"] for p in reversed(distances) if p.get("version_no") is not None),
+        None,
     )
+    if judged_version_no is not None:
+        judged_row = next(
+            (v for v in rows
+             if v.lineage_key == req.lineage_key and v.version_no == judged_version_no),
+            None,
+        )
+    else:
+        judged_row = row
+    label = _line_label(judged_row)
+    migration = entry.get("migration") or {}
+    last_distance = distances[-1] if distances else None
+    last_text = (
+        (last_distance.get("distance_text") or last_distance.get("reason"))
+        if last_distance
+        else None
+    ) or entry.get("group_reason") or "暂无可评估成绩"
+    problem = (
+        f"目标线（{label}）{migration.get('label', GROUP_LABELS.get(group_key, group_key))}"
+        f"：最近一场 {last_text}"
+    )
+    # 混合版本：保留本单各场实际使用的版本定义（历史复查可追溯每一版）
+    used_version_nos = sorted({p["version_no"] for p in distances if p.get("version_no") is not None})
+    versions_used = [
+        _line_values(v)
+        for v in rows
+        if v.lineage_key == req.lineage_key and v.version_no in used_version_nos
+    ]
     snapshot = {
         "source": "goal-line-v1",
         "lineage_key": req.lineage_key,
-        "version_no": row.version_no,
-        "line": _line_values(row),
+        "version_no": judged_row.version_no,
+        "line": _line_values(judged_row),
+        "versions_used": versions_used,
         "migration": migration,
         "group": group_key,
         "evidence_key": req.evidence_key,
-        "distances": entry["distances"],
+        "distances": distances,
         "academic_year_id": ctx.academic_year_id,
         "class_ids": list(ctx.class_ids),
         "subject": ctx.subject,

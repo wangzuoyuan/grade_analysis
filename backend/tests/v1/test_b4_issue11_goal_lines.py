@@ -567,6 +567,360 @@ def test_percent_scale_storage_is_normalized(client, goal_seed):
     assert april["state"] == "below"
 
 
+def test_followup_snapshot_uses_judged_version_when_new_version_pending(client, goal_seed):
+    """P1 复审：尚未生效的新版本不得写成历史判定依据。
+
+    v1(61) 判定中的名单创建 v2(50，2026-12-31 才生效)：名单与 evidence_key
+    不变，转跟进成功；快照顶层=最近一次实际参与判定的 v1（含各版定义），
+    distances 不变。新版本实际生效（新考试落在 v2 窗口）后 evidence_key
+    变化，旧请求被拒。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    line = _create_line(client, goal_seed)
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, jia = _group_of(body, goal_seed, "jia", line["lineage_key"])
+    old_key = jia["evidence_key"]
+
+    resp = client.put(
+        f"{API}/teaching/diagnosis/goals/{line['id']}",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "metric": "grade_score", "line_value": 50, "band_width": 0,
+            "source": "school", "source_note": "下学期起放宽",
+            "valid_from": "2026-12-31", "valid_to": None,
+        })
+    assert resp.status_code == 200, resp.text
+    v2 = resp.json()
+    assert v2["version_no"] == 2
+
+    # 名单依据未变（所有场次仍按 v1 判定）
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, jia = _group_of(body, goal_seed, "jia", line["lineage_key"])
+    assert jia["evidence_key"] == old_key
+
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{jia['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": old_key,
+            "measures": "按 v1 依据跟进", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 200, resp.text
+
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import WsStudentNote
+
+    db = SessionLocal()
+    note = db.get(WsStudentNote, resp.json()["id"])
+    snap = note.baseline_value
+    assert snap["version_no"] == 1              # 最近实际判定版本，不是 v2
+    assert snap["line"]["line_value"] == 61
+    assert [v["version_no"] for v in snap["versions_used"]] == [1]
+    assert next(p for p in snap["distances"] if p["exam_name"] == E1)["version_no"] == 1
+    db.close()
+
+    # v2 实际生效（新考试落在 v2 窗口）后依据变化 → 旧 evidence_key 被拒
+    db = SessionLocal()
+    db.add(wm.ScoreFact(
+        data_domain="teaching", academic_year_id=goal_seed.ay_id,
+        exam_name="B4一月", exam_date=d(2027, 1, 10), class_ref_id=goal_seed.t6_id,
+        identity_id=goal_seed.ids["jia"], subject=SUBJECT, total_type=None,
+        score=80.0, grade_score=40, source="b4-test",
+    ))
+    db.commit()
+    db.close()
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, jia = _group_of(body, goal_seed, "jia", line["lineage_key"])
+    assert jia["evidence_key"] != old_key       # 一月按 v2(50) 判定，依据已变
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{jia['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": old_key,
+            "measures": "过期依据", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 409, resp.text
+
+
+def test_absent_gap_breaks_migration_streak(client, goal_seed):
+    """缺考跨场打断连续：met→缺考→met 判「恢复达标」而非「连续达到 2 场」；
+    met→缺考→below 不判「刚跌出」（无法断定是哪一场跌出）→ 基线未达。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    xin = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B辛")
+    ren = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B壬")
+    db.add_all([xin, ren])
+    db.flush()
+    for ident in (xin, ren):
+        member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=ident.id)
+        member.valid_from = date(2026, 9, 1)
+        db.add(member)
+    db.flush()
+    for ident, grades in ((xin, [67, None, 63, None]), (ren, [67, None, 58, None])):
+        for idx, exam in enumerate((E1, E2, E3, E4)):
+            grade = grades[idx]
+            db.add(wm.ScoreFact(
+                data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+                exam_date=d.fromisoformat(DATES[exam]), class_ref_id=s.t6_id,
+                identity_id=ident.id, subject=SUBJECT, total_type=None,
+                score=80.0 if grade is not None else None,
+                grade_score=grade, source="b4-test",
+            ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed)
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    # 辛：67 met → 缺考 → 63 met：缺口打断连续 → 恢复达标（streak 1）
+    label_xin, xin_st = _group_of(body, goal_seed, "xin", line["lineage_key"]) \
+        if "xin" in goal_seed.ids else _find_student(body, line, "秦B辛")
+    assert label_xin == "恢复达标"
+    assert xin_st["migration"]["streak_n"] == 1
+    # 壬：67 met → 缺考 → 58 critical：跨缺口不判刚跌出 → 基线未达
+    label_ren, ren_st = _find_student(body, line, "秦B壬")
+    assert label_ren == "基线未达"
+    assert ren_st["migration"] is None
+
+
+def _find_student(summary, line, name):
+    ev = _evaluation_of(summary, line["lineage_key"])
+    for group in ev["groups"].values():
+        for student in group["students"]:
+            if student["name"] == name:
+                return group["label"], student
+    return None, None
+
+
+def test_metric_change_uses_resolved_version_per_exam(client, goal_seed):
+    """换线改指标：历史场次按当时版本的指标读值（等级分 67 vs 61 线=达标），
+    新场次按新指标读值（前 25% vs 前 61% 线=达标），绝不拿当前指标读旧版本。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    gui = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B癸")
+    db.add(gui)
+    db.flush()
+    member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=gui.id)
+    member.valid_from = date(2026, 9, 1)
+    db.add(member)
+    db.flush()
+    for exam, day, grade, pct in ((E1, DATES[E1], 67, 0.30), (E2, DATES[E2], 64, 0.25)):
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(day), class_ref_id=s.t6_id,
+            identity_id=gui.id, subject=SUBJECT, total_type=None,
+            score=80.0, grade_score=grade, grade_percentile=pct, source="b4-test",
+        ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed)  # v1: 等级分 61，2026-01-01 起
+    resp = client.put(
+        f"{API}/teaching/diagnosis/goals/{line['id']}",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "metric": "percent_rank", "line_value": 61, "band_width": 0,
+            "source": "teacher", "source_note": "改用前百分比线",
+            "valid_from": "2026-04-01", "valid_to": None,
+        })
+    assert resp.status_code == 200, resp.text
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, gui_st = _group_of(body, goal_seed, "gui", line["lineage_key"]) \
+        if "gui" in goal_seed.ids else _find_student(body, line, "秦B癸")
+    pts = [p for p in gui_st["distances"] if p["exam_name"] in (E1, E2)]
+    assert [(p["version_no"], p["value"], p["state"]) for p in pts] == [
+        (1, 67.0, "met"),   # 三月按 v1 等级分线 61 判定
+        (2, 25.0, "met"),   # 四月按 v2 前%线 61 判定（0.25 → 前 25%）
+    ]
+    assert pts[0]["distance_text"] == "比线靠前 6分"
+    assert pts[1]["distance_text"] == "比线靠前 36个百分点"
+
+
+def test_population_transfer_latest_exam_not_comparable(client, goal_seed):
+    """参照人群转移：早期场次在适用班、最近一场转出线外班 → 整体不可比，
+    计入 excluded_population（按原因码匹配，不靠展示文本）。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    zhuan = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B转")
+    db.add(zhuan)
+    db.flush()
+    member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=zhuan.id)
+    member.valid_from = date(2026, 9, 1)
+    db.add(member)
+    db.flush()
+    for idx, exam in enumerate((E1, E2, E3, E4)):
+        class_id = s.t6_id if idx < 2 else s.t8_id  # 五月起转入 T8（线外班）
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(DATES[exam]), class_ref_id=class_id,
+            identity_id=zhuan.id, subject=SUBJECT, total_type=None,
+            score=80.0, grade_score=65, source="b4-test",
+        ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed, class_ids=[goal_seed.t6_id], source="teacher")
+    body = _summary(client, goal_seed)  # 全部所教班
+    ev = _evaluation_of(body, line["lineage_key"])
+    label, zhuan_st = _find_student(body, line, "秦B转")
+    assert label == "不可比"
+    assert zhuan_st["group_reason"] == "参照人群不符（考试时班级不在适用人群）"
+    assert zhuan_st["distances"][-1]["reason_code"] == "population_mismatch"
+    assert zhuan_st["person_id"] in ev["excluded_population"]["person_ids"]
+    assert ev["population_n"] == ev["applicable_n"] - ev["excluded_population"]["n"]
+    # 早期场次仍按 T6 班级正常判定（历次距离可见）
+    early = [p for p in zhuan_st["distances"] if p["exam_name"] in (E1, E2)]
+    assert all(p["state"] == "met" for p in early)
+
+
+def test_followup_without_any_distances_uses_group_reason(client, goal_seed):
+    """无任何成绩行的成员：不可比名单附空 distances，转跟进不 500，
+    标题回落分组原因。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    blank = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B空")
+    db.add(blank)
+    db.flush()
+    member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=blank.id)
+    member.valid_from = date(2026, 9, 1)
+    db.add(member)
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed)
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    label, blank_st = _find_student(body, line, "秦B空")
+    assert label == "不可比"
+    assert blank_st["distances"] == []
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{blank_st['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": blank_st["evidence_key"],
+            "measures": "核实该生成绩登记情况", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 200, resp.text
+
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import WsStudentNote
+
+    db = SessionLocal()
+    note = db.get(WsStudentNote, resp.json()["id"])
+    assert "范围内无可评估的成绩行" in note.problem
+    assert note.baseline_value["distances"] == []
+    assert note.baseline_value["line"]["line_value"] == 61
+    db.close()
+
+
+def test_legacy_same_name_exams_kept_distinct(client, goal_seed):
+    """legacy 同名异日考试：canonical fact key 保留为独立场次，各按自己
+    日期的版本判定，绝不折叠成一场。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    # 同名异日的无事件事实在自然唯一键下只能分属不同学生（同生同科同考名
+    # 会被 uq_score_fact_natural_key 拒绝）——这正是折叠 bug 的真实场景：
+    # 甲生 3 月考 67、乙生 4 月考 58，若按裸名折叠，甲的 3 月分会被拿到
+    # 4 月日期上判定。
+    chong_a = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B重甲")
+    chong_b = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B重乙")
+    db.add_all([chong_a, chong_b])
+    db.flush()
+    for ident in (chong_a, chong_b):
+        member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=ident.id)
+        member.valid_from = date(2026, 9, 1)
+        db.add(member)
+    db.flush()
+    for ident, day, grade in ((chong_a, "2026-03-15", 67), (chong_b, "2026-04-15", 58)):
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id,
+            exam_name="B4同名考", exam_date=d.fromisoformat(day),
+            class_ref_id=s.t6_id, identity_id=ident.id, subject=SUBJECT,
+            total_type=None, score=80.0, grade_score=grade, source="b4-test",
+        ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed)
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, a_st = _find_student(body, line, "秦B重甲")
+    _, b_st = _find_student(body, line, "秦B重乙")
+    a_pts = [p for p in a_st["distances"] if p["exam_name"] == "B4同名考"]
+    b_pts = [p for p in b_st["distances"] if p["exam_name"] == "B4同名考"]
+    assert len(a_pts) == 1 and len(b_pts) == 1
+    assert a_pts[0]["exam_key"] != b_pts[0]["exam_key"]  # 同名异日不折叠
+    assert a_pts[0]["exam_date"] == "2026-03-15" and a_pts[0]["value"] == 67.0
+    assert a_pts[0]["state"] == "met"
+    assert b_pts[0]["exam_date"] == "2026-04-15" and b_pts[0]["value"] == 58.0
+    assert b_pts[0]["state"] == "critical"
+
+
+def test_interventions_preserve_goal_line_snapshot(client, goal_seed):
+    """编辑目标线跟进并设置目标指标：goal-line-v1 快照不被数值基线覆盖，
+    重复检查依据（source+lineage）保留。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import WsStudentNote
+    from app.diagnosis.interventions import apply_targets
+
+    line = _create_line(client, goal_seed)
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, jia = _group_of(body, goal_seed, "jia", line["lineage_key"])
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{jia['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": jia["evidence_key"],
+            "measures": "跟踪临界带距离", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 200, resp.text
+
+    db = SessionLocal()
+    note = db.get(WsStudentNote, resp.json()["id"])
+    from types import SimpleNamespace
+
+    class _Item(SimpleNamespace):
+        pass
+
+    inputs = [_Item(metric=f"subject_grade:{SUBJECT}", status="open", baseline_value=None,
+                    result_note=None, classroom_evidence=None, evidence_date=None,
+                    outcome_status=None, model_fields_set={"metric", "status"})]
+    from app.core.context import resolve_workspace_context
+    from app.api._queries import build_teaching_params
+    params, _, _ = build_teaching_params(db, goal_seed.ay_id, goal_seed.t6_id, SUBJECT, None)
+    ctx = resolve_workspace_context(db, 1, "teaching", params)
+    apply_targets(db, ctx, note, inputs)
+    db.commit()
+    assert note.baseline_value["source"] == "goal-line-v1"
+    assert note.baseline_value["lineage_key"] == line["lineage_key"]
+    assert note.baseline_value["line"]["line_value"] == 61
+    assert note.targets[0].metric == f"subject_grade:{SUBJECT}"
+    db.close()
+
+
 def test_homeroom_domain_main3_line(client, goal_seed):
     """班主任域：subject=None 的线取主三门总分行，percent_rank 生效。"""
     from datetime import date as d
