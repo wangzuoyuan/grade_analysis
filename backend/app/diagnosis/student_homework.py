@@ -146,6 +146,17 @@ def _homework_events(db, ctx, subject, homework_type):
     return events
 
 
+def _counts_toward_denominator(row):
+    """该收交行是否计入提交率分母（窗口统计与重叠应交批次共用，单一实现）：
+    无行 = 应交快照内默认已交；显式请假、忘带与出勤异常行不计分子分母。"""
+    status = hw._effective_status(row) if row is not None else "submitted"
+    if status == "excused":
+        return False
+    if row is not None and (hw._attendance_of(row.evaluation) or hw._forgot_of(row.evaluation)):
+        return False
+    return True
+
+
 def _window(events, pid, start, end):
     counts = dict(submitted=0, missing=0, eligible=0, excused=0, ignored=0,
                   negative=0, evaluated=0, unknown_batches=0)
@@ -162,11 +173,11 @@ def _window(events, pid, start, end):
             continue
         row = rows.get(pid)
         status = hw._effective_status(row) if row is not None else "submitted"
-        if status == "excused":
-            counts["excused"] += 1
-            continue
-        if row is not None and (hw._attendance_of(row.evaluation) or hw._forgot_of(row.evaluation)):
-            counts["ignored"] += 1
+        if not _counts_toward_denominator(row):
+            if status == "excused":
+                counts["excused"] += 1
+            else:
+                counts["ignored"] += 1
             continue
         days.add(assigned)
         counts["eligible"] += 1
@@ -293,10 +304,11 @@ def _observation(exam, pid, events, previous_day, same_day):
     if reason is None and homework["unknown_batches"] > homework["eligible"]:
         reason = "denominator_unknown_over_half"
     # C2/#15：fixed 口径下理论窗口 [考试日-N, 考试日) 与上一场窗口有交集时，
-    # 实际窗口已从上一场次日截断——如实标注截断与落在重叠区的应交批次
+    # 实际窗口已从上一场次日截断——如实标注截断与落在重叠区的有效应交批次
     # （这些批次不会被重复计入两场提交率；按截断口径只计入上一场或不计入）。
-    # 批次按人按批统计（同日多批不合并；分母未知批次不进任何人的分母，
-    # 不算重叠应交），日期范围单独返回，避免把天数显示成批数。
+    # 批次按人按批统计（同日多批不合并），与 _window 共用 _counts_toward_denominator
+    # 的有效应交口径：请假、忘带与出勤异常行不计入；分母未知批次不进任何人的
+    # 分母，不算重叠应交。日期范围单独返回，避免把天数显示成批数。
     # between_exams 区间口径天然不重叠，恒不标注。
     untruncated_start = (window_day - timedelta(days=exam["window_days"])) if (
         window_day and exam.get("window_mode") != "between_exams") else None
@@ -305,10 +317,12 @@ def _observation(exam, pid, events, previous_day, same_day):
     overlap_batches = 0
     overlap_first = overlap_last = None
     if truncated and previous_day:
-        for assigned, known, expected, _rows in events:
+        for assigned, known, expected, rows in events:
             if not (untruncated_start <= assigned < previous_day):
                 continue
             if not known or pid not in expected:
+                continue
+            if not _counts_toward_denominator(rows.get(pid)):
                 continue
             overlap_batches += 1
             if overlap_first is None or assigned < overlap_first:

@@ -235,14 +235,20 @@ def test_acceptance2_between_exams_never_marks_truncation(client, overlap_world)
 
 @pytest.fixture
 def overlap_mixed_world(v1_seed, db_session):
-    """同日多批 + 部分学生应交 + 分母未知批次的截断场景。
+    """同日多批 + 部分学生应交 + 分母未知批次 + 行状态差异的截断场景。
 
     考试 A=10-07、B=10-21（间隔 14 < 30）：第二场理论窗口 [09-21, 10-21)，
-    重叠区 [09-21, 10-07)。重叠区批次（含同日多批）：
-    - 09-25 两批均 [甲,乙] → 甲乙各 +2
-    - 09-28 两批：[甲,乙] → 各 +1；[甲] → 仅甲
-    - 10-01 两批：[甲] → 仅甲；legacy 空快照 → 分母未知，谁都不算
-    → 甲 overlap_batches=5（09-25～10-01），乙 =3（09-25～09-28）。
+    重叠区 [09-21, 10-07)。重叠区批次（含同日多批与四种行状态）：
+    - 09-25 a1 [甲,乙] 都已交 → 各 +1
+    - 09-25 a2 [甲,乙] 甲请假（excused）、乙已交 → 按天映射甲同日两批
+      （a1/a2）都按请假处理 → 甲 0、乙 +2
+    - 09-28 b1 [甲,乙] 都已交 → 各 +1（「忘带」属 forgot 词，不进按天
+      attendance 传播，b1 不受 b2 影响）；09-28 b2 [甲] 甲已交但注记
+      「忘带」→ 甲 0（不计分子分母）
+    - 10-01 c1 [甲] 甲无行 = 默认已交 → 甲 +1
+    - 10-01 legacy 空快照 → 分母未知，谁都不算
+    - 10-03 c2 [甲,乙] 甲纯缺交（有效应交）、乙已交 → 各 +1
+    → 甲 overlap_batches=3（09-28～10-03），乙 =4（09-25～10-03）。
     截断窗口 [10-08, 10-21) 内 10-11 两批 [甲,乙] → 每人 eligible=2。"""
     import json
     from datetime import timedelta
@@ -266,7 +272,7 @@ def overlap_mixed_world(v1_seed, db_session):
             teaching_class_id=cls.id, identity_id=person.id, valid_from=date(2025, 9, 1)))
     jia, yi = people
 
-    def batch(day, expected, token, legacy=False):
+    def batch(day, expected, token, legacy=False, rows=None):
         obj = wm.HomeworkAssignment(
             data_domain='teaching', academic_year_id=ay.id, class_ref_id=cls.id,
             subject='物理', homework_type='混排练习',
@@ -274,10 +280,16 @@ def overlap_mixed_world(v1_seed, db_session):
             expected_members_json='[]' if legacy else json.dumps(expected))
         db_session.add(obj)
         db_session.flush()
-        if not legacy:
-            for pid in expected:
-                db_session.add(wm.HomeworkSubmission(
-                    assignment_id=obj.id, person_id=pid, submission_status='submitted'))
+        if legacy:
+            entries = []
+        elif rows is not None:
+            entries = rows
+        else:
+            entries = [(pid, 'submitted', None) for pid in expected]
+        for pid, status, evaluation in entries:
+            db_session.add(wm.HomeworkSubmission(
+                assignment_id=obj.id, person_id=pid,
+                submission_status=status, evaluation=evaluation))
         return obj
 
     for exam_day, name in ((date(2025, 10, 7), '混排测评一'), (date(2025, 10, 21), '混排测评二')):
@@ -292,11 +304,14 @@ def overlap_mixed_world(v1_seed, db_session):
                 teaching_exam_id=None))
 
     batch(date(2025, 9, 25), [jia, yi], 'mix-a1')
-    batch(date(2025, 9, 25), [jia, yi], 'mix-a2')
+    batch(date(2025, 9, 25), [jia, yi], 'mix-a2',
+          rows=[(jia, 'excused', None), (yi, 'submitted', None)])
     batch(date(2025, 9, 28), [jia, yi], 'mix-b1')
-    batch(date(2025, 9, 28), [jia], 'mix-b2')
-    batch(date(2025, 10, 1), [jia], 'mix-c1')
+    batch(date(2025, 9, 28), [jia], 'mix-b2', rows=[(jia, 'submitted', '忘带')])
+    batch(date(2025, 10, 1), [jia], 'mix-c1', rows=[])
     batch(date(2025, 10, 1), None, 'mix-legacy', legacy=True)
+    batch(date(2025, 10, 3), [jia, yi], 'mix-c2',
+          rows=[(jia, 'missing', None), (yi, 'submitted', None)])
     batch(date(2025, 10, 11), [jia, yi], 'mix-d1')
     batch(date(2025, 10, 11), [jia, yi], 'mix-d2')
     db_session.commit()
@@ -308,24 +323,32 @@ def overlap_mixed_world(v1_seed, db_session):
 
 
 def test_acceptance2_overlap_counts_per_person_per_batch(client, overlap_mixed_world):
-    """审核 P2：重叠区按人按批统计，同日多批不合并、日期范围单独返回。
+    """审核 P2 两轮意见：重叠区按人按批统计有效应交批次，与 _window 分母
+    同一判断（_counts_toward_denominator）。
 
-    - 甲 5 批（09-25×2、09-28×2、10-01×1；legacy 空快照不算），乙 3 批
-      （10-01 那批乙不在应交名单）→ 两人各自计数与日期范围；
-    - 同日多批（09-25/09-28/10-01 各 2 批）全部按批计入，不按天去重。"""
+    - 甲 3 批（b1 已交、c1 无行默认已交、c2 纯缺交）：a1/a2 因 09-25 请假
+      经按天映射同日两批都按请假排除，b2「忘带」注记排除；legacy 空快照
+      不算；
+    - 乙 4 批（a1/a2/b1/c2 已交）：b2/c1 不在应交名单；
+    - 同日多批（09-25/09-28/10-01 各 2 批）全部按批计入，不按天去重；
+    - 日期范围按各自的有效批次单独返回（甲始于 09-28，乙始于 09-25）。"""
     data = _hw_get(client, overlap_mixed_world, window_days=30, window_mode='fixed')
     second = data['students'][0]['timeline'][1]
     assert second['window_truncated'] is True
-    assert second['overlap_batches'] == 5
-    assert second['overlap_first_date'] == '2025-09-25'
-    assert second['overlap_last_date'] == '2025-10-01'
+    assert second['overlap_batches'] == 3
+    assert second['overlap_first_date'] == '2025-09-28'
+    assert second['overlap_last_date'] == '2025-10-03'
     yi = data['students'][1]['timeline'][1]
     assert yi['window_truncated'] is True
-    assert yi['overlap_batches'] == 3
+    assert yi['overlap_batches'] == 4
     assert yi['overlap_first_date'] == '2025-09-25'
-    assert yi['overlap_last_date'] == '2025-09-28'
-    # 分母仍只含截断窗口内两批（每人 2 份），重叠区批次未重复计入。
-    assert second['homework']['eligible'] == 2
+    assert yi['overlap_last_date'] == '2025-10-03'
+    # 与首场窗口分母同口径：甲首场 eligible=3、excused=2、ignored=1
+    # （a1/a2 请假经按天映射排除、b2 忘带排除、b1/c1/c2 有效）；第二场
+    # 截断窗口只含两批已交，重叠区批次未重复计入。
+    first_hw = data['students'][0]['timeline'][0]['homework']
+    assert (first_hw['eligible'], first_hw['excused'], first_hw['ignored']) == (3, 2, 1)
+    assert (second['homework']['eligible'], second['homework']['excused'], second['homework']['ignored']) == (2, 0, 0)
     assert yi['homework']['eligible'] == 2
 
 
