@@ -137,6 +137,7 @@ test('班级配对对比组件展示同人交集、剔除人数、小样本、�
   assert.match(pairedSrc, /不判无人改善/)
   assert.match(pairedSrc, /onSelectStudent\(String\(s\.person_id\), examB\)/)
   assert.match(homeroomSrc, /resolvePairedStudentJump\(/)
+  assert.match(homeroomSrc, /if \(restore\.exam != null && studentsLoadedExam !== restore\.exam\) return/)
 })
 
 test('配对表点击姓名切换至目标考次并清除不适用的分段筛选（三场考试场景）', () => {

@@ -688,8 +688,9 @@ export function HomeroomScores() {
   const [activeBandFilter, setActiveBandFilter] = useState<ActiveBandFilter | null>(null)
   const [focusedPersonId, setFocusedPersonId] = useState<string | null>(null)
   const studentsScrollElRef = useRef<HTMLDivElement | null>(null)
-  const pendingRestoreRef = useRef<{ scrollY?: number; tableScrollTop?: number; focusedPersonId?: string | null } | null>(null)
+  const pendingRestoreRef = useRef<{ exam?: string | null; scrollY?: number; tableScrollTop?: number; focusedPersonId?: string | null } | null>(null)
   const returnPendingRef = useRef(false)
+  const [studentsLoadedExam, setStudentsLoadedExam] = useState<string | null>(null)
 
   // 考试清单
   const [exams, setExams] = useState<ExamSummary[] | null>(null)
@@ -924,6 +925,7 @@ export function HomeroomScores() {
     const req = ++dataReqRef.current
     setStats(null)
     setStudents(null)
+    setStudentsLoadedExam(null)
     setStudentsCoverage(null)
     setClassAverages(null)
     setDataError(null)
@@ -940,6 +942,7 @@ export function HomeroomScores() {
         if (req !== dataReqRef.current) return
         setStats(s)
         setStudents(st.students ?? [])
+        setStudentsLoadedExam(selectedExam)
         setStudentsCoverage(st.coverage ?? s.coverage ?? null)
         setClassAverages(averages)
         // 无显式 ?tab= 且未手工切页签时：有成绩默认学生，仅官方质量表默认对比
@@ -1156,10 +1159,11 @@ export function HomeroomScores() {
     return sortedStudents.filter((s) => idSet.has(String(s.person_id)))
   }, [sortedStudents, activeBandFilter])
 
-  // 学生明细就绪后恢复返回位置与原行定位
+  // 学生明细就绪后恢复返回位置与原行定位（若绑定了目标考试，必须等该考试明细加载完成后再消费）
   useEffect(() => {
     if (activeTab !== 'students' || students == null || !pendingRestoreRef.current) return
     const restore = pendingRestoreRef.current
+    if (restore.exam != null && studentsLoadedExam !== restore.exam) return
     pendingRestoreRef.current = null
     if (typeof window !== 'undefined' && typeof restore.scrollY === 'number') {
       window.scrollTo({ top: restore.scrollY, behavior: 'auto' })
@@ -1175,7 +1179,7 @@ export function HomeroomScores() {
         row.scrollIntoView({ block: 'nearest' })
       }
     }
-  }, [activeTab, students])
+  }, [activeTab, students, studentsLoadedExam])
 
   const persistHomeroomState = useCallback(
     (overrides?: Partial<{
@@ -2528,7 +2532,7 @@ export function HomeroomScores() {
                       setFocusedPersonId(pid)
                       setActiveTab('students')
                       setTabExplicit(true)
-                      pendingRestoreRef.current = { focusedPersonId: pid }
+                      pendingRestoreRef.current = { exam: jump.nextExam, focusedPersonId: pid }
                       persistHomeroomState({
                         exam: jump.nextExam,
                         tab: 'students',
