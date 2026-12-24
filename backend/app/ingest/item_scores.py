@@ -421,10 +421,31 @@ class _HtmlTableParser(HTMLParser):
             self._buf.append(data)
 
 
+def _decode_html_text(data: bytes) -> str:
+    """Decode an HTML-table export honoring its declared charset, else strict-then-fallback.
+
+    学校系统导出的 HTML .xls 常见 GB2312/GB18030 编码：先按 <meta charset>
+    声明严格解码；无声明时按 utf-8 → gb18030 严格试解——宽松 ignore 会把
+    中文表头/姓名静默毁掉而 ASCII 标签存活，导致编码回退永不触发（#39 复审）。
+    """
+    head = data[:2048].decode("ascii", errors="ignore")
+    m = re.search(r"charset\s*=\s*[\"']?([\w-]+)", head, re.IGNORECASE)
+    if m:
+        try:
+            return data.decode(m.group(1))
+        except (LookupError, UnicodeDecodeError):
+            pass
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    # 声明与常见编码都解不了时的最后兜底：保住结构（可能丢中文）
+    return data.decode("utf-8", errors="ignore")
+
+
 def _parse_html_xls(data: bytes) -> SheetGrid:
-    text = data.decode("utf-8", errors="ignore")
-    if "<table" not in text.lower():
-        text = data.decode("gb18030", errors="ignore")
+    text = _decode_html_text(data)
     if "<table" not in text.lower():
         raise ValueError("Not an HTML table")
     parser = _HtmlTableParser()
@@ -877,19 +898,18 @@ def parse_item_score_sheet(
         # Check if one column in the span is a subtotal of the other score columns
         subtotal_col: Optional[int] = None
         member_cols = list(span_score_cols)
-        # Prefer columns whose bottom header matches subtotal hints or equals top_label
-        candidates = sorted(
-            span_score_cols,
-            key=lambda c: (
-                0
-                if (
-                    any(h in _norm_header(columns[c].header_bottom) for h in _SUBTOTAL_HINTS)
-                    or _norm_header(columns[c].header_bottom) == _norm_header(top_label)
-                )
-                else 1,
-                c,
-            ),
-        )
+        # 只把有表头证据的列当小计候选：bottom header 含小计提示或等于组标签。
+        # 数值验证仅作为这些候选的复核——两个真实子题分值可能恰好相等
+        # （如 8(1)=8(2)、全班同分），无表头证据就按数值猜小计会把子题整列
+        # 静默吞掉；歧义列一律保留为计分项（#39 复审）。
+        candidates = [
+            c
+            for c in sorted(span_score_cols)
+            if (
+                any(h in _norm_header(columns[c].header_bottom) for h in _SUBTOTAL_HINTS)
+                or _norm_header(columns[c].header_bottom) == _norm_header(top_label)
+            )
+        ]
         for cand in candidates:
             others = [c for c in span_score_cols if c != cand]
             if _is_subtotal_verified(raw_data_only, cand, others):

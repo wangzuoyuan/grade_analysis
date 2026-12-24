@@ -311,6 +311,11 @@ def _pending_imports(db, ctx, g):
         if s.get('kind') == 'teaching_platform':
             if s.get('exam_name') == g['exam_name'] and s.get('subject') == ctx.subject and s.get('grade') == g['grade']:
                 result.append(batch)
+        elif s.get('kind') == 'item_score_import':
+            # 小题分预览凭据同样随考试删除一并失效：否则删除考试清掉试卷
+            # 版本后，幸存的 token 仍可确认并重建已删考试的试卷与成绩（#39 复审）
+            if s.get('subject') == ctx.subject and s.get('exam_name') == g['exam_name']:
+                result.append(batch)
         elif s.get('kind') == 'import_preview':
             if ctx.mode == 'homeroom' and not set(s.get('class_ids') or []).intersection(ctx.class_ids):
                 continue

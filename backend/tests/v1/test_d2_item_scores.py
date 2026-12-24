@@ -1,5 +1,5 @@
 """D2 (#18) automated tests: per-paper storage, dynamic XLS/XLSX item-score import,
-reconciliation, reuse across classes, revert/reimport, auth/permissions, and 0025->0026 migration.
+reconciliation, reuse across classes, revert/reimport, auth/permissions, and 0027->0028 migration.
 
 Uses only synthetic data and isolated temporary directories.
 """
@@ -563,15 +563,300 @@ def _class_state(import_id: int) -> tuple[str, int, int]:
         own.close()
 
 
-def _make_reuse_xlsx(score_headers: list[str]) -> bytes:
-    """二班两列小题分文件：单行表头 + 单学生（学号带前导零）。"""
+def _make_reuse_xlsx(score_headers: list[str], student: tuple[str, str] = ("0101", "赵六")) -> bytes:
+    """两列小题分文件：单行表头 + 单学生（学号带前导零），学生可指定。"""
     wb = Workbook()
     ws = wb.active
     ws.append(["学号", "姓名", "总分", *score_headers])
-    ws.append(["0101", "赵六", 7, *[3, 4][: len(score_headers)]])
+    ws.append([student[0], student[1], 7, *[3, 4][: len(score_headers)]])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _preview_reuse_request(client, c_id, ay_id, exam_key, pv_id, content, filename="复用.xlsx"):
+    return client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c_id),
+            "academic_year_id": str(ay_id),
+            "reuse_paper_version_id": str(pv_id),
+        },
+        files={"file": (filename, content, "application/octet-stream")},
+    )
+
+
+def test_reuse_same_class_blocked_when_no_matched_student(client):
+    """#39 复审 P1：同班同卷复用、题目全映射但文件里没有任何可匹配学生
+    （学号全是陌生号）时，确认必须阻断且旧导入逐位不变；换成真学生后
+    同班重导路径仍然成立（旧导入撤销、新导入确认）。"""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, c1_id, c2_id = _seed_teaching_exam(db, ay_name="2027-2028")
+    finally:
+        db.close()
+    exam_key = f"event:{ev_id}"
+
+    # 一班全量导入作为同班要复用的卷
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c1_id),
+            "academic_year_id": str(ay_id),
+            "paper_variant": "A卷",
+        },
+        files={"file": ("一班小题.xlsx", _make_38_item_xlsx(), "application/octet-stream")},
+    )
+    assert resp.status_code == 200, resp.text
+    c_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": resp.json()["token"]})
+    assert c_resp.status_code == 200, c_resp.text
+    pv_id = c_resp.json()["paper_version_id"]
+    imp1_id = c_resp.json()["class_import_id"]
+    base = _class_state(imp1_id)
+    assert base == ("confirmed", 3, 114)
+
+    db = SessionLocal()
+    try:
+        item_163 = (
+            db.query(WsPaperScoringItem)
+            .filter(WsPaperScoringItem.paper_version_id == pv_id, WsPaperScoringItem.source_label == "16(3)")
+            .one()
+        )
+        item_172 = (
+            db.query(WsPaperScoringItem)
+            .filter(WsPaperScoringItem.paper_version_id == pv_id, WsPaperScoringItem.source_label == "17(2)")
+            .one()
+        )
+    finally:
+        db.close()
+
+    # 同班（c1）复用同卷：列能全映射，但学号 9999 是陌生人 → matched_count=0
+    r_prev = _preview_reuse_request(
+        client, c1_id, ay_id, exam_key, pv_id,
+        _make_reuse_xlsx(["16(3)", "17(2)"], student=("9999", "陌生甲")),
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    ri = r_prev.json()
+    assert ri["reuse_info"]["mapped_count"] == 2
+    assert ri["summary"]["matched_count"] == 0
+
+    r_conf = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": ri["token"]})
+    assert r_conf.status_code == 422, r_conf.text
+    assert "可匹配的学生行" in r_conf.json()["detail"]
+    # 旧同班导入逐位不变
+    assert _class_state(imp1_id) == base
+
+    # 换成真学生（0001 张三）后同班重导路径成立：旧导入撤销、新导入确认
+    r_prev2 = _preview_reuse_request(
+        client, c1_id, ay_id, exam_key, pv_id,
+        _make_reuse_xlsx(["16(3)", "17(2)"], student=("0001", "张三")),
+    )
+    assert r_prev2.status_code == 200, r_prev2.text
+    assert r_prev2.json()["summary"]["matched_count"] == 1
+    r_conf2 = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": r_prev2.json()["token"]})
+    assert r_conf2.status_code == 200, r_conf2.text
+    assert _class_state(imp1_id) == ("reverted", 0, 0)
+    new_imp_id = r_conf2.json()["class_import_id"]
+    assert _class_state(new_imp_id) == ("confirmed", 1, 2)
+
+
+def test_duplicate_resolved_identity_rows_held(client):
+    """#39 复审 P2：同一学生的两行（一行有学号、一行只有姓名）都会解析到
+    同一身份，提交前必须全部暂缓，防止同一人成绩被双重聚合。"""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, c1_id, c2_id = _seed_teaching_exam(db, ay_name="2028-2029")
+    finally:
+        db.close()
+    exam_key = f"event:{ev_id}"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["学号", "姓名", "总分", "16(3)", "18"])
+    ws.append(["0001", "张三", 7, 3, 4])
+    ws.append(["", "张三", 7, 2, 1])  # 只有姓名，姓名在班内唯一 → 同一身份
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={"exam_key": exam_key, "teaching_class_id": str(c1_id), "academic_year_id": str(ay_id)},
+        files={"file": ("重名两行.xlsx", buf.getvalue(), "application/octet-stream")},
+    )
+    assert resp.status_code == 200, resp.text
+    students = resp.json()["students"]
+    assert len(students) == 2
+    assert all(s["row_status"] == "held" for s in students), students
+    assert resp.json()["summary"]["held_count"] == 2
+
+    # 确认（新建版本）成功，但两行都以 held 入库，概览的 held_rows 可见
+    c_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": resp.json()["token"]})
+    assert c_resp.status_code == 200, c_resp.text
+    ov_resp = client.get(
+        f"/api/v1/teaching/item-analysis/overview?exam_key={exam_key}&academic_year_id={ay_id}&teaching_class_id={c1_id}"
+    )
+    assert ov_resp.status_code == 200, ov_resp.text
+    assert len(ov_resp.json()["held_rows"]) == 2
+    # 两行 held：已提交统计不含他们的逐题得分
+    first_item = ov_resp.json()["items"][0]
+    assert first_item["valid_count"] == 0
+
+
+def test_roster_empty_before_enrollment_leaves_rows_unmatched(client):
+    """#39 复审 P2：考试日期早于全部成员入班时，名册保持为空，
+    期外学生一律 unmatched，不得回退到历史成员误匹配。"""
+    db = SessionLocal()
+    try:
+        ay_id, _, c1_id, _ = _seed_teaching_exam(db, ay_name="2029-2030")
+        # 新建一场早于入班（valid_from=2025-09-01）的考试：exam_date=2025-08-20
+        ev2 = WorkspaceExamEvent(academic_year_id=ay_id, grade=2, exam_name="入学前摸底")
+        db.add(ev2)
+        db.flush()
+        db.add(
+            ScoreFact(
+                data_domain="teaching",
+                academic_year_id=ay_id,
+                exam_name="入学前摸底",
+                exam_event_id=ev2.id,
+                exam_date=date(2025, 8, 20),
+                class_ref_id=c1_id,
+                identity_id=1,
+                subject="物理",
+                score=70.0,
+            )
+        )
+        db.commit()
+        early_key = f"event:{ev2.id}"
+    finally:
+        db.close()
+
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={"exam_key": early_key, "teaching_class_id": str(c1_id), "academic_year_id": str(ay_id)},
+        files={"file": ("期外.xlsx", _make_reuse_xlsx(["16(3)", "18"]), "application/octet-stream")},
+    )
+    assert resp.status_code == 200, resp.text
+    summary = resp.json()["summary"]
+    assert summary["matched_count"] == 0
+    assert summary["unmatched_count"] == 1
+
+
+def test_parse_group_equal_subquestions_not_treated_as_subtotal():
+    """#39 复审 P1：组内两个真实子题分值恰好相等时，第一列不得因数值吻合
+    被误判为小计——无表头证据的歧义列一律保留为计分项。"""
+    wb = Workbook()
+    ws = wb.active
+    ws.cell(1, 1, "学号")
+    ws.merge_cells(start_row=1, start_column=1, end_row=2, end_column=1)
+    ws.cell(1, 2, "姓名")
+    ws.merge_cells(start_row=1, start_column=2, end_row=2, end_column=2)
+    ws.cell(1, 3, "总分")
+    ws.merge_cells(start_row=1, start_column=3, end_row=2, end_column=3)
+    ws.cell(1, 4, "题组八")
+    ws.merge_cells(start_row=1, start_column=4, end_row=1, end_column=5)
+    ws.cell(2, 4, "8(1)")
+    ws.cell(2, 5, "8(2)")
+    ws.cell(3, 1, "0001")
+    ws.cell(3, 2, "张三")
+    ws.cell(3, 3, 6)
+    ws.cell(3, 4, 3)
+    ws.cell(3, 5, 3)
+    ws.cell(4, 1, "0002")
+    ws.cell(4, 2, "李四")
+    ws.cell(4, 3, 8)
+    ws.cell(4, 4, 4)
+    ws.cell(4, 5, 4)
+
+    parsed = parse_item_score_sheet(_wb_bytes(wb), "等分子题.xlsx")
+
+    assert len(parsed.items) == 2
+    # 组成员列的 source_label 组合了组标签（如「题组八-8(1)」），按叶头判断
+    assert all(
+        any(it.source_label.endswith(leaf) for leaf in ("8(1)", "8(2)"))
+        for it in parsed.items
+    )
+    assert not any(col.col_role == "group_subtotal" for col in parsed.columns)
+    g = parsed.groups[0]
+    assert len(g.member_item_ids) == 2
+    s1 = parsed.students[0]
+    assert s1.computed_total == 6.0
+    assert s1.total_mismatch is False
+
+
+def _wb_bytes(wb) -> bytes:
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_parse_html_xls_gb18030_keeps_chinese():
+    """#39 复审 P2：GB18030 编码的 HTML .xls 不得因 utf-8 宽松解码丢失
+    中文表头与姓名——严格解码回退后身份列与姓名完整保留。"""
+    html = (
+        "<html><head><meta charset=\"gb2312\"></head><body><table>"
+        "<tr><th>学号</th><th>姓名</th><th>总分</th><th>16</th></tr>"
+        "<tr><td>0001</td><td>张三</td><td>7</td><td>4</td></tr>"
+        "</table></body></html>"
+    )
+    parsed = parse_item_score_sheet(html.encode("gb18030"), "gb_exam.xls")
+    assert parsed.file_format == "xls"
+    assert len(parsed.items) == 1
+    s = parsed.students[0]
+    assert s.student_name == "张三"
+    assert s.student_id_text == "0001"
+    assert s.computed_total == 4.0
+
+    # 无 charset 声明的 GB18030 同样可解
+    html2 = (
+        "<html><body><table>"
+        "<tr><th>学号</th><th>姓名</th><th>总分</th><th>16</th></tr>"
+        "<tr><td>0002</td><td>李四</td><td>5</td><td>5</td></tr>"
+        "</table></body></html>"
+    )
+    parsed2 = parse_item_score_sheet(html2.encode("gb18030"), "gb_no_charset.xls")
+    assert parsed2.students[0].student_name == "李四"
+
+
+def test_overview_filters_legacy_versions_by_exam_date(client):
+    """#39 复审 P2：同名异日的 legacy 考试在概览中按考试日期过滤版本，
+    复用下拉不再暴露另一场考试的卷。"""
+    db = SessionLocal()
+    try:
+        ay_id, _, c1_id, _ = _seed_teaching_exam(db, ay_name="2030-2031")
+        for day, label in ((date(2020, 1, 1), "一月卷"), (date(2020, 2, 1), "二月卷")):
+            db.add(
+                WsPaperVersion(
+                    academic_year_id=ay_id,
+                    exam_event_id=None,
+                    exam_name="合成旧测",
+                    exam_date=day,
+                    subject="物理",
+                    paper_variant="main",
+                    version_no=1,
+                    status="confirmed",
+                    source_label=label,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    ov1 = client.get(
+        f"/api/v1/teaching/item-analysis/overview?exam_key=legacy:合成旧测|2020-01-01&academic_year_id={ay_id}&teaching_class_id={c1_id}"
+    )
+    assert ov1.status_code == 200, ov1.text
+    v1 = ov1.json()["paper_versions"]
+    assert len(v1) == 1
+    assert v1[0]["source_label"] == "一月卷"
+
+    # 不带日期的 legacy 键只看 exam_date 为空的版本（本场没有 → 空）
+    ov_none = client.get(
+        f"/api/v1/teaching/item-analysis/overview?exam_key=legacy:合成旧测|&academic_year_id={ay_id}&teaching_class_id={c1_id}"
+    )
+    assert ov_none.status_code == 200, ov_none.text
+    assert ov_none.json()["paper_versions"] == []
 
 
 def test_reuse_confirm_blocked_on_incomplete_mapping_preserves_previous_import(client):
@@ -709,8 +994,8 @@ def test_reuse_confirm_blocked_on_incomplete_mapping_preserves_previous_import(c
     assert state2 == ("confirmed", 1, 2)
 
 
-def test_alembic_0025_to_0026_upgrade_and_downgrade():
-    """Verify old DB at 0025 (B6 head) upgrades cleanly to 0026 and can downgrade/re-upgrade."""
+def test_alembic_0027_to_0028_upgrade_and_downgrade():
+    """Verify old DB at 0027 (#43 head) upgrades cleanly to 0028 and can downgrade/re-upgrade."""
     from app.db.schema import ensure_app_schema
 
     ensure_app_schema()
@@ -718,8 +1003,8 @@ def test_alembic_0025_to_0026_upgrade_and_downgrade():
     cfg = Config(os.path.join(backend_dir, "alembic.ini"))
     cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
 
-    command.downgrade(cfg, "0025")
-    command.upgrade(cfg, "0026")
+    command.downgrade(cfg, "0027")
+    command.upgrade(cfg, "0028")
 
     from sqlalchemy import inspect
 

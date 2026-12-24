@@ -145,4 +145,4 @@ def test_single_head_matches_constant():
     cfg.set_main_option("script_location", str(root / "alembic"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
     assert heads == [ALEMBIC_HEAD], heads
-    assert ALEMBIC_HEAD == "0027"
+    assert ALEMBIC_HEAD == "0028"

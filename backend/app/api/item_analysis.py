@@ -132,13 +132,13 @@ def _load_class_roster_at_date(
     )
     members = q.all()
     if exam_date is not None:
-        active_members = [
+        # 考试时点过滤无条件生效：没有任何覆盖考试日期的成员期时保留空名册，
+        # 让期外学生保持 unmatched，而不是回退到全部历史成员误匹配（#39 复审）
+        members = [
             m for m in members
             if (m.valid_from is None or m.valid_from <= exam_date)
             and (m.valid_to is None or m.valid_to >= exam_date)
         ]
-        if active_members:
-            members = active_members
 
     id_set = {m.identity_id for m in members}
     if not id_set:
@@ -266,6 +266,20 @@ def _match_students(
                 },
             }
         )
+
+    # 同一学生多行都会解析到同一身份（如一行有学号、一行只有姓名且姓名在
+    # 班内唯一）：文件内学号重复检测只看非空学号，覆盖不到这条路径。提交前
+    # 按解析出的 identity_id 二次查重，重复组的全部行暂缓，避免同一人的
+    # 成绩与作答被双重聚合（#39 复审）。
+    resolved_counts: Counter[int] = Counter(
+        r["identity_id"] for r in results if r["identity_id"] is not None
+    )
+    for r in results:
+        if r["identity_id"] is not None and resolved_counts[r["identity_id"]] > 1:
+            r["row_status"] = "held"
+            r["check_notes"].append(
+                "文件内存在多行解析到同一学生，相关行已全部暂缓，请删除重复行后重新预览"
+            )
     return results
 
 
@@ -617,22 +631,37 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
             item_id_to_db_id = {
                 iid: target_by_item_id[reuse_map[iid]] for iid in source_ids
             }
+            # 撤销同班旧导入前的学生可用性校验：题目全映射但文件里没有任何
+            # 可入库的学生行（如学号全是陌生号/名册错位），确认只会清空同班
+            # 旧成绩——零匹配学生时阻断替换（#39 复审 P1）。
+            matched_rows = [
+                s
+                for s in payload["students"]
+                if s["match_status"] == "matched" and s["row_status"] == "committed"
+            ]
+            if not matched_rows:
+                raise InvalidScopeParam(
+                    "复用导入预览中没有任何可匹配的学生行（matched 且未暂缓），"
+                    "已阻止确认：请核对文件中的学号/姓名与班级名册，避免清空同班已有成绩"
+                )
             action_name = "annotation_reused"
         else:
-            existing_ver = (
-                db.query(WsPaperVersion)
-                .filter(
-                    WsPaperVersion.academic_year_id == ctx.academic_year_id,
-                    WsPaperVersion.subject == ctx.subject,
-                    WsPaperVersion.exam_event_id == payload["exam_event_id"],
-                    WsPaperVersion.exam_name == payload["exam_name"],
-                    WsPaperVersion.paper_variant == payload["paper_variant"],
-                )
-                .order_by(WsPaperVersion.version_no.desc())
-                .first()
-            )
-            next_ver = (existing_ver.version_no + 1) if existing_ver else 1
             ex_date = date.fromisoformat(payload["exam_date"]) if payload.get("exam_date") else None
+            ver_q = db.query(WsPaperVersion).filter(
+                WsPaperVersion.academic_year_id == ctx.academic_year_id,
+                WsPaperVersion.subject == ctx.subject,
+                WsPaperVersion.exam_event_id == payload["exam_event_id"],
+                WsPaperVersion.exam_name == payload["exam_name"],
+                WsPaperVersion.paper_variant == payload["paper_variant"],
+            )
+            # 同名 legacy 考试按考试日期区分场次，版本去重不得跨日期归并
+            # （与 overview 的日期过滤一致，#39 复审）
+            if ex_date is not None:
+                ver_q = ver_q.filter(WsPaperVersion.exam_date == ex_date)
+            else:
+                ver_q = ver_q.filter(WsPaperVersion.exam_date.is_(None))
+            existing_ver = ver_q.order_by(WsPaperVersion.version_no.desc()).first()
+            next_ver = (existing_ver.version_no + 1) if existing_ver else 1
             pv = WsPaperVersion(
                 academic_year_id=ctx.academic_year_id,
                 exam_event_id=payload["exam_event_id"],
@@ -816,7 +845,7 @@ def get_item_analysis_overview(
     db: Session = Depends(get_db),
 ):
     ctx = _teaching_ctx(db, academic_year_id, teaching_class_id)
-    event_id, exam_name, _ = _resolve_exam_selector(db, ctx, exam_key)
+    event_id, exam_name, exam_date = _resolve_exam_selector(db, ctx, exam_key)
 
     pv_q = db.query(WsPaperVersion).filter(
         WsPaperVersion.academic_year_id == ctx.academic_year_id,
@@ -825,10 +854,16 @@ def get_item_analysis_overview(
     if event_id is not None:
         pv_q = pv_q.filter(WsPaperVersion.exam_event_id.in_(events.event_ids(db, event_id)))
     else:
+        # legacy 同名考试按日期区分场次（对齐 exam_events.filter_exam 的
+        # 谓词）：不带日期的 legacy 键只看 exam_date 为空的版本（#39 复审）
         pv_q = pv_q.filter(
             WsPaperVersion.exam_event_id.is_(None),
             WsPaperVersion.exam_name == exam_name,
         )
+        if exam_date is not None:
+            pv_q = pv_q.filter(WsPaperVersion.exam_date == exam_date)
+        else:
+            pv_q = pv_q.filter(WsPaperVersion.exam_date.is_(None))
     versions = pv_q.order_by(WsPaperVersion.id.desc()).all()
 
     class_labels = {

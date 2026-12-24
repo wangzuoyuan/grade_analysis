@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, ArrowLeft, CheckCircle2, FileSpreadsheet, RotateCcw, Upload } from 'lucide-react'
 
 import {
@@ -59,16 +59,22 @@ export function TeachingItemAnalysisPanel({
 
   const [overview, setOverview] = useState<ItemOverviewResponse | null>(null)
   const [loadingOverview, setLoadingOverview] = useState(false)
+  const [overviewVersionId, setOverviewVersionId] = useState<string>('')
   const [preview, setPreview] = useState<ItemImportPreviewResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
 
+  // 用户显式切换过教学班后，父组件异步到达的默认班不再覆盖该选择
+  // （多班教师必须能在面板内切换导入/查看班级，#39 复审）
+  const userPickedClassRef = useRef(false)
+
   useEffect(() => {
+    if (userPickedClassRef.current) return
     if (defaultClassId != null) {
       setSelectedClassId(defaultClassId)
-    } else if (classes.length > 0 && selectedClassId == null) {
+    } else if (selectedClassId == null && classes.length > 0) {
       setSelectedClassId(classes[0].id)
     }
   }, [defaultClassId, classes, selectedClassId])
@@ -81,6 +87,7 @@ export function TeachingItemAnalysisPanel({
       examKey,
       academicYearId,
       teachingClassId: selectedClassId,
+      paperVersionId: overviewVersionId ? Number(overviewVersionId) : null,
     })
       .then((res) => {
         if (active) setOverview(res)
@@ -94,7 +101,7 @@ export function TeachingItemAnalysisPanel({
     return () => {
       active = false
     }
-  }, [examKey, academicYearId, selectedClassId, nonce])
+  }, [examKey, academicYearId, selectedClassId, overviewVersionId, nonce])
 
   async function runPreview(nextOverrides?: Record<number, { col_role?: string }>) {
     if (!file || selectedClassId == null) return
@@ -202,7 +209,10 @@ export function TeachingItemAnalysisPanel({
               <select
                 aria-label="小题导入教学班"
                 value={selectedClassId != null ? String(selectedClassId) : ''}
-                onChange={(e) => setSelectedClassId(Number(e.target.value))}
+                onChange={(e) => {
+                  userPickedClassRef.current = true
+                  setSelectedClassId(Number(e.target.value))
+                }}
                 className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
               >
                 {classes.map((c) => (
@@ -218,7 +228,12 @@ export function TeachingItemAnalysisPanel({
               <input
                 aria-label="卷别"
                 value={paperVariant}
-                onChange={(e) => setPaperVariant(e.target.value)}
+                onChange={(e) => {
+                  setPaperVariant(e.target.value)
+                  // 预览凭据绑定生成时的参数：卷别/复用目标变化后旧预览不再
+                  // 代表表单当前状态，必须重新解析预览才能确认（#39 复审）
+                  setPreview(null)
+                }}
                 placeholder="main / A卷 / B卷"
                 className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
               />
@@ -229,7 +244,12 @@ export function TeachingItemAnalysisPanel({
               <select
                 aria-label="复用同卷标注"
                 value={reuseVersionId}
-                onChange={(e) => setReuseVersionId(e.target.value)}
+                onChange={(e) => {
+                  setReuseVersionId(e.target.value)
+                  // 切换复用目标后旧预览仍指向原版本，确认会按原版本落库；
+                  // 清空预览强制重新解析（#39 复审）
+                  setPreview(null)
+                }}
                 className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
               >
                 <option value="">新建试卷版本</option>
@@ -380,7 +400,23 @@ export function TeachingItemAnalysisPanel({
       {/* 已入库概览：实得分与作答分布（无试卷也可用） */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">已导入小题概览（实得分与作答分布）</CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-base">已导入小题概览（实得分与作答分布）</CardTitle>
+            {overview && overview.paper_versions.length > 1 ? (
+              <select
+                aria-label="查看试卷版本"
+                value={overviewVersionId}
+                onChange={(e) => setOverviewVersionId(e.target.value)}
+                className="rounded border border-slate-200 bg-white pl-2 py-1 text-xs"
+              >
+                {overview.paper_versions.map((v) => (
+                  <option key={v.id} value={String(v.id)}>
+                    {v.paper_variant} · v{String(v.version_no)}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </div>
           <CardDescription>
             {loadingOverview
               ? '正在加载…'
