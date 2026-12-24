@@ -49,8 +49,9 @@ import {
   type TeachingStudentsResponse,
 } from '@/lib/api-v1'
 import {
-  buildGoalChartData,
+  buildStudentGoalChartData,
   formatTrendTooltipEntry,
+  isIsolatedGoalPoint,
 } from '@/lib/goal-chart'
 import {
   buildScopePreferenceKey,
@@ -641,14 +642,16 @@ export default function StudentPage() {
   // 按每个历史版本的 metric 匹配当前纵轴，只在当前选中且可评估场次放线值，
   // 其余行 null（connectNulls=false → 各段横线按各自版本绘制，绝不把尚未生效/
   // 已换线/不同指标的配置画到错误的纵轴或未选中的考次上）。
-  const goalChartData = useMemo(() => {
-    const activeSeries = selectedMetricSeries ?? metricSeries
-    return buildGoalChartData(
-      activeSeries?.chartRows,
-      goalOverlay.lines,
-      activeMetricOption?.metric,
-    )
-  }, [selectedMetricSeries, metricSeries, goalOverlay.lines, activeMetricOption?.metric])
+  const goalChartData = useMemo(
+    () =>
+      buildStudentGoalChartData({
+        selectedSeries: selectedMetricSeries,
+        fallbackSeries: metricSeries,
+        lines: goalOverlay.lines,
+        axisMetric: activeMetricOption?.metric,
+      }),
+    [selectedMetricSeries, metricSeries, goalOverlay.lines, activeMetricOption?.metric],
+  )
 
   if (mode === 'homeroom') {
     return (
@@ -1027,7 +1030,36 @@ export default function StudentPage() {
                               stroke="#d97706"
                               strokeWidth={1.5}
                               strokeDasharray="6 4"
-                              dot={false}
+                              dot={(dotProps) => {
+                                const { cx, cy, index, value, key } = dotProps as {
+                                  cx?: number
+                                  cy?: number
+                                  index?: number
+                                  value?: unknown
+                                  key?: string | number
+                                }
+                                if (
+                                  typeof cx !== 'number' ||
+                                  typeof cy !== 'number' ||
+                                  typeof index !== 'number' ||
+                                  value == null ||
+                                  !isIsolatedGoalPoint(goalChartData.rows, index, col.key)
+                                ) {
+                                  return <g key={key} />
+                                }
+                                return (
+                                  <line
+                                    key={key}
+                                    x1={cx - 10}
+                                    x2={cx + 10}
+                                    y1={cy}
+                                    y2={cy}
+                                    stroke="#d97706"
+                                    strokeWidth={2}
+                                    data-goal-isolated-marker={col.key}
+                                  />
+                                )
+                              }}
                               isAnimationActive={false}
                             />
                           ))}

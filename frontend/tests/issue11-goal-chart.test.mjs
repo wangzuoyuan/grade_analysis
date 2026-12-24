@@ -1,12 +1,14 @@
 /**
  * Issue #11 [B4] 回归测试：学生档案趋势图目标线叠加与考试选择/跨指标版本隔离。
  *
- * 覆盖 PR #36 第三轮复审两项 P1：
- * 1. 无目标及启用目标下自选两场非相邻考试，趋势图横轴严格跟随 selectedMetricSeries
- *    （与多场矩阵一致，不回退全量 5 场），保留所选学科、考次和去重标签；
+ * 覆盖 PR #36 第三/四轮复审要点：
+ * 1. 无目标及启用目标下自选两场非相邻考试，通过 buildStudentGoalChartData 严格选取
+ *    selectedMetricSeries（不回退全量 5 场 fallbackSeries），保留所选学科、考次和去重标签；
  * 2. 换指标（v1 等级分 61 -> v2 年级前 20%）在等级分轴与百分比轴来回切换时，
  *    按 history 各版本 metric 匹配当前轴，只画该版本适用的选中考次，按该版单位/线值
- *    生成名称；Tooltip 格式化区分成绩曲线与目标线名称。
+ *    生成名称；Tooltip 格式化区分成绩曲线与目标线名称；
+ * 3. 跨版本自选两场形成孤立目标点（[61, null] 与 [null, 20]）时，Recharts 实际 SVG
+ *    渲染可见短横线标记（data-goal-isolated-marker），而相邻连续点不重复画孤立标记。
  */
 
 import assert from 'node:assert/strict'
@@ -15,6 +17,9 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { LineChart, Line, XAxis, YAxis } from 'recharts'
 import ts from 'typescript'
 
 const nativeRequire = createRequire(import.meta.url)
@@ -68,8 +73,10 @@ function loadTsModule(relPath) {
 
 const {
   buildGoalChartData,
+  buildStudentGoalChartData,
   formatTrendTooltipEntry,
   goalMetricMatchesAxis,
+  isIsolatedGoalPoint,
 } = loadTsModule('lib/goal-chart')
 
 const {
@@ -142,7 +149,7 @@ function makeSwitchedMetricLine() {
   }
 }
 
-test('无目标时自选两场非相邻考试：横轴严格与 selectedMetricSeries 一致并保留去重标签', () => {
+test('无目标时自选两场非相邻考试：buildStudentGoalChartData 严格采用 selectedSeries 而非全量 5 场', () => {
   const options = buildTeachingStudentMetricOptions(FIVE_EXAMS, {
     grade: 2,
     subject: '物理',
@@ -150,6 +157,13 @@ test('无目标时自选两场非相邻考试：横轴严格与 selectedMetricSe
   const gradeOption = options.find((o) => o.metric === 'grade_score')
   assert.ok(gradeOption, 'should have grade_score option')
 
+  const fullSeries = buildTeachingStudentSeries(FIVE_EXAMS, gradeOption, {
+    academicYearId: 1,
+    grade: 2,
+    subject: '物理',
+    referenceGroup: '年级',
+    populationLabel: '年级全体',
+  })
   // 从 5 场中自选两场非相邻同名考试（3月月考、5月月考）
   const selectedTwo = [FIVE_EXAMS[0], FIVE_EXAMS[2]]
   const selectedSeries = buildTeachingStudentSeries(selectedTwo, gradeOption, {
@@ -160,7 +174,13 @@ test('无目标时自选两场非相邻考试：横轴严格与 selectedMetricSe
     populationLabel: '年级全体',
   })
 
-  const result = buildGoalChartData(selectedSeries.chartRows, [], gradeOption.metric)
+  const result = buildStudentGoalChartData({
+    selectedSeries,
+    fallbackSeries: fullSeries,
+    lines: [],
+    axisMetric: gradeOption.metric,
+  })
+  assert.equal(fullSeries.chartRows.length, 5)
   assert.equal(result.rows.length, 2, 'rows must stay at 2 selected exams, not all 5')
   assert.deepEqual(
     result.rows.map((r) => r.examKey),
@@ -179,6 +199,13 @@ test('启用目标下自选两场非相邻考试：横轴与矩阵一致，且�
   const gradeOption = options.find((o) => o.metric === 'grade_score')
   assert.ok(gradeOption)
 
+  const fullSeries = buildTeachingStudentSeries(FIVE_EXAMS, gradeOption, {
+    academicYearId: 1,
+    grade: 2,
+    subject: '物理',
+    referenceGroup: '年级',
+    populationLabel: '年级全体',
+  })
   // 自选第 2 场（v1 等级分）和第 5 场（v2 百分比）
   const selectedTwo = [FIVE_EXAMS[1], FIVE_EXAMS[4]]
   const selectedSeries = buildTeachingStudentSeries(selectedTwo, gradeOption, {
@@ -190,7 +217,12 @@ test('启用目标下自选两场非相邻考试：横轴与矩阵一致，且�
   })
 
   const line = makeSwitchedMetricLine()
-  const result = buildGoalChartData(selectedSeries.chartRows, [line], gradeOption.metric)
+  const result = buildStudentGoalChartData({
+    selectedSeries,
+    fallbackSeries: fullSeries,
+    lines: [line],
+    axisMetric: gradeOption.metric,
+  })
 
   assert.equal(result.rows.length, 2)
   assert.deepEqual(
@@ -208,7 +240,7 @@ test('启用目标下自选两场非相邻考试：横轴与矩阵一致，且�
 test('换指标（等级分 61 -> 年级前 20%）在等级分轴与百分比轴来回切换不串轴', () => {
   const line = makeSwitchedMetricLine()
   const baseRows = FIVE_EXAMS.map((e) => ({
-    exam: e.exam,
+    exam: e.examName,
     examKey: e.examKey,
     seg_0: e.gradeScore,
   }))
@@ -224,7 +256,6 @@ test('换指标（等级分 61 -> 年级前 20%）在等级分轴与百分比轴
     pctResult.rows.map((r) => r[pctKey]),
     [null, null, null, 20, 20],
   )
-  // 确认没有任何列包含 61
   for (const row of pctResult.rows) {
     for (const s of pctResult.series) {
       assert.notEqual(row[s.key], 61)
@@ -248,6 +279,90 @@ test('换指标（等级分 61 -> 年级前 20%）在等级分轴与百分比轴
   assert.deepEqual(rawResult.series, [])
   assert.equal(goalMetricMatchesAxis('percent_rank', 'grade_percentile'), true)
   assert.equal(goalMetricMatchesAxis('grade_score', 'grade_percentile'), false)
+})
+
+test('跨版本自选两场产生孤立目标点时，两条轴在 Recharts SVG 中均渲染可见短横线标记', () => {
+  const line = makeSwitchedMetricLine()
+  const twoRows = [FIVE_EXAMS[1], FIVE_EXAMS[4]].map((e) => ({
+    exam: e.examName,
+    examKey: e.examKey,
+    seg_0: e.gradeScore,
+  }))
+
+  function renderGoalChartSvg(chartData, yDomain, reversed = false) {
+    return renderToStaticMarkup(
+      React.createElement(
+        LineChart,
+        { width: 700, height: 280, data: chartData.rows },
+        React.createElement(XAxis, { dataKey: 'exam' }),
+        React.createElement(YAxis, { domain: yDomain, reversed }),
+        ...chartData.series.map((col) =>
+          React.createElement(Line, {
+            key: col.key,
+            type: 'monotone',
+            dataKey: col.key,
+            name: col.label,
+            connectNulls: false,
+            stroke: '#d97706',
+            strokeWidth: 1.5,
+            strokeDasharray: '6 4',
+            isAnimationActive: false,
+            dot: (dotProps) => {
+              const { cx, cy, index, value, key } = dotProps
+              if (
+                typeof cx !== 'number' ||
+                typeof cy !== 'number' ||
+                typeof index !== 'number' ||
+                value == null ||
+                !isIsolatedGoalPoint(chartData.rows, index, col.key)
+              ) {
+                return React.createElement('g', { key })
+              }
+              return React.createElement('line', {
+                key,
+                x1: cx - 10,
+                x2: cx + 10,
+                y1: cy,
+                y2: cy,
+                stroke: '#d97706',
+                strokeWidth: 2,
+                'data-goal-isolated-marker': col.key,
+              })
+            },
+          }),
+        ),
+      ),
+    )
+  }
+
+  // 等级分轴：[61, null] -> 第 0 点孤立，应渲染可见短横线
+  const gradeData = buildGoalChartData(twoRows, [line], 'grade_score')
+  const gradeKey = gradeData.series[0].key
+  assert.equal(isIsolatedGoalPoint(gradeData.rows, 0, gradeKey), true)
+  assert.equal(isIsolatedGoalPoint(gradeData.rows, 1, gradeKey), false)
+  const gradeSvg = renderGoalChartSvg(gradeData, [40, 70], false)
+  assert.match(gradeSvg, new RegExp(`<line[^>]*data-goal-isolated-marker="${gradeKey}"`))
+
+  // 百分比轴：[null, 20] -> 第 1 点孤立，应渲染可见短横线
+  const pctData = buildGoalChartData(twoRows, [line], 'grade_percentile')
+  const pctKey = pctData.series[0].key
+  assert.equal(isIsolatedGoalPoint(pctData.rows, 0, pctKey), false)
+  assert.equal(isIsolatedGoalPoint(pctData.rows, 1, pctKey), true)
+  const pctSvg = renderGoalChartSvg(pctData, [0, 100], true)
+  assert.match(pctSvg, new RegExp(`<line[^>]*data-goal-isolated-marker="${pctKey}"`))
+
+  // 连续两点（[61, 61]）不应渲染孤立标记，由折线本身绘制
+  const adjacentRows = [FIVE_EXAMS[0], FIVE_EXAMS[1]].map((e) => ({
+    exam: e.examName,
+    examKey: e.examKey,
+    seg_0: e.gradeScore,
+  }))
+  const adjacentData = buildGoalChartData(adjacentRows, [line], 'grade_score')
+  const adjKey = adjacentData.series[0].key
+  assert.equal(isIsolatedGoalPoint(adjacentData.rows, 0, adjKey), false)
+  assert.equal(isIsolatedGoalPoint(adjacentData.rows, 1, adjKey), false)
+  const adjacentSvg = renderGoalChartSvg(adjacentData, [40, 70], false)
+  assert.doesNotMatch(adjacentSvg, /data-goal-isolated-marker=/)
 })
 
 test('Tooltip 悬停格式化区分成绩曲线与目标线系列名', () => {
@@ -276,11 +391,15 @@ test('Tooltip 悬停格式化区分成绩曲线与目标线系列名', () => {
   assert.equal(pctGoalEntry[1], '目标线 v2 物理年级前20%')
 })
 
-test('student/[id]/page.tsx 接线契约：统一使用 selectedMetricSeries ?? metricSeries 与 formatTrendTooltipEntry', () => {
+test('student/[id]/page.tsx 接线契约：精确传递 selectedMetricSeries 与孤立点渲染', () => {
   const pageSrc = readFileSync(
     path.join(srcRoot, 'app/student/[id]/page.tsx'),
     'utf8',
   )
-  assert.match(pageSrc, /const activeSeries = selectedMetricSeries \?\? metricSeries\s+return buildGoalChartData\(/)
+  assert.match(
+    pageSrc,
+    /buildStudentGoalChartData\(\{\s*selectedSeries:\s*selectedMetricSeries,\s*fallbackSeries:\s*metricSeries,\s*lines:\s*goalOverlay\.lines,\s*axisMetric:\s*activeMetricOption\?\.metric,?\s*\}\)/,
+  )
+  assert.match(pageSrc, /isIsolatedGoalPoint\(goalChartData\.rows,\s*index,\s*col\.key\)/)
   assert.match(pageSrc, /formatter=\{\(value, name\) =>\s+formatTrendTooltipEntry\(/)
 })

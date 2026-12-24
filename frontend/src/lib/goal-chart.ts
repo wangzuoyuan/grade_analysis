@@ -116,6 +116,38 @@ export function buildGoalChartData<TRow extends Record<string, unknown>>(
 }
 
 /**
+ * 判断某个目标线点位是否为「孤立点」（当前场次有值，且左右相邻场次该版本均无值）。
+ * Recharts 在 connectNulls=false 且 dot=false 时，孤立点仅输出 `Mx,yZ` 无可见线段，
+ * 需要单独绘制短横线/圆点提示，同时保留跨缺口断线语义。
+ */
+export function isIsolatedGoalPoint(
+  rows: readonly Record<string, unknown>[],
+  index: number,
+  seriesKey: string,
+): boolean {
+  if (index < 0 || index >= rows.length) return false
+  const cur = rows[index]?.[seriesKey]
+  if (cur == null) return false
+  const prev = index > 0 ? rows[index - 1]?.[seriesKey] : null
+  const next = index < rows.length - 1 ? rows[index + 1]?.[seriesKey] : null
+  return prev == null && next == null
+}
+
+/**
+ * 统一选取趋势图底表（优先使用联动筛选后的 selectedSeries，缺省回退全量 fallbackSeries）
+ * 并叠加分段目标线。
+ */
+export function buildStudentGoalChartData<TRow extends Record<string, unknown>>(params: {
+  selectedSeries: { chartRows: readonly TRow[] } | null | undefined
+  fallbackSeries: { chartRows: readonly TRow[] } | null | undefined
+  lines: readonly GoalStudentLine[]
+  axisMetric: string | null | undefined
+}): GoalChartDataResult<TRow> {
+  const activeSeries = params.selectedSeries ?? params.fallbackSeries
+  return buildGoalChartData(activeSeries?.chartRows, params.lines, params.axisMetric)
+}
+
+/**
  * 趋势图 Tooltip 格式化：区分成绩曲线与目标线系列名，避免两者都显示成绩指标名。
  */
 export function formatTrendTooltipEntry(
