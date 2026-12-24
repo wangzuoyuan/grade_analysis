@@ -62,7 +62,7 @@ export function PairedComparePanel({
   subjects: string[]
   totalTypes: string[]
   scoreBasis: ScoreBasisMode
-  onSelectStudent?: (personId: string) => void
+  onSelectStudent?: (personId: string, targetExamKey?: string | null) => void
 }) {
   const metricOptions = useMemo<PairedMetricOption[]>(() => {
     const opts: PairedMetricOption[] = []
@@ -359,7 +359,7 @@ export function PairedComparePanel({
                               <button
                                 type="button"
                                 className="text-brand-700 underline decoration-brand-200 underline-offset-4 hover:text-brand-900"
-                                onClick={() => onSelectStudent(String(s.person_id))}
+                                onClick={() => onSelectStudent(String(s.person_id), examB)}
                               >
                                 {s.name ?? '（未命名）'}
                               </button>

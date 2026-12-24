@@ -135,6 +135,43 @@ test('班级配对对比组件展示同人交集、剔除人数、小样本、�
   assert.match(pairedSrc, /分组中位变化/)
   assert.match(pairedSrc, /组内换位单列/)
   assert.match(pairedSrc, /不判无人改善/)
+  assert.match(pairedSrc, /onSelectStudent\(String\(s\.person_id\), examB\)/)
+  assert.match(homeroomSrc, /resolvePairedStudentJump\(/)
+})
+
+test('配对表点击姓名切换至目标考次并清除不适用的分段筛选（三场考试场景）', () => {
+  // 场景 1：顶栏在「期末」，配对区选「月考 → 期中」，即使无分段筛选也必须切换到「期中」
+  const jumpDifferentExam = nav.resolvePairedStudentJump({
+    personId: '10',
+    targetExamKey: 'event:midterm',
+    currentExam: 'event:final',
+    activeBandFilter: null,
+  })
+  assert.equal(jumpDifferentExam.nextExam, 'event:midterm')
+  assert.equal(jumpDifferentExam.examChanged, true)
+  assert.equal(jumpDifferentExam.nextFilter, null)
+
+  // 场景 2：同考次但原分段筛选不包含目标学生 -> 清空原分段筛选
+  const jumpExcludedByFilter = nav.resolvePairedStudentJump({
+    personId: '10',
+    targetExamKey: 'event:midterm',
+    currentExam: 'event:midterm',
+    activeBandFilter: { label: '高分段', personIds: ['1', '2'], sourceTab: 'distribution' },
+  })
+  assert.equal(jumpExcludedByFilter.examChanged, false)
+  assert.equal(jumpExcludedByFilter.filterCleared, true)
+  assert.equal(jumpExcludedByFilter.nextFilter, null)
+
+  // 场景 3：切到不同考次且存在旧分段筛选（即使含相同 personId） -> 必须清空旧考次筛选
+  const jumpCrossExamWithFilter = nav.resolvePairedStudentJump({
+    personId: '10',
+    targetExamKey: 'event:midterm',
+    currentExam: 'event:final',
+    activeBandFilter: { label: '期末高分段', personIds: ['10'], sourceTab: 'distribution' },
+  })
+  assert.equal(jumpCrossExamWithFilter.examChanged, true)
+  assert.equal(jumpCrossExamWithFilter.filterCleared, true)
+  assert.equal(jumpCrossExamWithFilter.nextFilter, null)
 })
 
 test('作用域切换清理旧筛选且带 ?tab= 深链返回时恢复与历史记录绑定', () => {

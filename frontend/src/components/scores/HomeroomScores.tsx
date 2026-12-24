@@ -111,6 +111,7 @@ import {
   rangePresetsForKind,
   resolveDefaultHomeroomTab,
   resolveLegacyHomeroomTab,
+  resolvePairedStudentJump,
   saveScoresState,
   type ActiveBandFilter,
   type DistributionSection,
@@ -2511,11 +2512,29 @@ export function HomeroomScores() {
                     subjects={subjectCols}
                     totalTypes={totalCols}
                     scoreBasis={scoreBasis}
-                    onSelectStudent={(pid) => {
+                    onSelectStudent={(pid, targetExamKey) => {
+                      const jump = resolvePairedStudentJump({
+                        personId: pid,
+                        targetExamKey,
+                        currentExam: selectedExam,
+                        activeBandFilter,
+                      })
+                      if (jump.examChanged) {
+                        setSelectedExam(jump.nextExam)
+                      }
+                      if (jump.filterCleared) {
+                        setActiveBandFilter(null)
+                      }
                       setFocusedPersonId(pid)
                       setActiveTab('students')
                       setTabExplicit(true)
-                      persistHomeroomState({ tab: 'students', focusedPersonId: pid })
+                      pendingRestoreRef.current = { focusedPersonId: pid }
+                      persistHomeroomState({
+                        exam: jump.nextExam,
+                        tab: 'students',
+                        activeBandFilter: jump.nextFilter,
+                        focusedPersonId: pid,
+                      })
                     }}
                   />
                 </TabsContent>

@@ -224,3 +224,36 @@ export function formatScoreBandLabel(
   }
   return `[${edge(low)}, ${edge(high)})`
 }
+
+/** 从配对对比表点击学生跳转「学生」明细页时的状态决策：
+ *  1) 始终切换到配对对比的目标场（examB），避免顶栏停留在其他场次找不到人；
+ *  2) 若目标场发生变化，或原分段筛选不包含该学生，清空旧分段筛选以免隐藏目标学生。 */
+export function resolvePairedStudentJump({
+  personId,
+  targetExamKey,
+  currentExam,
+  activeBandFilter,
+}: {
+  personId: string
+  targetExamKey?: string | null
+  currentExam: string | null
+  activeBandFilter: ActiveBandFilter | null
+}): {
+  nextExam: string | null
+  nextFilter: ActiveBandFilter | null
+  examChanged: boolean
+  filterCleared: boolean
+} {
+  const nextExam =
+    targetExamKey && targetExamKey.length > 0 ? targetExamKey : currentExam
+  const examChanged = nextExam !== currentExam
+  const excludesPerson =
+    activeBandFilter != null && !activeBandFilter.personIds.includes(personId)
+  const filterCleared = activeBandFilter != null && (examChanged || excludesPerson)
+  return {
+    nextExam,
+    nextFilter: filterCleared ? null : activeBandFilter,
+    examChanged,
+    filterCleared,
+  }
+}
