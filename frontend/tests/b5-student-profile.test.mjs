@@ -9,7 +9,10 @@ const compile = (source) => ts.transpileModule(source, {
 }).outputText
 const asModule = (source) => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')
 const followUp = asModule(compile(read('lib/follow-up-sync.ts')))
-const { isTeachingStudentProfilePath, profileScope, readStudentReportAnchor, setTeachingProfileClass, studentProfileHref, studentReportHref } = await import(asModule(
+const {
+  isTeachingStudentProfilePath, profileScope, readStudentReportAnchor, setTeachingProfileClass,
+  stageParentPreview, studentProfileHref, studentReportHref, takeParentPreview, teachingProfileTermFilter,
+} = await import(asModule(
   compile(read('lib/student-profile.ts')).replace("'@/lib/follow-up-sync'", JSON.stringify(followUp)),
 ))
 const { fetchParentStudentReport, fetchTeacherStudentReport, fetchStudentProfileAttention } = await import(
@@ -57,6 +60,34 @@ for (const [mode, scope] of [
     assert.equal(back.href, profile.href)
   })
 }
+
+test('B5 档案主报告入口只在同一预览地址交接一次历史考次', () => {
+  const anchor = { examName: 'event:7', sourceExamKey: 'event:7' }
+  for (const mode of ['homeroom', 'teaching']) {
+    const href = studentReportHref(mode, 23, { academic_year_id: 9 }, 'parent', anchor)
+    stageParentPreview(href, anchor)
+    const entry = takeParentPreview(href)
+    assert.deepEqual(entry, { href, anchor })
+    assert.equal(takeParentPreview(href), undefined)
+    assert.match(studentReportHref(mode, 23, { academic_year_id: 9 }, 'teacher', entry.anchor), /exam_name=event%3A7/)
+    assert.match(studentProfileHref(mode, 23, { academic_year_id: 9 }, entry.anchor.sourceExamKey), /exam_key=event%3A7/)
+    stageParentPreview(href, anchor)
+    assert.equal(takeParentPreview(studentReportHref(mode, 24, { academic_year_id: 9 })), undefined)
+    assert.equal(takeParentPreview(href), undefined)
+  }
+})
+
+test('B5 教学档案跨学年深链选择或清除学期时使用当前学年和班级范围', () => {
+  const saved = { academic_year_id: 1, term_id: 2, teaching_class_id: 4 }
+  const search = new URLSearchParams('academic_year_id=9')
+  const current = profileScope('teaching', saved, search)
+  const selected = teachingProfileTermFilter(current, 7)
+  assert.deepEqual(selected, { academic_year_id: 9, teaching_class_id: 'all', term_id: 7 })
+  assert.equal(profileScope('teaching', { academic_year_id: selected.academic_year_id, term_id: selected.term_id }, search).term_id, 7)
+  assert.deepEqual(teachingProfileTermFilter({ ...current, teaching_class_id: 5 }, undefined), {
+    academic_year_id: 9, teaching_class_id: 5, term_id: undefined,
+  })
+})
 
 test('B5 来源考次与教师报告考次可以分别往返', () => {
   const scope = { academic_year_id: 9, class_id: 3 }

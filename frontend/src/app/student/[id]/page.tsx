@@ -82,7 +82,7 @@ import {
 } from '@/lib/multi-exam-comparison'
 import { ProfileActions, ProfileAttention, ProfilePresentation, ProfileSection, RecentProfileExams } from '@/components/students/StudentProfileOverview'
 import { parsePositiveInt } from '@/lib/follow-up-sync'
-import { profileScope } from '@/lib/student-profile'
+import { profileScope, teachingProfileTermFilter } from '@/lib/student-profile'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -363,24 +363,18 @@ export default function StudentPage() {
   const handleSelectTerm = useCallback(
     (term: TermWindow | null) => {
       const url = new URL(window.location.href)
-      if (url.searchParams.has('term_id')) {
+      const hadUrlTerm = url.searchParams.has('term_id')
+      if (hadUrlTerm) {
         url.searchParams.delete('term_id')
         window.history.replaceState(null, '', url)
       }
-      if (term == null) {
-        setLocalTermId(null)
-        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
-        return
-      }
-      if (term.is_shared_term && typeof term.id === 'number') {
-        setLocalTermId(null)
-        setFilter({ term_id: term.id })
-      } else {
-        setLocalTermId(String(term.id))
-        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+      const termId = term?.is_shared_term && typeof term.id === 'number' ? term.id : undefined
+      setLocalTermId(term && !term.is_shared_term ? String(term.id) : null)
+      if (termId !== scopeQ.term_id || hadUrlTerm) {
+        setFilter(teachingProfileTermFilter(scopeQ, termId))
       }
     },
-    [filter.term_id, setFilter],
+    [scopeQ, setFilter],
   )
   const teachingClassId =
     typeof scopeQ.teaching_class_id === 'number'
@@ -746,7 +740,10 @@ export default function StudentPage() {
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           查找学生
         </Link>
-        {personId != null && <ProfileActions mode="teaching" personId={personId} scope={scopeQ} onPresent={() => setPresenting(true)} />}
+        {personId != null && (
+          <ProfileActions mode="teaching" personId={personId} scope={scopeQ}
+            exams={multiExamRecords} examKey={attentionExam} onPresent={() => setPresenting(true)} />
+        )}
       </div>
 
       {/* 学生卡 */}

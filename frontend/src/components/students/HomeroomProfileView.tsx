@@ -799,7 +799,8 @@ export function HomeroomProfileView() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {report && selectedPersonId && (
-            <ProfileActions mode="homeroom" personId={selectedPersonId} scope={scopeQ} onPresent={() => setPresenting(true)} />
+            <ProfileActions mode="homeroom" personId={selectedPersonId} scope={scopeQ}
+              exams={multiExamRecords} examKey={attentionExam} onPresent={() => setPresenting(true)} />
           )}
           <Button variant="outline" size="sm" asChild>
             <Link href="/homeroom/students">

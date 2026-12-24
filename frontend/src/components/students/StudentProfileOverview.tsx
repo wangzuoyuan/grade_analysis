@@ -13,7 +13,7 @@ import {
 import { CANONICAL_SUBJECT_ORDER } from '@/lib/comparable-series'
 import { buildMultiExamMatrix, type MultiExamRecord } from '@/lib/multi-exam-comparison'
 import { subscribeFollowUpChanged } from '@/lib/follow-up-sync'
-import { studentReportHref } from '@/lib/student-profile'
+import { stageParentPreview, studentReportHref } from '@/lib/student-profile'
 import { formatScore } from '@/components/scores/shared'
 import { Button } from '@/components/ui/button'
 
@@ -23,13 +23,28 @@ type ProfileScope = {
   scope: NoteScopeQuery
 }
 
-export function ProfileActions({ mode, personId, scope, onPresent }: ProfileScope & {
+function reportAnchorForExam(exams: MultiExamRecord[], examKey?: string | null) {
+  if (!examKey) return undefined
+  return {
+    examName: exams.some((exam) => exam.exam_key === examKey) ? examKey : null,
+    sourceExamKey: examKey,
+  }
+}
+
+export function ProfileActions({ mode, personId, scope, onPresent, exams, examKey }: ProfileScope & {
   onPresent: () => void
+  exams: MultiExamRecord[]
+  examKey?: string
 }) {
+  const href = studentReportHref(mode, personId, scope)
+  const anchor = reportAnchorForExam(exams, examKey)
   return (
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" asChild>
-        <Link href={studentReportHref(mode, personId, scope)}>
+        <Link href={href} onClick={(event) => {
+          if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+          stageParentPreview(href, anchor)
+        }}>
           <FileText aria-hidden="true" className="h-4 w-4" />
           报告与打印
         </Link>
@@ -83,7 +98,7 @@ export function ProfileAttention({ mode, personId, scope, exams, examKey }: Prof
     return () => controller.abort()
   }, [mode, personId, scope, examKey, retry])
 
-  const evidenceExam = exams.find((exam) => exam.exam_key === result?.anchor_exam?.exam_key)
+  const evidenceAnchor = reportAnchorForExam(exams, result?.anchor_exam?.exam_key)
   const sourceSection = {
     score_decline: 'profile-scores',
     teaching_learning: 'profile-scores',
@@ -138,10 +153,7 @@ export function ProfileAttention({ mode, personId, scope, exams, examKey }: Prof
                 })}
               </ul>
               <Link className="mt-2 inline-block font-medium text-brand-700 underline"
-                href={studentReportHref(mode, personId, scope, 'teacher', {
-                  examName: evidenceExam?.exam_key ?? null,
-                  sourceExamKey: result.anchor_exam?.exam_key ?? null,
-                })}>
+                href={studentReportHref(mode, personId, scope, 'teacher', evidenceAnchor)}>
                 查看教师报告与证据
               </Link>
             </details>

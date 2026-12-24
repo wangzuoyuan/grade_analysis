@@ -32,6 +32,14 @@ export function profileScope(
   }
 }
 
+export function teachingProfileTermFilter(scope: NoteScopeQuery, termId?: number) {
+  return {
+    academic_year_id: scope.academic_year_id,
+    teaching_class_id: scope.teaching_class_id ?? ('all' as const),
+    term_id: termId,
+  }
+}
+
 export function studentProfileHref(
   mode: WorkspaceMode,
   personId: string | number,
@@ -52,6 +60,24 @@ export function studentProfileHref(
 export interface StudentReportAnchor {
   examName: string | null
   sourceExamKey: string | null
+}
+
+export interface ParentPreviewNavigation {
+  href: string
+  anchor: StudentReportAnchor
+}
+
+// 跨路由时，先在当前标签页交接一次，再写入家长预览的浏览历史条目。
+let pendingParentPreview: ParentPreviewNavigation | undefined
+
+export function stageParentPreview(href: string, anchor?: StudentReportAnchor): void {
+  pendingParentPreview = anchor ? { href, anchor } : undefined
+}
+
+export function takeParentPreview(href: string): ParentPreviewNavigation | undefined {
+  const pending = pendingParentPreview
+  pendingParentPreview = undefined
+  return pending?.href === href ? pending : undefined
 }
 
 export function readStudentReportAnchor(search: Pick<URLSearchParams, 'get'>): StudentReportAnchor {

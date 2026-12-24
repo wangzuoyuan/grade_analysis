@@ -9,7 +9,10 @@ import {
   fetchParentStudentReport, type NoteScopeQuery, type ParentStudentReport, type WorkspaceMode,
 } from '@/lib/api-v1'
 import { parsePositiveInt } from '@/lib/follow-up-sync'
-import { profileScope, readStudentReportAnchor, studentProfileHref, studentReportHref, type StudentReportAnchor } from '@/lib/student-profile'
+import {
+  profileScope, readStudentReportAnchor, studentProfileHref, studentReportHref,
+  takeParentPreview, type ParentPreviewNavigation,
+} from '@/lib/student-profile'
 import { useWorkspace } from '@/lib/workspace'
 import { analysisScopeQuery, formatScore } from '@/components/scores/shared'
 import { Button } from '@/components/ui/button'
@@ -99,8 +102,6 @@ function ParentPreview({ mode, personId, scope, print }: {
   )
 }
 
-type ParentPreviewNavigation = { href: string; anchor: StudentReportAnchor }
-
 function ReportPage({ mode }: { mode: WorkspaceMode }) {
   const params = useParams<{ id: string }>()
   const search = useSearchParams()
@@ -113,8 +114,16 @@ function ReportPage({ mode }: { mode: WorkspaceMode }) {
 
   useEffect(() => {
     function restorePreviewNavigation() {
+      if (teacher || !parentHref) {
+        setPreviewNavigation(null)
+        return
+      }
+      const pending = takeParentPreview(parentHref)
+      if (pending) {
+        window.history.replaceState({ ...window.history.state, studentReportPreview: pending }, '')
+      }
       const entry = window.history.state?.studentReportPreview as ParentPreviewNavigation | undefined
-      setPreviewNavigation(!teacher && entry?.href === parentHref ? entry : null)
+      setPreviewNavigation(entry?.href === parentHref ? entry : null)
     }
     restorePreviewNavigation()
     window.addEventListener('popstate', restorePreviewNavigation)
