@@ -49,6 +49,10 @@ import {
   type TeachingStudentsResponse,
 } from '@/lib/api-v1'
 import {
+  buildGoalChartData,
+  formatTrendTooltipEntry,
+} from '@/lib/goal-chart'
+import {
   buildScopePreferenceKey,
   buildTeachingStudentMetricOptions,
   buildTeachingStudentRankSeries,
@@ -633,53 +637,18 @@ export default function StudentPage() {
       byPoint.get(`${lineage}|${examKey}`) ?? null }
   }, [goalLines])
 
-  // 当前所选指标下、参与叠加的目标线（percent_rank 指标选项对应线的 percent_rank）
-  const goalChartLines = useMemo(() => {
-    const metricOfOption = activeMetricOption?.metric
-    if (!metricOfOption) return []
-    return goalOverlay.lines.filter((l) => {
-      if (metricOfOption === 'grade_percentile') return l.line.metric === 'percent_rank'
-      return l.line.metric === metricOfOption
-    })
-  }, [goalOverlay, activeMetricOption])
-
-  // 分段目标线数据：每个（线 × 实际判定版本）一列，只在可评估场次放线值，
-  // 其余行 null（connectNulls=false → 各段横线按各自版本绘制，绝不把尚未
-  // 生效/已换线的配置画成全部历史考试的目标线）。
+  // 分段目标线数据：始终以所选考试序列（selectedMetricSeries ?? metricSeries）为底表，
+  // 按每个历史版本的 metric 匹配当前纵轴，只在当前选中且可评估场次放线值，
+  // 其余行 null（connectNulls=false → 各段横线按各自版本绘制，绝不把尚未生效/
+  // 已换线/不同指标的配置画到错误的纵轴或未选中的考次上）。
   const goalChartData = useMemo(() => {
-    const rows = metricSeries?.chartRows ?? []
-    if (rows.length === 0 || goalChartLines.length === 0) {
-      return { rows, series: [] as Array<{ key: string; label: string }> }
-    }
-    const series: Array<{ key: string; label: string }> = []
-    const enriched = rows.map((row) => ({ ...row }))
-    for (const line of goalChartLines) {
-      const ptsByExam = new Map(line.per_exam.map((p) => [p.exam_key, p]))
-      const valueByVersion = new Map(
-        line.history.map((h) => [h.version_no, h.line_value] as const),
-      )
-      const versions = [...new Set(
-        line.per_exam
-          .filter((p) => p.version_no != null && p.state !== 'not_comparable')
-          .map((p) => p.version_no as number),
-      )]
-      for (const v of versions) {
-        const key = `goal_${line.lineage_key.slice(0, 8)}_v${v}`
-        for (const row of enriched) {
-          const pt = ptsByExam.get(String(row.examKey ?? ''))
-          row[key] = pt && pt.version_no === v && pt.state !== 'not_comparable'
-            ? (valueByVersion.get(v) ?? null)
-            : null
-        }
-        const label =
-          line.history.length > 1
-            ? `目标线 v${v} ${line.judged_label ?? line.line_label}`
-            : `目标线 ${line.judged_label ?? line.line_label}`
-        series.push({ key, label })
-      }
-    }
-    return { rows: enriched, series }
-  }, [metricSeries, goalChartLines])
+    const activeSeries = selectedMetricSeries ?? metricSeries
+    return buildGoalChartData(
+      activeSeries?.chartRows,
+      goalOverlay.lines,
+      activeMetricOption?.metric,
+    )
+  }, [selectedMetricSeries, metricSeries, goalOverlay.lines, activeMetricOption?.metric])
 
   if (mode === 'homeroom') {
     return (
@@ -1025,11 +994,15 @@ export default function StudentPage() {
                           <RTooltip
                             contentStyle={{ fontSize: 12 }}
                             labelFormatter={(label) => String(label)}
-                            formatter={(value) => {
-                              const num = typeof value === 'number' ? value : Number(value)
-                              if (!Number.isFinite(num)) return [DASH, activeMetricOption.label]
-                              return [formatMetricValue(num, activeMetricOption.unit), activeMetricOption.label]
-                            }}
+                            formatter={(value, name) =>
+                              formatTrendTooltipEntry(
+                                value,
+                                name,
+                                activeMetricOption.label,
+                                (num) => formatMetricValue(num, activeMetricOption.unit),
+                                DASH,
+                              )
+                            }
                           />
                           {activeSeries.segmentKeys.map((segKey) => (
                             <Line
