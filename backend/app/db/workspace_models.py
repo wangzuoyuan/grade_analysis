@@ -702,7 +702,7 @@ class HomeworkAssignment(Base):
     class_ref_id = Column(Integer, nullable=False)
     academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
     subject = Column(String(32), nullable=False)
-    # 旧种类列：NOT NULL 约束已解除（迁移 0025），停止新写入，仅历史值兼容读取
+    # 旧种类列：NOT NULL 约束已解除（迁移 0026），停止新写入，仅历史值兼容读取
     homework_type = Column(String(32), nullable=True)
     # 作业内容（长文本，可空）；展示与筛选口径见 api/homework.py 的 _effective_content
     content = Column(Text, nullable=True)
