@@ -753,13 +753,16 @@ db_file = Path(engine.url.database)
 backup_file = Path({str(backup_dir / "pre_0023.db")!r})
 shutil.copy2(db_file, backup_file)
 
-# 1. Upgrade 0022 -> head (0023)
+# 1. Upgrade 0022 -> head（当前链头，随后续迁移顺延）
 command.upgrade(cfg, 'head')
 # 2. Idempotent re-run
 command.upgrade(cfg, 'head')
 
 with engine.connect() as c:
-    assert c.execute(text('SELECT version_num FROM alembic_version')).scalar() == ALEMBIC_HEAD == '0023'
+    head = c.execute(text('SELECT version_num FROM alembic_version')).scalar()
+    assert head == ALEMBIC_HEAD
+    # 链头随后续单顺延（0024=目标线），本演练只要求不低于 0023
+    assert int(head) >= 23
     assert c.execute(text('PRAGMA foreign_key_check')).fetchall() == []
     insp = inspect(c)
     assert 'ws_attention_queue_action' in insp.get_table_names()
@@ -767,7 +770,7 @@ with engine.connect() as c:
     assert {{'result_note', 'classroom_evidence', 'evidence_date', 'outcome_status'}}.issubset(cols)
     assert c.execute(text('SELECT metric, status, classroom_evidence FROM ws_intervention_target WHERE id=1')).one() == ('total:主三门', 'open', None)
 
-# 3. Downgrade 0023 -> 0022
+# 3. Downgrade head -> 0022（跨越其后迁移）
 command.downgrade(cfg, '0022')
 with engine.connect() as c:
     assert c.execute(text('SELECT version_num FROM alembic_version')).scalar() == '0022'
@@ -778,7 +781,8 @@ engine.dispose()
 shutil.copy2(backup_file, db_file)
 command.upgrade(cfg, 'head')
 with engine.connect() as c:
-    assert c.execute(text('SELECT version_num FROM alembic_version')).scalar() == '0023'
+    head = c.execute(text('SELECT version_num FROM alembic_version')).scalar()
+    assert head == ALEMBIC_HEAD and int(head) >= 23
     assert c.execute(text('SELECT content FROM ws_student_note WHERE id=1')).scalar() == '旧干预'
 """
     res = subprocess.run(

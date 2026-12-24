@@ -3648,3 +3648,178 @@ export function previewMetricFill(mode: WorkspaceMode, body: {academic_year_id?:
 export function confirmMetricFill(mode: WorkspaceMode, body: {token: string; confirm_name: string}): Promise<{success: boolean}> {
   return request(`/api/v1/${mode}/exams/metric-fill-confirm`, {method:'POST', body:JSON.stringify(body)})
 }
+
+// ───────────── B4 目标线（#11）：可选目标线与跨线迁移 ─────────────
+
+export type GoalMetric = 'grade_score' | 'percent_rank' | 'raw_score'
+export type GoalSource = 'school' | 'teacher'
+
+/** 单个版本行（历史版本同形状；当前版本另带 history_count/history）。 */
+export interface GoalLineVersion {
+  id: number
+  lineage_key: string
+  version_no: number
+  data_domain: WorkspaceMode
+  academic_year_id: number | null
+  subject: string | null
+  metric: GoalMetric
+  line_value: number
+  band_width: number
+  direction: 'higher_better' | 'lower_better'
+  source: GoalSource
+  source_note: string | null
+  grade: number | null
+  class_ids: number[] | null
+  valid_from: string | null
+  valid_to: string | null
+  enabled: boolean
+  created_at: string | null
+}
+
+export interface GoalLineItem extends GoalLineVersion {
+  history_count?: number
+  history?: GoalLineVersion[]
+}
+
+export interface GoalDistancePoint {
+  exam_key: string
+  exam_name: string
+  exam_date: string | null
+  state: 'met' | 'critical' | 'below' | 'not_comparable'
+  in_band: boolean
+  value: number | null
+  display_value: string | null
+  delta: number | null
+  distance_text: string | null
+  reason: string | null
+  version_no: number | null
+}
+
+export interface GoalMigration {
+  label: string
+  key: 'newly_met' | 'sustained_met' | 'recovered' | 'just_fell_out' | 'sustained_below'
+  streak_n: number
+}
+
+export interface GoalRosterStudent {
+  person_id: number
+  name: string | null
+  alias: string | null
+  migration: GoalMigration | null
+  group_reason: string | null
+  distances: GoalDistancePoint[]
+  evidence_key: string
+}
+
+export interface GoalEvaluation {
+  lineage_key: string
+  version_no: number
+  enabled: boolean
+  line: GoalLineVersion
+  line_label: string
+  applicable_n: number
+  population_n: number
+  excluded_population: { n: number; person_ids: number[] }
+  counts: Record<string, number>
+  counts_total: number
+  groups: Record<string, { label: string; n: number; students: GoalRosterStudent[] }>
+}
+
+export interface GoalSummary {
+  calc_version: string
+  rules_version: string
+  as_of: string
+  data_domain: WorkspaceMode
+  academic_year_id: number | null
+  subject: string | null
+  exam_axis: Array<{ exam_key: string; exam_name: string; exam_date: string | null }>
+  lines: GoalLineItem[]
+  evaluations: GoalEvaluation[]
+  boundary_note: string
+  note: string
+}
+
+export interface GoalStudentLine {
+  lineage_key: string
+  version_no: number
+  enabled: boolean
+  line: GoalLineVersion
+  line_label: string
+  /** 实际判定依据：最后一个可评估点位的版本（缺考/待生效的新版本绝不充当依据）。 */
+  judged_version_no: number | null
+  judged_label: string | null
+  per_exam: GoalDistancePoint[]
+  migration: GoalMigration | null
+  last_state: string | null
+  last_reason: string | null
+  history: GoalLineVersion[]
+}
+
+export interface GoalStudentResponse {
+  calc_version: string
+  person_id: number
+  data_domain: WorkspaceMode
+  academic_year_id: number | null
+  subject: string | null
+  lines: GoalStudentLine[]
+  boundary_note: string
+}
+
+export interface GoalLinePayload {
+  metric: GoalMetric
+  line_value: number
+  band_width: number
+  source: GoalSource
+  source_note?: string | null
+  subject?: string | null
+  grade?: number | null
+  class_ids?: number[] | null
+  valid_from?: string | null
+  valid_to?: string | null
+  enabled?: boolean
+}
+
+type GoalScopeQuery = Omit<ScopeQuery, 'mode'>
+
+const goalScope = (mode: WorkspaceMode, q: GoalScopeQuery) =>
+  withQuery(`/api/v1/${mode}/diagnosis/goals`, { ...q })
+
+/** GET /{mode}/diagnosis/goals：范围汇总（名单分组 + 计数对账 + 历次距离）。 */
+export function fetchGoalSummary(mode: WorkspaceMode, q: GoalScopeQuery): Promise<GoalSummary> {
+  return request(goalScope(mode, q))
+}
+
+/** GET /{mode}/diagnosis/goals/list：管理卡列表（可附历史版本）。 */
+export function fetchGoalLines(mode: WorkspaceMode, q: GoalScopeQuery, includeHistory = false): Promise<{ lines: GoalLineItem[]; boundary_note: string; rules_version: string; calc_version: string }> {
+  return request(withQuery(`/api/v1/${mode}/diagnosis/goals/list`, { ...q, include_history: includeHistory }))
+}
+
+/** GET /{mode}/diagnosis/goals/student：单生逐场状态（档案叠加）。 */
+export function fetchStudentGoalLines(mode: WorkspaceMode, personId: number, q: GoalScopeQuery): Promise<GoalStudentResponse> {
+  return request(withQuery(`/api/v1/${mode}/diagnosis/goals/student`, { ...q, person_id: personId }))
+}
+
+/** POST /{mode}/diagnosis/goals：新建（版本 1）。 */
+export function createGoalLine(mode: WorkspaceMode, q: GoalScopeQuery, body: GoalLinePayload): Promise<GoalLineVersion> {
+  return request(goalScope(mode, q), { method: 'POST', body: JSON.stringify(body) })
+}
+
+/** PUT /{mode}/diagnosis/goals/{id}：修改（追加新版本，旧版本保留）。 */
+export function updateGoalLine(mode: WorkspaceMode, lineId: number, q: GoalScopeQuery, body: GoalLinePayload): Promise<GoalLineVersion> {
+  return request(withQuery(`/api/v1/${mode}/diagnosis/goals/${lineId}`, { ...q }), { method: 'PUT', body: JSON.stringify(body) })
+}
+
+/** POST /{mode}/diagnosis/goals/{id}/enabled：停用/启用（追加版本）。 */
+export function setGoalLineEnabled(mode: WorkspaceMode, lineId: number, q: GoalScopeQuery, enabled: boolean): Promise<GoalLineVersion> {
+  return request(withQuery(`/api/v1/${mode}/diagnosis/goals/${lineId}/enabled`, { ...q }), { method: 'POST', body: JSON.stringify({ enabled }) })
+}
+
+/** GET /{mode}/diagnosis/goals/{id}/history：版本历史。 */
+export function fetchGoalLineHistory(mode: WorkspaceMode, lineId: number, q: GoalScopeQuery): Promise<{ lineage_key: string; versions: GoalLineVersion[]; boundary_note: string }> {
+  return request(withQuery(`/api/v1/${mode}/diagnosis/goals/${lineId}/history`, { ...q }))
+}
+
+/** POST /{mode}/diagnosis/goals/{personId}/follow-ups：把名单中的学生转为跟进。 */
+export function createGoalFollowUp(mode: WorkspaceMode, personId: number, q: GoalScopeQuery, body: { lineage_key: string; evidence_key: string; measures: string; review_date: string }): Promise<{ id: number; status: string; lineage_key: string }> {
+  return request(withQuery(`/api/v1/${mode}/diagnosis/goals/${personId}/follow-ups`, { ...q }), { method: 'POST', body: JSON.stringify(body) })
+}

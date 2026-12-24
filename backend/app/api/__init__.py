@@ -94,6 +94,7 @@ def create_api_router() -> APIRouter:
     from app.diagnosis import report_router  # P2-C3 诊断版学生报告（仅追加本行 include）
     from app.diagnosis import review_router  # P2-C4 干预复查对照（仅追加本行 include）
     from app.diagnosis import research_router  # P3-D1 教研统计（仅追加本行 include）
+    from app.diagnosis import goals_router  # B4 目标线（#11，仅追加本行 include）
 
     router = APIRouter(prefix="/api/v1")
     router.include_router(shared.router)
@@ -116,4 +117,5 @@ def create_api_router() -> APIRouter:
     router.include_router(report_router.router)
     router.include_router(review_router.router)
     router.include_router(research_router.router)
+    router.include_router(goals_router.router)
     return router

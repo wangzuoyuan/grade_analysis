@@ -785,10 +785,12 @@ def aggregate(note):
     statuses = [t.status for t in note.targets]
     note.status = 'open' if 'open' in statuses else 'done' if 'done' in statuses else 'dismissed'
     note.follow_up_done = 0 if note.status == 'open' else 1
-    # Legacy fields remain the first metric's projection, never overwrite attention snapshots.
+    # Legacy fields remain the first metric's projection, never overwrite
+    # attention / goal-line snapshots（B4 #11：goal-line-v1 快照记录原版本线
+    # 定义与历次距离，被数值基线覆盖会让复查失去追溯依据、绕过重复检查）。
     first = note.targets[0]
     note.target_metric = first.metric
-    if (note.baseline_value or {}).get("source") != "attention-v1":
+    if (note.baseline_value or {}).get("source") not in ("attention-v1", "goal-line-v1"):
         note.baseline_value = first.baseline_value
     note.updated_at = datetime.utcnow()
 
@@ -888,7 +890,7 @@ def sync_legacy_edit(note, req, db=None, ctx=None):
             # Explicit legacy clearing still preserves the metric history.
         else:
             first.metric = note.target_metric
-            if (note.baseline_value or {}).get('source') != 'attention-v1':
+            if (note.baseline_value or {}).get('source') not in ('attention-v1', 'goal-line-v1'):
                 first.baseline_value = note.baseline_value
     if db is not None and ({'start_date', 'date'} & fields):
         from app.diagnosis.review import capture_baseline, _is_strictly_before

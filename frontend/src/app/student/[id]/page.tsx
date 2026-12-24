@@ -34,17 +34,25 @@ import {
   ChevronLeft,
   Hash,
   Minus,
+  Target,
   TrendingUp,
 } from 'lucide-react'
 
 import {
   homeworkSemesters,
   fetchStudent,
+  fetchStudentGoalLines,
   fetchTeachingStudents,
   listTerms,
+  type GoalStudentResponse,
   type StudentProfile,
   type TeachingStudentsResponse,
 } from '@/lib/api-v1'
+import {
+  buildStudentGoalChartData,
+  formatTrendTooltipEntry,
+  isIsolatedGoalPoint,
+} from '@/lib/goal-chart'
 import {
   buildScopePreferenceKey,
   buildTeachingStudentMetricOptions,
@@ -199,6 +207,7 @@ export default function StudentPage() {
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
+  const [goalLines, setGoalLines] = useState<GoalStudentResponse | null>(null)
   const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
   const [terms, setTerms] = useState<TermWindow[]>([])
   const [localTermId, setLocalTermId] = useState<string | null>(null)
@@ -221,6 +230,7 @@ export default function StudentPage() {
     setError(null)
     setProfile(null)
     setRanks(new Map())
+    setGoalLines(null)
     fetchStudent('teaching', personId, scopeQ)
       .then(async (p) => {
         // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表（使用稳定 exam_key）
@@ -231,6 +241,8 @@ export default function StudentPage() {
             ),
           ),
         )
+        // B4（#11）目标线：可选叠加，无目标线时返回空 lines，不影响任何展示
+        const goals = await fetchStudentGoalLines('teaching', personId, scopeQ).catch(() => null)
         const rows = await Promise.all(
           examKeys.map((name) =>
             fetchTeachingStudents(name, scopeQ)
@@ -238,9 +250,9 @@ export default function StudentPage() {
               .catch(() => [name, null as TeachingStudentsResponse | null] as const),
           ),
         )
-        return { p, rows }
+        return { p, rows, goals }
       })
-      .then(({ p, rows }) => {
+      .then(({ p, rows, goals }) => {
         if (req !== reqRef.current) return
         const map = new Map<string, ExamRankLookup>()
         for (const [name, res] of rows) {
@@ -263,6 +275,7 @@ export default function StudentPage() {
         }
         setProfile(p)
         setRanks(map)
+        setGoalLines(goals)
         setLoading(false)
       })
       .catch((err: unknown) => {
@@ -610,6 +623,36 @@ export default function StudentPage() {
     [scoreTrend, academicYearId, inferredGrade, subject, referenceGroup, populationLabel],
   )
 
+  // B4（#11）：可选目标线叠加。无目标线（或已停用）时为空数组，档案保持
+  // 纯自然变化展示；启用线的逐场状态按 exam_key 对齐（前端 stableExamKey
+  // 与后端 canonical fact key 是同一键空间：event:<root> / legacy:<名>|<日期>）。
+  const goalOverlay = useMemo(() => {
+    const lines = (goalLines?.lines ?? []).filter((l) => l.enabled && l.per_exam.length > 0)
+    const byPoint = new Map<string, GoalStudentResponse['lines'][number]['per_exam'][number]>()
+    for (const line of lines) {
+      for (const p of line.per_exam) {
+        byPoint.set(`${line.lineage_key}|${p.exam_key}`, p)
+      }
+    }
+    return { lines, pointAt: (lineage: string, examKey: string) =>
+      byPoint.get(`${lineage}|${examKey}`) ?? null }
+  }, [goalLines])
+
+  // 分段目标线数据：始终以所选考试序列（selectedMetricSeries ?? metricSeries）为底表，
+  // 按每个历史版本的 metric 匹配当前纵轴，只在当前选中且可评估场次放线值，
+  // 其余行 null（connectNulls=false → 各段横线按各自版本绘制，绝不把尚未生效/
+  // 已换线/不同指标的配置画到错误的纵轴或未选中的考次上）。
+  const goalChartData = useMemo(
+    () =>
+      buildStudentGoalChartData({
+        selectedSeries: selectedMetricSeries,
+        fallbackSeries: metricSeries,
+        lines: goalOverlay.lines,
+        axisMetric: activeMetricOption?.metric,
+      }),
+    [selectedMetricSeries, metricSeries, goalOverlay.lines, activeMetricOption?.metric],
+  )
+
   if (mode === 'homeroom') {
     return (
       <div className="space-y-6">
@@ -807,6 +850,69 @@ export default function StudentPage() {
         <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />
       )}
 
+      {/* B4（#11）目标线（可选）：未设目标或已停用时整卡不渲染，档案保持纯自然变化 */}
+      {goalOverlay.lines.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <Target className="h-4 w-4 text-amber-500" aria-hidden="true" />
+              目标线状态
+            </CardTitle>
+            <CardDescription className="text-xs">
+              按同一条有效线输出跨线迁移（等于线算达标；临界带=线内侧相邻带宽）；
+              缺考/不可比场次显式注明，绝不转 0。目标变化保留历史，可追溯原版本。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {goalOverlay.lines.map((line) => {
+              const lastEvaluable = [...line.per_exam]
+                .reverse()
+                .find((p) => p.state !== 'not_comparable')
+              const stateColor =
+                lastEvaluable?.state === 'met'
+                  ? 'text-success-600'
+                  : 'text-danger-600'
+              const pending = line.judged_version_no != null
+                && line.version_no !== line.judged_version_no
+              return (
+                <div key={line.lineage_key} className="rounded-lg border border-slate-200 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-slate-900">
+                      {line.judged_label ?? line.line_label}
+                    </span>
+                    {line.judged_version_no != null ? (
+                      <Badge variant="secondary" className="text-xs">
+                        判定依据 v{line.judged_version_no}
+                      </Badge>
+                    ) : null}
+                    {line.migration ? (
+                      <Badge variant="secondary" className="text-xs">
+                        {line.migration.label}
+                        {line.migration.streak_n > 1 ? ` ${line.migration.streak_n} 场` : ''}
+                      </Badge>
+                    ) : null}
+                    {line.history.length > 1 ? (
+                      <Badge variant="outline" className="text-xs font-normal">共 {line.history.length} 版</Badge>
+                    ) : null}
+                    <span className={`text-sm ${stateColor}`}>
+                      {lastEvaluable?.distance_text ?? lastEvaluable?.reason ?? DASH}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {line.line.source === 'school' ? '学校公布' : '教师自定'}
+                    {line.line.source_note ? ` · ${line.line.source_note}` : ''}
+                    {' · 有效期 '}
+                    {line.line.valid_from ?? '…'} ~ {line.line.valid_to ?? '…'}
+                    {pending ? ` · 当前配置 v${line.version_no}（${line.line.metric === 'percent_rank' ? `年级前${line.line.line_value}%` : `${line.line.line_value} 分`}，${line.line.valid_from ?? '…'} 起生效，尚未参与任何判定）` : ''}
+                  </p>
+                </div>
+              )
+            })}
+          </CardContent>
+        </Card>
+      )}
+
+
       {/* B1 (#8) 联动多场考试矩阵、雷达图与单科趋势（任课视角共享同一考试选择） */}
       {(multiExamRecords.length > 0 || activeTerm != null) && personId != null ? (
         <MultiExamComparisonView
@@ -875,7 +981,7 @@ export default function StudentPage() {
                   {hasTrendData && activeSeries && activeMetricOption ? (
                     <>
                       <ResponsiveContainer width="100%" height={280}>
-                        <LineChart data={activeSeries.chartRows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
+                        <LineChart data={goalChartData.rows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
                           <RXAxis dataKey="exam" tick={{ fontSize: 11 }} />
                           {isPercentileAxis ? (
                             <RYAxis domain={[0, 100]} reversed ticks={[0, 25, 50, 75, 100]} interval={0} tickFormatter={(v: number) => `${v}%`} tick={{ fontSize: 11 }} width={50} />
@@ -891,11 +997,15 @@ export default function StudentPage() {
                           <RTooltip
                             contentStyle={{ fontSize: 12 }}
                             labelFormatter={(label) => String(label)}
-                            formatter={(value) => {
-                              const num = typeof value === 'number' ? value : Number(value)
-                              if (!Number.isFinite(num)) return [DASH, activeMetricOption.label]
-                              return [formatMetricValue(num, activeMetricOption.unit), activeMetricOption.label]
-                            }}
+                            formatter={(value, name) =>
+                              formatTrendTooltipEntry(
+                                value,
+                                name,
+                                activeMetricOption.label,
+                                (num) => formatMetricValue(num, activeMetricOption.unit),
+                                DASH,
+                              )
+                            }
                           />
                           {activeSeries.segmentKeys.map((segKey) => (
                             <Line
@@ -907,6 +1017,49 @@ export default function StudentPage() {
                               stroke="#1f7fd6"
                               strokeWidth={2}
                               dot={{ r: 3.5 }}
+                              isAnimationActive={false}
+                            />
+                          ))}
+                          {goalChartData.series.map((col) => (
+                            <Line
+                              key={col.key}
+                              type="monotone"
+                              dataKey={col.key}
+                              name={col.label}
+                              connectNulls={false}
+                              stroke="#d97706"
+                              strokeWidth={1.5}
+                              strokeDasharray="6 4"
+                              dot={(dotProps) => {
+                                const { cx, cy, index, value, key } = dotProps as {
+                                  cx?: number
+                                  cy?: number
+                                  index?: number
+                                  value?: unknown
+                                  key?: string | number
+                                }
+                                if (
+                                  typeof cx !== 'number' ||
+                                  typeof cy !== 'number' ||
+                                  typeof index !== 'number' ||
+                                  value == null ||
+                                  !isIsolatedGoalPoint(goalChartData.rows, index, col.key)
+                                ) {
+                                  return <g key={key} />
+                                }
+                                return (
+                                  <line
+                                    key={key}
+                                    x1={cx - 10}
+                                    x2={cx + 10}
+                                    y1={cy}
+                                    y2={cy}
+                                    stroke="#d97706"
+                                    strokeWidth={2}
+                                    data-goal-isolated-marker={col.key}
+                                  />
+                                )
+                              }}
                               isAnimationActive={false}
                             />
                           ))}
@@ -981,6 +1134,7 @@ export default function StudentPage() {
                     {showGradeColumn && <TableHead className="text-right">等级 / 等级分</TableHead>}
                     {showPercentileColumn && <TableHead className="text-right">年级前%</TableHead>}
                     <TableHead className="text-right">相邻变化</TableHead>
+                    {goalOverlay.lines.length > 0 && <TableHead>目标线</TableHead>}
                     <TableHead>教学班</TableHead>
                     <TableHead className="text-right">范围名次</TableHead>
                     <TableHead>来源</TableHead>
@@ -1019,6 +1173,31 @@ export default function StudentPage() {
                             <span className="text-xs text-slate-400">首场</span>
                           )}
                         </TableCell>
+                        {goalOverlay.lines.length > 0 && (
+                          <TableCell>
+                            <span className="flex flex-col gap-0.5">
+                              {goalOverlay.lines.map((line) => {
+                                const gp = goalOverlay.pointAt(line.lineage_key, point.examKey)
+                                const versionLabel =
+                                  line.history.find((h) => h.version_no === gp?.version_no)
+                                const label = versionLabel
+                                  ? `${versionLabel.subject ?? ''}${versionLabel.metric === 'percent_rank' ? `年级前${versionLabel.line_value}%` : `${versionLabel.metric === 'grade_score' ? '等级分' : '原始分'}${versionLabel.line_value}`}`
+                                  : (line.judged_label ?? line.line_label)
+                                const cls =
+                                  gp?.state === 'met'
+                                    ? 'text-success-600'
+                                    : gp?.state === 'not_comparable'
+                                      ? 'text-slate-400'
+                                      : 'text-danger-600'
+                                return (
+                                  <span key={line.lineage_key} className={`text-xs ${cls}`} title={gp?.reason ?? gp?.distance_text ?? ''}>
+                                    {label}：{gp?.distance_text ?? gp?.reason ?? DASH}
+                                  </span>
+                                )
+                              })}
+                            </span>
+                          </TableCell>
+                        )}
                         <TableCell>
                           {p.classLabel ? (
                             <Badge variant="secondary">{p.classLabel}</Badge>
