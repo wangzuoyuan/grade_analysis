@@ -1,0 +1,134 @@
+// Issue #9 [B2] 成绩分析导航收敛、分段与筛选、返回位置与旧深链自动化测试。
+
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import ts from 'typescript'
+
+const navSrc = readFileSync(new URL('../src/components/scores/scores-navigation.ts', import.meta.url), 'utf8')
+const homeroomSrc = readFileSync(new URL('../src/components/scores/HomeroomScores.tsx', import.meta.url), 'utf8')
+const teachingSrc = readFileSync(new URL('../src/components/scores/TeachingScores.tsx', import.meta.url), 'utf8')
+const teachingDetailsSrc = readFileSync(new URL('../src/components/scores/TeachingStudentDetails.tsx', import.meta.url), 'utf8')
+const pairedSrc = readFileSync(new URL('../src/components/scores/PairedComparePanel.tsx', import.meta.url), 'utf8')
+const redirectSrc = readFileSync(new URL('../src/components/LegacyWorkspaceRedirect.tsx', import.meta.url), 'utf8')
+
+function loadNavModule() {
+  const { outputText } = ts.transpileModule(navSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  })
+  const mod = { exports: {} }
+  const fn = new Function('exports', 'module', outputText)
+  fn(mod.exports, mod)
+  return mod.exports
+}
+
+const nav = loadNavModule()
+
+test('班主任成绩页收敛为 4 个主入口，且完整映射旧 7 页签深链', () => {
+  assert.deepEqual([...nav.HOMEROOM_PRIMARY_TABS], ['students', 'distribution', 'compare', 'followup'])
+  assert.deepEqual(nav.resolveLegacyHomeroomTab('averages'), { tab: 'compare' })
+  assert.deepEqual(nav.resolveLegacyHomeroomTab('bands'), {
+    tab: 'distribution',
+    distSource: 'official',
+    distSection: 'bands',
+  })
+  assert.deepEqual(nav.resolveLegacyHomeroomTab('duanwei'), {
+    tab: 'distribution',
+    distSource: 'class',
+    distSection: 'bands',
+  })
+  assert.deepEqual(nav.resolveLegacyHomeroomTab('frequency'), {
+    tab: 'distribution',
+    distSection: 'frequency',
+  })
+  assert.deepEqual(nav.resolveLegacyHomeroomTab('range'), {
+    tab: 'distribution',
+    distSection: 'range',
+  })
+  assert.deepEqual(nav.resolveLegacyHomeroomTab('focus'), { tab: 'followup' })
+  assert.equal(nav.resolveLegacyHomeroomTab('unknown_legacy'), null)
+  assert.equal(nav.resolveLegacyHomeroomTab(null), null)
+})
+
+test('默认入口规则：有成绩默认学生，仅官方质量表默认对比，无数据回退学生', () => {
+  assert.equal(
+    nav.resolveDefaultHomeroomTab({ hasStudents: true, hasClassAverages: true }),
+    'students',
+  )
+  assert.equal(
+    nav.resolveDefaultHomeroomTab({ hasStudents: true, hasClassAverages: false }),
+    'students',
+  )
+  assert.equal(
+    nav.resolveDefaultHomeroomTab({ hasStudents: false, hasClassAverages: true }),
+    'compare',
+  )
+  assert.equal(
+    nav.resolveDefaultHomeroomTab({ hasStudents: false, hasClassAverages: false }),
+    'students',
+  )
+})
+
+test('常用区间预设覆盖排名（含 81–399 其他有名次）、前百分比与等级分', () => {
+  const rankPresets = nav.rangePresetsForKind('total_rank', {
+    high_score_max: 80,
+    critical_min: 400,
+    critical_max: 500,
+    weak_min: 501,
+  })
+  assert.ok(rankPresets.some((p) => p.min === 1 && p.max === 80), '包含前 80 名')
+  assert.ok(rankPresets.some((p) => p.min === 81 && p.max === 399), '包含未覆盖的 81–399 名')
+  assert.ok(rankPresets.some((p) => p.min === 400 && p.max === 500), '包含 400–500 临界段')
+  assert.ok(rankPresets.some((p) => p.min === 501), '包含 501 名以后')
+
+  const pctPresets = nav.rangePresetsForKind('subject_percentile')
+  assert.ok(pctPresets.some((p) => p.min === 0 && p.max === 20), '包含前 20%')
+
+  const gradePresets = nav.rangePresetsForKind('subject_grade_score')
+  assert.ok(gradePresets.some((p) => p.min === 67 && p.max === 70), '包含等级分高段')
+})
+
+test('分数段标签按实际满分适配 150 分卷与 100 分卷', () => {
+  assert.equal(nav.formatScoreBandLabel(140, null, 150), '[140, 150]')
+  assert.equal(nav.formatScoreBandLabel(130, 140, 150), '[130, 140)')
+  assert.equal(nav.formatScoreBandLabel(90, null, 100), '[90, 100]')
+  assert.equal(nav.formatScoreBandLabel(90, null, null), '[90, +∞)')
+})
+
+test('班主任成绩页：4 入口导航、学校原表/本班现算切换、返回位置、导出一致与 B3 插槽', () => {
+  assert.match(homeroomSrc, /<TabsTrigger value="students"[^>]*>学生<\/TabsTrigger>/)
+  assert.match(homeroomSrc, /<TabsTrigger value="distribution"[^>]*>分布<\/TabsTrigger>/)
+  assert.match(homeroomSrc, /<TabsTrigger value="compare"[^>]*>对比<\/TabsTrigger>/)
+  assert.match(homeroomSrc, /<TabsTrigger value="followup"[^>]*>跟进<\/TabsTrigger>/)
+  assert.match(homeroomSrc, /aria-label="学校原表与本班现算切换"/)
+  assert.match(homeroomSrc, /返回原分布位置/)
+  assert.match(homeroomSrc, /buildHomeroomStudentsCsv\(visibleStudents/)
+  assert.match(homeroomSrc, /data-person-id=\{key\}/)
+  assert.match(homeroomSrc, /data-slot="homeroom-followup-b3-slot"/)
+  assert.match(homeroomSrc, /缺考数/)
+  assert.match(homeroomSrc, /高级查询（完整矩阵 \/ 首末散点 \/ 首末差）/)
+  assert.match(homeroomSrc, /<PairedComparePanel/)
+})
+
+test('教学成绩页：固定上下文、分数段点击筛人、共享快筛、导出一致、返回原行与 D2 小题插槽', () => {
+  assert.match(teachingSrc, /data-slot="teaching-item-analysis-entry"/)
+  assert.match(teachingSrc, /返回原分数段/)
+  assert.match(teachingSrc, /常用区间：/)
+  assert.match(teachingSrc, /const rowsToExport = filteredStudents \?\? students/)
+  assert.match(teachingSrc, /saveScoresState\('teaching'/)
+  assert.match(teachingSrc, /loadScoresState\('teaching'/)
+  assert.match(teachingDetailsSrc, /data-person-id=\{pid\}/)
+  assert.match(teachingDetailsSrc, /focusedPersonId === pid/)
+})
+
+test('班级配对对比组件展示同人交集、剔除人数、小样本、分组中位变化与组内换位单列', () => {
+  assert.match(pairedSrc, /两场可比同人/)
+  assert.match(pairedSrc, /剔除 \{String\(data\.excluded_count\)\} 人/)
+  assert.match(pairedSrc, /分组中位变化/)
+  assert.match(pairedSrc, /组内换位单列/)
+  assert.match(pairedSrc, /不判无人改善/)
+})
+
+test('旧深链重定向保留非 ws 查询参数（如 ?tab= 与 ?exam=）', () => {
+  assert.match(redirectSrc, /if \(key !== 'ws'\) forwarded\.append\(key, value\)/)
+})

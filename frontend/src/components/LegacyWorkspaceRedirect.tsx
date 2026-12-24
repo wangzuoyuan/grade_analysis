@@ -11,8 +11,14 @@ export function LegacyWorkspaceRedirect({ destination }: { destination: Destinat
   const router = useRouter()
   const searchParams = useSearchParams()
   const { mode } = useWorkspace()
-  const target = destination === 'overview' ? `/${mode}` : `/${mode}/${destination}`
+  const targetBase = destination === 'overview' ? `/${mode}` : `/${mode}/${destination}`
   const urlMode = searchParams.get('ws')
+  const forwarded = new URLSearchParams()
+  searchParams.forEach((value, key) => {
+    if (key !== 'ws') forwarded.append(key, value)
+  })
+  const query = forwarded.toString()
+  const target = query ? `${targetBase}?${query}` : targetBase
 
   useEffect(() => {
     // 公共页首次进入时 WorkspaceProvider 会先把工作台写进 ?ws；等 URL

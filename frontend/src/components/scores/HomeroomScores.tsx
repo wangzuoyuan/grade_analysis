@@ -11,16 +11,20 @@
  */
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, BarChart3, CheckCircle2, ChevronDown, ClipboardList, Download, FileSpreadsheet, Search, TrendingUp, Users } from 'lucide-react'
+import Link from 'next/link'
+import { AlertCircle, ArrowLeft, BarChart3, CheckCircle2, ChevronDown, ClipboardList, Download, FileSpreadsheet, Filter, Search, TrendingUp, Users, X } from 'lucide-react'
 import {
   Bar,
   BarChart,
   CartesianGrid,
   Legend,
   ResponsiveContainer,
+  Scatter,
+  ScatterChart,
   Tooltip,
   XAxis,
   YAxis,
+  ZAxis,
 } from 'recharts'
 import { useSearchParams } from 'next/navigation'
 
@@ -96,8 +100,22 @@ import {
 } from '@/components/ui/tooltip'
 import { ExamSelect } from './ExamSelect'
 import { ScoreYearPicker } from './ScoreYearPicker'
+import { PairedComparePanel } from './PairedComparePanel'
 import { analysisScopeQuery, formatScore, sortExamsDesc } from './shared'
 import { bandBarColor, INFERNO_ANCHORS } from './band-colors'
+import {
+  HOMEROOM_PRIMARY_TABS,
+  loadScoresState,
+  rangePresetsForKind,
+  resolveDefaultHomeroomTab,
+  resolveLegacyHomeroomTab,
+  saveScoresState,
+  type ActiveBandFilter,
+  type DistributionSection,
+  type DistributionSource,
+  type HomeroomPrimaryTab,
+  type ScoreBasisMode,
+} from './scores-navigation'
 import { StudentScoreRadar, type RadarExamRow } from '@/components/students/StudentScoreRadar'
 import tableStyles from './homeroom-tables.module.css'
 
@@ -110,9 +128,9 @@ const RANGE_KIND_BOUNDS = {
   subject_grade_score: { minLabel: '起始等级分', maxLabel: '结束等级分', lo: 40, hi: 70, defMin: 40, defMax: 70 },
 } as const
 
-/** ?tab= 直达白名单（2026-10-22）：仪表盘摘要卡等外链按 tab 锚点进入对应分析板块；
- *  仅作初次进入的初始值（Tabs 非受控 defaultValue），页内切换照旧，非法值回退班级均分表。 */
-const SCORES_TABS = new Set(['averages', 'students', 'bands', 'duanwei', 'frequency', 'range', 'focus'])
+/** 新 4 主入口白名单（Issue #9 收敛：学生 / 分布 / 对比 / 跟进）；旧 7 页签经
+ *  resolveLegacyHomeroomTab 自动映射到对应主入口与子视图。 */
+const SCORES_TABS = new Set<string>(HOMEROOM_PRIMARY_TABS)
 
 /** 无名次总分排除项：+3 为选修三科等级分之和，没有名次数据——不进段位分布口径下拉
  *  （2026-10-23 用户裁决，选中恒「段位不可计算」）与排名频次等名次口径消费方
@@ -650,12 +668,25 @@ function RankBandsPanel({ data }: { data: HomeroomRankBandsResponse }) {
 }
 
 export function HomeroomScores() {
-  const { filter, generation, switching } = useWorkspace()
+  const { filter, generation, switching, scope } = useWorkspace()
   const searchParams = useSearchParams()
   const requestedExam = searchParams.get('exam')
-  // ?tab= 直达（2026-10-22）：白名单内的板块作为初始 tab；非法/缺省保持原默认
+  // ?tab= 直达（含旧 7 页签深链映射）：合法旧地址自动映射到 4 个新入口与子视图
   const requestedTab = searchParams.get('tab')
-  const initialTab = requestedTab != null && SCORES_TABS.has(requestedTab) ? requestedTab : 'averages'
+  const legacyResolved = useMemo(() => resolveLegacyHomeroomTab(requestedTab), [requestedTab])
+
+  // Issue #9：收敛后的 4 个主入口（学生 / 分布 / 对比 / 跟进）+ 分布切换 + 固定口径上下文
+  const [activeTab, setActiveTab] = useState<HomeroomPrimaryTab>(legacyResolved?.tab ?? 'students')
+  const [tabExplicit, setTabExplicit] = useState<boolean>(legacyResolved != null)
+  const [distSource, setDistSource] = useState<DistributionSource>(legacyResolved?.distSource ?? 'class')
+  const [distSection, setDistSection] = useState<DistributionSection>(legacyResolved?.distSection ?? 'bands')
+  const [scoreBasis, setScoreBasis] = useState<ScoreBasisMode>('raw')
+  const [showFrequencyAdvanced, setShowFrequencyAdvanced] = useState(false)
+  const [activeBandFilter, setActiveBandFilter] = useState<ActiveBandFilter | null>(null)
+  const [focusedPersonId, setFocusedPersonId] = useState<string | null>(null)
+  const studentsScrollElRef = useRef<HTMLDivElement | null>(null)
+  const pendingRestoreRef = useRef<{ scrollY?: number; tableScrollTop?: number; focusedPersonId?: string | null } | null>(null)
+
   // 考试清单
   const [exams, setExams] = useState<ExamSummary[] | null>(null)
   const [examsError, setExamsError] = useState<string | null>(null)
@@ -721,6 +752,7 @@ export function HomeroomScores() {
   const [studentsViewportW, setStudentsViewportW] = useState<number | null>(null)
   const studentsRoRef = useRef<ResizeObserver | null>(null)
   const studentsViewportRef = useCallback((el: HTMLDivElement | null) => {
+    studentsScrollElRef.current = el
     studentsRoRef.current?.disconnect()
     studentsRoRef.current = null
     if (el == null) return
@@ -749,6 +781,44 @@ export function HomeroomScores() {
   const trendsReqRef = useRef(0)
 
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
+  const scopeSig = useMemo(() => JSON.stringify(scopeQ), [scopeQ])
+
+  // 当 URL ?tab= 变化时同步映射；无显式 ?tab= 时从 sessionStorage 恢复上次状态
+  useEffect(() => {
+    if (legacyResolved) {
+      setActiveTab(legacyResolved.tab)
+      setTabExplicit(true)
+      if (legacyResolved.distSource) setDistSource(legacyResolved.distSource)
+      if (legacyResolved.distSection) setDistSection(legacyResolved.distSection)
+      return
+    }
+    const saved = loadScoresState('homeroom', scopeSig)
+    if (!saved) return
+    if (saved.tab && SCORES_TABS.has(saved.tab)) {
+      setActiveTab(saved.tab)
+      setTabExplicit(true)
+    }
+    if (saved.distSource === 'official' || saved.distSource === 'class') {
+      setDistSource(saved.distSource)
+    }
+    if (saved.distSection === 'bands' || saved.distSection === 'range' || saved.distSection === 'frequency') {
+      setDistSection(saved.distSection)
+    }
+    if (saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade') {
+      setScoreBasis(saved.scoreBasis)
+    }
+    if (saved.activeBandFilter) {
+      setActiveBandFilter(saved.activeBandFilter)
+    }
+    if (saved.focusedPersonId) {
+      setFocusedPersonId(saved.focusedPersonId)
+    }
+    pendingRestoreRef.current = {
+      scrollY: saved.scrollY,
+      tableScrollTop: saved.tableScrollTop,
+      focusedPersonId: saved.focusedPersonId ?? null,
+    }
+  }, [legacyResolved, scopeSig])
 
   // 考试清单：跟随工作台筛选/世代变化整体重置（仅考试列表自身状态；
   // stats/students/bands/trends 由各自 effect 的 scopeQ/考试依赖负责重置，互不作废）
@@ -763,7 +833,18 @@ export function HomeroomScores() {
         const sorted = sortExamsDesc(r.exams ?? [])
         setExams(sorted)
         if (sorted.length > 0) {
-          setSelectedExam((sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === requestedExam || exam.exam_name === requestedExam)?.exam_key ?? sorted.find((exam) => exam.exam_name === requestedExam)?.exam_name ?? sorted[0].exam_key ?? sorted[0].exam_name))
+          const savedExam = loadScoresState('homeroom', scopeSig)?.exam ?? null
+          const matchRequested = requestedExam
+            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === requestedExam || exam.exam_name === requestedExam)
+            : undefined
+          const matchSaved = !matchRequested && savedExam
+            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
+            : undefined
+          setSelectedExam(
+            (matchRequested ?? matchSaved)?.exam_key ??
+              (matchRequested ?? matchSaved)?.exam_name ??
+              (sorted[0].exam_key ?? sorted[0].exam_name),
+          )
           setFrequencyExamNames(sorted.slice(0, 5).map((exam) => exam.exam_key ?? exam.exam_name))
         }
       })
@@ -772,7 +853,7 @@ export function HomeroomScores() {
         setExams([])
         setExamsError(apiErrorMessage(err))
       })
-  }, [scopeQ, generation, examNonce, requestedExam])
+  }, [scopeQ, scopeSig, generation, examNonce, requestedExam])
 
   // 当前考试的 stats + 学生表（并行拉取，任一失败进统一错误态；只比对 dataReqRef）
   useEffect(() => {
@@ -798,6 +879,15 @@ export function HomeroomScores() {
         setStudents(st.students ?? [])
         setStudentsCoverage(st.coverage ?? s.coverage ?? null)
         setClassAverages(averages)
+        // 无显式 ?tab= 且未手工切页签时：有成绩默认学生，仅官方质量表默认对比
+        if (!tabExplicit) {
+          setActiveTab(
+            resolveDefaultHomeroomTab({
+              hasStudents: (st.students ?? []).length > 0,
+              hasClassAverages: (averages?.rows ?? []).length > 0,
+            }),
+          )
+        }
       })
       .catch((err: unknown) => {
         if (req !== dataReqRef.current) return
@@ -997,6 +1087,114 @@ export function HomeroomScores() {
 
   // 学号为默认序；每次仅按一个显示成绩字段排序，不改接口数组或成绩名次。
   const sortedStudents = useMemo(() => sortHomeroomStudents(students ?? [], studentSort), [students, studentSort])
+  const visibleStudents = useMemo(() => {
+    if (!activeBandFilter) return sortedStudents
+    const idSet = new Set(activeBandFilter.personIds)
+    return sortedStudents.filter((s) => idSet.has(String(s.person_id)))
+  }, [sortedStudents, activeBandFilter])
+
+  // 学生明细就绪后恢复返回位置与原行定位
+  useEffect(() => {
+    if (activeTab !== 'students' || students == null || !pendingRestoreRef.current) return
+    const restore = pendingRestoreRef.current
+    pendingRestoreRef.current = null
+    if (typeof window !== 'undefined' && typeof restore.scrollY === 'number') {
+      window.scrollTo({ top: restore.scrollY, behavior: 'auto' })
+    }
+    if (studentsScrollElRef.current && typeof restore.tableScrollTop === 'number') {
+      studentsScrollElRef.current.scrollTop = restore.tableScrollTop
+    }
+    if (restore.focusedPersonId && studentsScrollElRef.current) {
+      const row = studentsScrollElRef.current.querySelector(
+        `[data-person-id="${restore.focusedPersonId}"]`,
+      )
+      if (row && typeof row.scrollIntoView === 'function') {
+        row.scrollIntoView({ block: 'nearest' })
+      }
+    }
+  }, [activeTab, students])
+
+  const persistHomeroomState = useCallback(
+    (overrides?: Partial<{
+      tab: HomeroomPrimaryTab
+      distSource: DistributionSource
+      distSection: DistributionSection
+      scoreBasis: ScoreBasisMode
+      activeBandFilter: ActiveBandFilter | null
+      focusedPersonId: string | null
+      exam: string | null
+    }>) => {
+      saveScoresState('homeroom', scopeSig, {
+        exam: overrides?.exam !== undefined ? overrides.exam : selectedExam,
+        tab: overrides?.tab ?? activeTab,
+        distSource: overrides?.distSource ?? distSource,
+        distSection: overrides?.distSection ?? distSection,
+        scoreBasis: overrides?.scoreBasis ?? scoreBasis,
+        activeBandFilter:
+          overrides?.activeBandFilter !== undefined ? overrides.activeBandFilter : activeBandFilter,
+        focusedPersonId:
+          overrides?.focusedPersonId !== undefined ? overrides.focusedPersonId : focusedPersonId,
+        scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+        tableScrollTop: studentsScrollElRef.current ? studentsScrollElRef.current.scrollTop : 0,
+      })
+    },
+    [scopeSig, selectedExam, activeTab, distSource, distSection, scoreBasis, activeBandFilter, focusedPersonId],
+  )
+
+  function filterStudentsFromBand(
+    label: string,
+    personIds: Array<string | number>,
+    sourceSection: DistributionSection = distSection,
+  ) {
+    const returnScrollY = typeof window !== 'undefined' ? window.scrollY : 0
+    const nextFilter: ActiveBandFilter = {
+      label,
+      personIds: personIds.map(String),
+      sourceTab: 'distribution',
+      sourceSection,
+      returnScrollY,
+    }
+    setActiveBandFilter(nextFilter)
+    setActiveTab('students')
+    setTabExplicit(true)
+    persistHomeroomState({ tab: 'students', activeBandFilter: nextFilter })
+  }
+
+  function returnToBandSource() {
+    const targetSection = activeBandFilter?.sourceSection ?? 'bands'
+    const targetY = activeBandFilter?.returnScrollY
+    setActiveTab('distribution')
+    setTabExplicit(true)
+    setDistSection(targetSection)
+    persistHomeroomState({ tab: 'distribution', distSection: targetSection })
+    if (typeof window !== 'undefined' && typeof targetY === 'number') {
+      requestAnimationFrame(() => window.scrollTo({ top: targetY, behavior: 'smooth' }))
+    }
+  }
+
+  const duanweiDisplayBands = useMemo(() => {
+    if (!duanweiBands) return []
+    return duanweiBands.complete_bands && duanweiBands.complete_bands.length > 0
+      ? duanweiBands.complete_bands
+      : duanweiBands.bands
+  }, [duanweiBands])
+
+  const rangePresets = useMemo(
+    () => rangePresetsForKind(rangeKind, focus?.config ?? null),
+    [rangeKind, focus?.config],
+  )
+
+  const frequencyScatterData = useMemo(() => {
+    if (!frequency) return []
+    return frequency.students
+      .filter((s) => s.first_value != null && s.last_value != null)
+      .map((s) => ({
+        name: s.name ?? '（未命名）',
+        first: s.first_value as number,
+        last: s.last_value as number,
+        delta: s.first_last_delta != null ? s.first_last_delta : 0,
+      }))
+  }, [frequency])
   const studentGroups = useMemo(
     () => studentSubjectGroups(subjectCols, students ?? [], classAverages?.grade),
     [subjectCols, students, classAverages?.grade],
@@ -1034,8 +1232,8 @@ export function HomeroomScores() {
   }, [students, rankTotalCols])
 
   const duanweiMaxCount = useMemo(
-    () => Math.max(...(duanweiBands?.bands ?? []).map((b) => b.count), 1),
-    [duanweiBands],
+    () => Math.max(...duanweiDisplayBands.map((b) => b.count), 1),
+    [duanweiDisplayBands],
   )
 
   const distributionChartData = useMemo(
@@ -1062,8 +1260,8 @@ export function HomeroomScores() {
   const hasExamData = selectedExam != null
 
   function exportStudentsCsv() {
-    if (sortedStudents.length === 0) return
-    const csv = buildHomeroomStudentsCsv(sortedStudents, subjectCols, totalCols, classAverages?.grade)
+    if (visibleStudents.length === 0) return
+    const csv = buildHomeroomStudentsCsv(visibleStudents, subjectCols, totalCols, classAverages?.grade)
     const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
     const anchor = document.createElement('a')
     anchor.href = url
@@ -1128,21 +1326,67 @@ export function HomeroomScores() {
         </div>
       </div>
 
-      {/* 考试选择卡（筛选控件不参与打印，U01） */}
-      <Card className="print:hidden">
-        <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-end">
+      {/* 固定上下文栏：考试、学年、班级范围与原始分/等级分口径（筛选控件不参与打印，U01） */}
+      <Card className="sticky top-0 z-30 border-slate-200/90 bg-white/95 backdrop-blur print:hidden">
+        <CardContent className="flex flex-wrap items-end gap-3 py-3">
           <ScoreYearPicker />
           <div className="space-y-1">
             <label className="text-xs font-medium text-slate-500">考试</label>
             <ExamSelect
               exams={exams ?? []}
               value={selectedExam}
-              onChange={setSelectedExam}
+              onChange={(nextExam) => {
+                setActiveBandFilter(null)
+                setTabExplicit(false)
+                setSelectedExam(nextExam)
+                persistHomeroomState({ exam: nextExam, activeBandFilter: null, focusedPersonId: null })
+              }}
               loading={loadingExams}
             />
           </div>
+          {classAverages?.current_class_num != null || scope?.cohort_size != null ? (
+            <div className="space-y-1">
+              <span className="block text-xs font-medium text-slate-500">班级范围</span>
+              <Badge variant="outline" className="h-8 px-2.5 text-xs font-medium text-slate-700">
+                {classAverages?.current_class_num != null
+                  ? `${String(classAverages.current_class_num).padStart(2, '0')}班`
+                  : `本班（${String(scope?.cohort_size != null ? scope.cohort_size : 0)} 人）`}
+              </Badge>
+            </div>
+          ) : null}
+          <div className="space-y-1">
+            <span className="block text-xs font-medium text-slate-500">分数口径</span>
+            <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="原始分或等级分口径">
+              <button
+                type="button"
+                onClick={() => {
+                  setScoreBasis('raw')
+                  persistHomeroomState({ scoreBasis: 'raw' })
+                }}
+                className={cn(
+                  'rounded px-2.5 py-1 text-xs font-medium transition-colors',
+                  scoreBasis === 'raw' ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500 hover:text-slate-700',
+                )}
+              >
+                原始分
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setScoreBasis('grade')
+                  persistHomeroomState({ scoreBasis: 'grade' })
+                }}
+                className={cn(
+                  'rounded px-2.5 py-1 text-xs font-medium transition-colors',
+                  scoreBasis === 'grade' ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500 hover:text-slate-700',
+                )}
+              >
+                等级分
+              </button>
+            </div>
+          </div>
           <p className="text-xs text-slate-400">
-            显示所选学年行政班已导入的考试（日期降序）；缺考显示「—」，不计入均分与有效数。
+            缺考显示「—」，不计入均分与有效数；筛选与页签自动记忆。
           </p>
         </CardContent>
       </Card>
@@ -1181,68 +1425,25 @@ export function HomeroomScores() {
             </Card>
           ) : (
             <>
-              <Card className="overflow-hidden">
-                <CardHeader className="pb-2">
-                  <CardTitle className="flex items-center gap-2">
-                    <BarChart3 className="h-4 w-4 text-brand-500" />
-                    排名分段
-                  </CardTitle>
-                  <CardDescription>
-                    {rankDistribution == null
-                      ? '按年级展示对应总分口径的名次分布。'
-                      : rankDistribution.grade === 1
-                        ? '高一展示主三门、五门、九门总分的名次分布。'
-                        : '高二、高三展示主三门与 3+3 总分的名次分布。'}
-                    每 40 名一档，缺少名次的口径不生成柱子。名次按学籍代码取列：学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名。
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {rankDistributionError ? (
-                    <p className="py-8 text-center text-sm text-slate-500">排名分段暂不可用：{rankDistributionError}</p>
-                  ) : rankDistribution == null ? (
-                    <Skeleton className="h-[300px] w-full" />
-                  ) : distributionChartData.length === 0 ? (
-                    <p className="py-12 text-center text-sm text-slate-500">当前考试暂无可用的总分名次</p>
-                  ) : (
-                    <div className="h-[320px] w-full" aria-label="排名分段柱状图">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={distributionChartData} margin={{ top: 12, right: 12, left: -18, bottom: 28 }}>
-                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                          <XAxis dataKey="band" tick={{ fontSize: 11, fill: '#64748b' }} angle={-28} textAnchor="end" interval={0} height={66} />
-                          <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} />
-                          <Tooltip cursor={{ fill: '#f8fafc' }} />
-                          <Legend wrapperStyle={{ fontSize: 12 }} />
-                          {rankDistribution.series.map((series) => (
-                            <Bar
-                              key={series.total_type}
-                              dataKey={series.total_type}
-                              name={`${series.total_type}总分`}
-                              fill={distributionColors[series.total_type] ?? '#64748b'}
-                              radius={[3, 3, 0, 0]}
-                              maxBarSize={24}
-                            />
-                          ))}
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-
-              <Tabs defaultValue={initialTab} className="space-y-4">
+              {/* Issue #9：班主任成绩页收敛为 4 个主入口（学生 / 分布 / 对比 / 跟进）；
+                  旧 7 页签 URL 参数自动映射到对应主入口与子视图。 */}
+              <Tabs
+                value={activeTab}
+                onValueChange={(value) => {
+                  if (!SCORES_TABS.has(value)) return
+                  const next = value as HomeroomPrimaryTab
+                  setActiveTab(next)
+                  setTabExplicit(true)
+                  persistHomeroomState({ tab: next })
+                }}
+                className="space-y-4"
+              >
                 <TabsList className="h-auto w-full justify-start gap-1 overflow-x-auto rounded-xl bg-slate-100/80 p-1 print:hidden">
-                  <TabsTrigger value="averages" className="whitespace-nowrap">班级均分表</TabsTrigger>
-                  <TabsTrigger value="students" className="whitespace-nowrap">学生成绩明细表</TabsTrigger>
-                  <TabsTrigger value="bands" className="whitespace-nowrap">名次段分布</TabsTrigger>
-                  <TabsTrigger value="duanwei" className="whitespace-nowrap">段位分布</TabsTrigger>
-                  <TabsTrigger value="frequency" className="whitespace-nowrap">排名频次统计</TabsTrigger>
-                  <TabsTrigger value="range" className="whitespace-nowrap">排名区间筛选</TabsTrigger>
-                  <TabsTrigger value="focus" className="whitespace-nowrap">重点关注</TabsTrigger>
+                  <TabsTrigger value="students" className="whitespace-nowrap">学生</TabsTrigger>
+                  <TabsTrigger value="distribution" className="whitespace-nowrap">分布</TabsTrigger>
+                  <TabsTrigger value="compare" className="whitespace-nowrap">对比</TabsTrigger>
+                  <TabsTrigger value="followup" className="whitespace-nowrap">跟进</TabsTrigger>
                 </TabsList>
-
-                <TabsContent value="averages" className="space-y-4">
-                  <ClassAveragesTable data={classAverages} />
-                </TabsContent>
 
                 <TabsContent value="students">
               {/* 学生成绩明细表（2026-10-19 表头按学校导出重制；2026-10-28 学科分数旁
@@ -1261,8 +1462,9 @@ export function HomeroomScores() {
                       <Button variant="outline" size="sm" disabled={studentSort.kind === 'id'} onClick={() => setStudentSort({ kind: 'id' })}>
                         恢复学号升序
                       </Button>
-                      <Button variant="outline" size="sm" disabled={sortedStudents.length === 0} onClick={exportStudentsCsv}>
-                        <Download className="h-4 w-4" />导出明细
+                      <Button variant="outline" size="sm" disabled={visibleStudents.length === 0} onClick={exportStudentsCsv}>
+                        <Download className="h-4 w-4" />
+                        {activeBandFilter ? `导出筛选明细（${String(visibleStudents.length)}）` : '导出明细'}
                       </Button>
                     </div>
                   </div>
@@ -1275,6 +1477,34 @@ export function HomeroomScores() {
                   {studentsCoverageText ? (
                     <p className="text-xs text-slate-500">{studentsCoverageText}</p>
                   ) : null}
+                  {activeBandFilter ? (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-200 bg-brand-50/70 px-3 py-2 text-xs text-brand-800 print:hidden">
+                      <span>
+                        当前区间筛选：<strong>{activeBandFilter.label}</strong>（命中 {String(visibleStudents.length)} 人，导出与当前列表一致）
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {activeBandFilter.sourceTab === 'distribution' ? (
+                          <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={returnToBandSource}>
+                            <ArrowLeft className="h-3.5 w-3.5" />
+                            返回原分布位置
+                          </Button>
+                        ) : null}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => {
+                            setActiveBandFilter(null)
+                            persistHomeroomState({ activeBandFilter: null })
+                          }}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          清除筛选
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
                 </CardHeader>
                 <CardContent>
                   {students == null ? (
@@ -1283,12 +1513,18 @@ export function HomeroomScores() {
                       <Skeleton className="h-8 w-full" />
                       <Skeleton className="h-8 w-2/3" />
                     </div>
-                  ) : students.length === 0 ? (
+                  ) : visibleStudents.length === 0 ? (
                     <div className="py-8 text-center">
                       <Users className="mx-auto h-8 w-8 text-slate-300" />
-                      <p className="mt-2 text-sm text-slate-600">本场考试暂无本班学生成绩</p>
+                      <p className="mt-2 text-sm text-slate-600">
+                        {activeBandFilter ? '当前区间筛选下暂无学生' : '本场考试暂无本班学生成绩'}
+                      </p>
                       <p className="mt-1 text-xs text-slate-400">
-                        可能名册为空或尚未导入该场成绩；空范围不会扩展到全年级。
+                        {activeBandFilter
+                          ? '可点击上方「清除筛选」查看全部学生，或返回原分布位置。'
+                          : classAverages && classAverages.rows.length > 0
+                            ? '本场仅导入了官方班级均分表，可切换到「对比」查看全年级班级均分表。'
+                            : '可能名册为空或尚未导入该场成绩；空范围不会扩展到全年级。'}
                       </p>
                     </div>
                   ) : (
@@ -1348,19 +1584,24 @@ export function HomeroomScores() {
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {sortedStudents.map((s, idx) => {
+                          {visibleStudents.map((s, idx) => {
                             const key = String(s.person_id)
                             const expanded = expandedPerson === key
+                            const isFocused = focusedPersonId === key
                             // 趋势数据按 person_id 守卫：切换人选的瞬间绝不闪现上一个人的数据
                             const trendsForPerson =
                               trends != null && String(trends.person_id) === key ? trends : null
                             return (
                               <Fragment key={key}>
                                 <TableRow
-                                  className="cursor-pointer"
+                                  data-person-id={key}
+                                  className={cn('cursor-pointer', isFocused && 'bg-brand-50/70 ring-1 ring-inset ring-brand-200')}
                                   data-stripe={idx % 2 === 1}
                                   aria-expanded={expanded}
-                                  onClick={() => setExpandedPerson(expanded ? null : key)}
+                                  onClick={() => {
+                                    setFocusedPersonId(key)
+                                    setExpandedPerson(expanded ? null : key)
+                                  }}
                                 >
                                   <TableCell className={cn('sticky left-0 z-10 w-24 whitespace-nowrap border-r text-xs tabular-nums text-slate-500', tableStyles.stickyCol)}>
                                     {displayStudentId(s.alias) || '—'}
@@ -1372,7 +1613,18 @@ export function HomeroomScores() {
                                     {s.xueji != null ? String(s.xueji) : '—'}
                                   </TableCell>
                                   <TableCell className={cn('sticky left-24 z-10 w-20 whitespace-nowrap border-r text-sm font-medium text-slate-900', tableStyles.stickyCol)}>
-                                    {s.name ?? '（未命名）'}
+                                    <Link
+                                      href={`/homeroom/students/${encodeURIComponent(key)}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        setFocusedPersonId(key)
+                                        persistHomeroomState({ focusedPersonId: key })
+                                      }}
+                                      className="text-brand-700 underline decoration-brand-200 underline-offset-4 hover:text-brand-900"
+                                      title="查看学生个人档案（返回可定位原行）"
+                                    >
+                                      {s.name ?? '（未命名）'}
+                                    </Link>
                                   </TableCell>
                                   {studentGroups.flatMap((g) => {
                                     if (!g.paired) {
@@ -1509,433 +1761,772 @@ export function HomeroomScores() {
               </Card>
                 </TabsContent>
 
-                <TabsContent value="frequency">
-                  <Card>
-                    <CardHeader>
-                      <CardTitle>排名频次统计</CardTitle>
-                      <CardDescription>
-                        多场考试按年级百分位、精确等级分或总分名次档统计每名学生的落点次数。总分名次按学籍代码取列（学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名），单科口径统计全部学生。
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className="space-y-5">
-                      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_220px]">
-                        <div>
-                          <p className="mb-2 text-xs font-medium text-slate-500">选择考试（可多选）</p>
-                          <div className="flex flex-wrap gap-2">
-                            {(exams ?? []).map((exam) => {
-                              const checked = frequencyExamNames.includes(exam.exam_key ?? exam.exam_name)
-                              return (
-                                <label
-                                  key={exam.exam_key ?? exam.exam_name}
-                                  className={cn(
-                                    'flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs transition-colors',
-                                    checked
-                                      ? 'border-brand-200 bg-brand-50 text-brand-700'
-                                      : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300',
-                                  )}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() =>
-                                      setFrequencyExamNames((current) => {
-                                        if (checked) {
-                                          return current.length === 1
-                                            ? current
-                                            : current.filter((name) => name !== (exam.exam_key ?? exam.exam_name))
+                {/* 分布入口：统一学校原表与本班现算切换 + 区间筛选 + 多场频次 */}
+                <TabsContent value="distribution" className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2 print:hidden">
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="分布视图切换">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={distSection === 'bands' ? 'default' : 'outline'}
+                        onClick={() => {
+                          setDistSection('bands')
+                          persistHomeroomState({ distSection: 'bands' })
+                        }}
+                      >
+                        分段分布（原表 / 本班现算）
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={distSection === 'range' ? 'default' : 'outline'}
+                        onClick={() => {
+                          setDistSection('range')
+                          persistHomeroomState({ distSection: 'range' })
+                        }}
+                      >
+                        排名区间筛选
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={distSection === 'frequency' ? 'default' : 'outline'}
+                        onClick={() => {
+                          setDistSection('frequency')
+                          persistHomeroomState({ distSection: 'frequency' })
+                        }}
+                      >
+                        排名频次统计
+                      </Button>
+                    </div>
+                    {distSection === 'bands' ? (
+                      <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5" role="group" aria-label="学校原表与本班现算切换">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDistSource('class')
+                            persistHomeroomState({ distSource: 'class' })
+                          }}
+                          className={cn(
+                            'rounded px-2.5 py-1 text-xs font-medium transition-colors',
+                            distSource === 'class' ? 'bg-brand-600 text-white' : 'text-slate-600 hover:text-slate-900',
+                          )}
+                        >
+                          本班现算
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDistSource('official')
+                            persistHomeroomState({ distSource: 'official' })
+                          }}
+                          className={cn(
+                            'rounded px-2.5 py-1 text-xs font-medium transition-colors',
+                            distSource === 'official' ? 'bg-brand-600 text-white' : 'text-slate-600 hover:text-slate-900',
+                          )}
+                        >
+                          学校原表
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {distSection === 'bands' ? (
+                    distSource === 'official' ? (
+                      /* 名次段分布（2026-10-19）：读导入的名次段表（3+3总分/主三门两口径）；
+                         表格为学校名次段表原样（行=班级，列=段）。 */
+                      <Card>
+                        <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          <div>
+                            <CardTitle>名次段分布（学校原表）</CardTitle>
+                            <CardDescription>
+                              {rankBands != null && rankBands.classes.length > 0
+                                ? `${rankBands.exam_name} · ${rankBands.total_type} 口径 · 全年级 ${String(rankBands.grade_bands.reduce((sum, b) => sum + b.count, 0))} 人；分段按导入的名次段表。`
+                                : '按导入的《3+3总分名次段》《主三门名次段》表展示各班名次段人数。'}
+                            </CardDescription>
+                          </div>
+                          {rankBands != null && rankBands.available_total_types.length > 0 ? (
+                            <Select
+                              value={rankBandsMetric ?? rankBands.total_type ?? undefined}
+                              onValueChange={setRankBandsMetric}
+                            >
+                              <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="名次段口径">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {rankBands.available_total_types.map((tt) => (
+                                  <SelectItem key={tt} value={tt}>
+                                    {tt === '3+3' ? '3+3总分' : `${tt}总分`}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          ) : null}
+                        </CardHeader>
+                        <CardContent>
+                          {rankBandsError ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-sm text-slate-600">{rankBandsError}</p>
+                              <Button variant="outline" size="sm" onClick={() => setRankBandsNonce((n) => n + 1)}>
+                                重试
+                              </Button>
+                            </div>
+                          ) : rankBands == null ? (
+                            <Skeleton className="h-40 w-full" />
+                          ) : rankBands.classes.length === 0 ? (
+                            <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-3">
+                              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                              <div>
+                                <p className="text-sm font-medium text-slate-600">本场考试尚未导入名次段表</p>
+                                <p className="mt-0.5 text-xs text-slate-400">
+                                  请到「数据上传」随考试上传学校的《3+3总分名次段表》与《主三门名次段表》，或切换上方「本班现算」查看完整分段。
+                                </p>
+                              </div>
+                            </div>
+                          ) : (
+                            <RankBandsPanel data={rankBands} />
+                          )}
+                        </CardContent>
+                      </Card>
+                    ) : (
+                      <div className="space-y-4">
+                        {/* 段位分布（本班现算）：完整覆盖高分段 / 其他有名次（81–399名）/ 临界段 / 薄弱段 + 累计 + 无名次，点击筛人 */}
+                        <Card>
+                          <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                            <div>
+                              <CardTitle>段位分布（本班现算）</CardTitle>
+                              <CardDescription>
+                                按成绩明细表名次计算（学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；悬浮分段条可查看段内学生名单，完整展示累计、其他有名次及无名次，点击任一区间直接筛选学生明细。
+                              </CardDescription>
+                            </div>
+                            {duanweiOptions.length > 0 ? (
+                              <Select value={activeDuanwei ?? undefined} onValueChange={setBandMetric}>
+                                <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="段位口径">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {duanweiOptions.map((o) => (
+                                    <SelectItem key={o.value} value={o.value}>
+                                      {o.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            ) : null}
+                          </CardHeader>
+                          <CardContent>
+                            {duanweiError && duanweiUnavailable ? (
+                              /* 契约 p3 §2.1 v2.1（F10）：无名次口径时 409，呈现「不可计算」
+                                 提示卡而非错误分段或永久骨架 */
+                              <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-3">
+                                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                                <div>
+                                  <p className="text-sm font-medium text-slate-600">段位不可计算（无名次口径）</p>
+                                  <p className="mt-0.5 text-xs text-slate-400">
+                                    当前口径的学生没有名次数据；导入带排名的成绩明细表后可计算。
+                                  </p>
+                                </div>
+                              </div>
+                            ) : duanweiError ? (
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-sm text-slate-600">{duanweiError}</p>
+                                <Button variant="outline" size="sm" onClick={() => setDuanweiNonce((n) => n + 1)}>
+                                  重试
+                                </Button>
+                              </div>
+                            ) : duanweiBands == null ? (
+                              <Skeleton className="h-32 w-full" />
+                            ) : duanweiDisplayBands.length === 0 ? (
+                              <p className="py-6 text-center text-sm text-slate-500">
+                                当前口径暂无段位数据（该场可能全部缺考或尚未导入）。
+                              </p>
+                            ) : (
+                              /* 2026-10-23 + Issue #9：悬浮展示名单，点击区间筛人；完整显示累计、其他有名次与无名次 */
+                              <TooltipProvider delayDuration={150}>
+                                <ul className="space-y-2.5">
+                                  {duanweiDisplayBands.map((b) => {
+                                    const pct = Math.round((b.count / duanweiMaxCount) * 100)
+                                    const denom = duanweiBands.denominator ?? duanweiDisplayBands.reduce((sum, x) => sum + x.count, 0)
+                                    const namesLabel = (b.names ?? []).filter(Boolean).join('、')
+                                    const clickable = b.count > 0 && b.students.length > 0
+                                    const track = (
+                                      <div className={cn('h-3 flex-1 overflow-hidden rounded-full bg-slate-100', clickable ? 'cursor-pointer' : 'cursor-default')}>
+                                        <div
+                                          className={cn(
+                                            'h-full rounded-full transition-all',
+                                            b.kind === 'gap'
+                                              ? 'bg-gradient-to-r from-slate-400 to-slate-500'
+                                              : 'bg-gradient-to-r from-[#1f7fd6] to-[#35b9e9]',
+                                          )}
+                                          style={{ width: `${String(pct)}%` }}
+                                        />
+                                      </div>
+                                    )
+                                    return (
+                                      <li key={b.label} className="flex flex-wrap items-center gap-3 rounded-md px-1 py-0.5 hover:bg-slate-50">
+                                        <button
+                                          type="button"
+                                          disabled={!clickable}
+                                          onClick={() => clickable && filterStudentsFromBand(b.label, b.students, 'bands')}
+                                          className={cn(
+                                            'w-48 shrink-0 truncate text-left text-xs',
+                                            clickable ? 'font-medium text-brand-700 hover:underline' : 'text-slate-500',
+                                          )}
+                                          title={clickable ? `点击在学生明细中筛选：${b.label}` : b.label}
+                                        >
+                                          {b.label}
+                                        </button>
+                                        {b.count > 0 ? (
+                                          <UITooltip>
+                                            <TooltipTrigger asChild>
+                                              <div
+                                                className="flex-1"
+                                                onClick={() => clickable && filterStudentsFromBand(b.label, b.students, 'bands')}
+                                              >
+                                                {track}
+                                              </div>
+                                            </TooltipTrigger>
+                                            <TooltipContent sideOffset={6} className="max-w-[320px] whitespace-normal">
+                                              <p className="font-medium">
+                                                {b.label} · {String(b.count)} 人（点击筛人）
+                                              </p>
+                                              {namesLabel ? (
+                                                <p className="mt-1 leading-relaxed text-slate-600">{namesLabel}</p>
+                                              ) : null}
+                                            </TooltipContent>
+                                          </UITooltip>
+                                        ) : (
+                                          track
+                                        )}
+                                        <span className="w-44 shrink-0 text-right text-xs tabular-nums text-slate-600">
+                                          {String(b.count)} 人{denom > 0 ? ` · ${((b.count / denom) * 100).toFixed(1)}%` : ''}
+                                          {b.cumulative != null ? (
+                                            <span className="ml-1.5 text-slate-400">
+                                              累计 {String(b.cumulative)}{b.cumulative_pct != null ? ` (${b.cumulative_pct.toFixed(1)}%)` : ''}
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                      </li>
+                                    )
+                                  })}
+                                  {duanweiBands.unranked ? (
+                                    <li className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs text-slate-500">
+                                      <button
+                                        type="button"
+                                        disabled={duanweiBands.unranked.count === 0}
+                                        onClick={() =>
+                                          duanweiBands.unranked &&
+                                          duanweiBands.unranked.count > 0 &&
+                                          filterStudentsFromBand(duanweiBands.unranked.label, duanweiBands.unranked.students, 'bands')
                                         }
-                                        return [...current, exam.exam_key ?? exam.exam_name]
-                                      })
-                                    }
-                                  />
-                                  {exam.exam_name}
-                                </label>
+                                        className={cn(
+                                          'text-left',
+                                          duanweiBands.unranked.count > 0 ? 'font-medium text-amber-700 hover:underline' : 'text-slate-400',
+                                        )}
+                                      >
+                                        {duanweiBands.unranked.label}
+                                      </button>
+                                      <span className="tabular-nums">
+                                        {String(duanweiBands.unranked.count)} 人
+                                        {duanweiBands.cohort_size ? ` / 范围 ${String(duanweiBands.cohort_size)} 人` : ''}
+                                      </span>
+                                    </li>
+                                  ) : null}
+                                </ul>
+                              </TooltipProvider>
+                            )}
+                          </CardContent>
+                        </Card>
+
+                        {/* 名次 40 人一档柱状图（点击柱子可直接筛人） */}
+                        <Card className="overflow-hidden">
+                          <CardHeader className="pb-2">
+                            <CardTitle className="flex items-center gap-2">
+                              <BarChart3 className="h-4 w-4 text-brand-500" />
+                              排名分段
+                            </CardTitle>
+                            <CardDescription>
+                              {rankDistribution == null
+                                ? '按年级展示对应总分口径的名次分布。'
+                                : rankDistribution.grade === 1
+                                  ? '高一展示主三门、五门、九门总分的名次分布。'
+                                  : '高二、高三展示主三门与 3+3 总分的名次分布。'}
+                              每 40 名一档，缺少名次的口径不生成柱子。名次按学籍代码取列：学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名。点击柱子可筛选该档学生。
+                            </CardDescription>
+                          </CardHeader>
+                          <CardContent>
+                            {rankDistributionError ? (
+                              <p className="py-8 text-center text-sm text-slate-500">排名分段暂不可用：{rankDistributionError}</p>
+                            ) : rankDistribution == null ? (
+                              <Skeleton className="h-[300px] w-full" />
+                            ) : distributionChartData.length === 0 ? (
+                              <p className="py-12 text-center text-sm text-slate-500">当前考试暂无可用的总分名次</p>
+                            ) : (
+                              <div className="h-[320px] w-full" aria-label="排名分段柱状图">
+                                <ResponsiveContainer width="100%" height="100%">
+                                  <BarChart data={distributionChartData} margin={{ top: 12, right: 12, left: -18, bottom: 28 }}>
+                                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                                    <XAxis dataKey="band" tick={{ fontSize: 11, fill: '#64748b' }} angle={-28} textAnchor="end" interval={0} height={66} />
+                                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} />
+                                    <Tooltip cursor={{ fill: '#f8fafc' }} />
+                                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                                    {rankDistribution.series.map((series) => (
+                                      <Bar
+                                        key={series.total_type}
+                                        dataKey={series.total_type}
+                                        name={`${series.total_type}总分`}
+                                        fill={distributionColors[series.total_type] ?? '#64748b'}
+                                        radius={[3, 3, 0, 0]}
+                                        maxBarSize={24}
+                                        className="cursor-pointer"
+                                        onClick={(_barData, index) => {
+                                          const bin = rankDistribution.bins[index]
+                                          const ids = bin ? series.students_by_bin?.[bin.key] : undefined
+                                          if (bin && ids && ids.length > 0) {
+                                            filterStudentsFromBand(`${series.total_type}总分 ${bin.label}`, ids, 'bands')
+                                          }
+                                        }}
+                                      />
+                                    ))}
+                                  </BarChart>
+                                </ResponsiveContainer>
+                              </div>
+                            )}
+                          </CardContent>
+                        </Card>
+                      </div>
+                    )
+                  ) : null}
+
+                  {distSection === 'range' ? (
+                    <Card>
+                      <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                        <div>
+                          <CardTitle className="flex items-center gap-2"><Search className="h-4 w-4 text-brand-500" />排名区间筛选</CardTitle>
+                          <CardDescription>
+                            按指标类型筛选：总分按名次（学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；语数英与高一各学科按年级排名百分位（前%，越小越靠前）；加三学科按等级分（40–70）。同时显示本班名次；筛选依据值缺失的学生不进名单。
+                          </CardDescription>
+                        </div>
+                        {rankRange && rankRange.students.length > 0 ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="shrink-0 print:hidden"
+                            onClick={() =>
+                              filterStudentsFromBand(
+                                `${rankRange.metric_label} ${String(rangeMin)}–${String(rangeMax)}`,
+                                rankRange.students.map((s) => s.person_id),
+                                'range',
                               )
-                            })}
+                            }
+                          >
+                            <Filter className="h-3.5 w-3.5" />
+                            在学生表中筛选（{String(rankRange.students.length)} 人）
+                          </Button>
+                        ) : null}
+                      </CardHeader>
+                      <CardContent className="space-y-5">
+                        {/* 常用区间快选（排名 / 前百分比 / 等级分） */}
+                        <div className="flex flex-wrap items-center gap-1.5 print:hidden">
+                          <span className="text-xs font-medium text-slate-500">常用区间：</span>
+                          {rangePresets.map((preset) => (
+                            <Button
+                              key={preset.id}
+                              type="button"
+                              size="sm"
+                              variant={rangeMin === preset.min && rangeMax === preset.max ? 'default' : 'outline'}
+                              className="h-7 px-2.5 text-xs"
+                              onClick={() => {
+                                setRangeMin(preset.min)
+                                setRangeMax(preset.max)
+                              }}
+                            >
+                              {preset.label}
+                            </Button>
+                          ))}
+                        </div>
+                        <div className="grid gap-3 sm:grid-cols-3">
+                          <div>
+                            <p className="mb-1.5 text-xs font-medium text-slate-500">指标</p>
+                            <Select
+                              value={rangeMetric ?? undefined}
+                              onValueChange={(value) => {
+                                // 跨类型切换（名次/前%/等级分）时区间单位变了，
+                                // 沿用旧数值会立刻 422，重置为该类型默认区间。
+                                const nextKind = rangeMetrics.find((metric) => metric.value === value)?.kind ?? 'total_rank'
+                                if (nextKind !== rangeKind) {
+                                  const next = RANGE_KIND_BOUNDS[nextKind]
+                                  setRangeMin(next.defMin)
+                                  setRangeMax(next.defMax)
+                                }
+                                setRangeMetric(value)
+                              }}
+                            >
+                              <SelectTrigger aria-label="排名区间指标"><SelectValue placeholder="选择指标" /></SelectTrigger>
+                              <SelectContent>
+                                {rangeMetrics.map((metric) => (
+                                  <SelectItem key={metric.value} value={metric.value}>{metric.label}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <label className="text-xs font-medium text-slate-500">
+                            {rangeBounds.minLabel}
+                            <Input className="mt-1.5" inputMode="numeric" value={rangeMin} onChange={(event) => setRangeMin(Math.min(rangeBounds.hi, Math.max(rangeBounds.lo, Number(event.target.value) || rangeBounds.lo)))} />
+                          </label>
+                          <label className="text-xs font-medium text-slate-500">
+                            {rangeBounds.maxLabel}
+                            <Input className="mt-1.5" inputMode="numeric" value={rangeMax} onChange={(event) => setRangeMax(Math.min(rangeBounds.hi, Math.max(rangeMin, Number(event.target.value) || rangeMin)))} />
+                          </label>
+                        </div>
+                        {rankRangeError ? (
+                          <p className="py-8 text-center text-sm text-slate-500">排名区间暂不可用：{rankRangeError}</p>
+                        ) : rankRange == null ? (
+                          <Skeleton className="h-40 w-full" />
+                        ) : rankRange.students.length === 0 ? (
+                          <p className="py-8 text-center text-sm text-slate-500">当前区间暂无学生</p>
+                        ) : (
+                          <div className="overflow-x-auto">
+                            <Table>
+                              <TableHeader>
+                                <TableRow>
+                                  <TableHead>学生</TableHead>
+                                  <TableHead>别名</TableHead>
+                                  <TableHead className="text-right">成绩</TableHead>
+                                  <TableHead className="text-right">班级名次</TableHead>
+                                  <TableHead className="text-right">{rangeKind === 'subject_percentile' ? '年级前%' : rangeKind === 'subject_grade_score' ? '等级分' : '年级名次'}</TableHead>
+                                </TableRow>
+                              </TableHeader>
+                              <TableBody>
+                                {rankRange.students.map((student) => (
+                                  <TableRow key={String(student.person_id)}>
+                                    <TableCell className="font-medium">{student.name ?? '（未命名）'}</TableCell>
+                                    <TableCell className="text-xs text-slate-500">{student.alias ?? '—'}</TableCell>
+                                    <TableCell className="text-right tabular-nums">{formatScore(student.score)}</TableCell>
+                                    <TableCell className="text-right tabular-nums">{student.class_rank ?? '—'}</TableCell>
+                                    <TableCell className="text-right font-medium tabular-nums">
+                                      {rangeKind === 'subject_percentile'
+                                        ? (student.metric_value != null ? `${student.metric_value}%` : '—')
+                                        : rangeKind === 'subject_grade_score'
+                                          ? (student.metric_value ?? '—')
+                                          : (student.year_rank ?? '—')}
+                                    </TableCell>
+                                  </TableRow>
+                                ))}
+                              </TableBody>
+                            </Table>
+                          </div>
+                        )}
+                        {rankRangeCoverageText ? <p className="text-xs text-slate-500">{rankRangeCoverageText}</p> : null}
+                        {rankRange ? <p className="text-xs text-slate-400">{rankRange.metric_note}</p> : null}
+                      </CardContent>
+                    </Card>
+                  ) : null}
+
+                  {distSection === 'frequency' ? (
+                    <Card>
+                      <CardHeader>
+                        <CardTitle>排名频次统计</CardTitle>
+                        <CardDescription>
+                          多场考试先展示有效次数与缺考数，完整矩阵、散点图与首末差收于下方高级查询。总分名次按学籍代码取列（学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名），单科口径统计全部学生。
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="space-y-5">
+                        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_220px]">
+                          <div>
+                            <p className="mb-2 text-xs font-medium text-slate-500">选择考试（可多选）</p>
+                            <div className="flex flex-wrap gap-2">
+                              {(exams ?? []).map((exam) => {
+                                const checked = frequencyExamNames.includes(exam.exam_key ?? exam.exam_name)
+                                return (
+                                  <label
+                                    key={exam.exam_key ?? exam.exam_name}
+                                    className={cn(
+                                      'flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs transition-colors',
+                                      checked
+                                        ? 'border-brand-200 bg-brand-50 text-brand-700'
+                                        : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300',
+                                    )}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setFrequencyExamNames((current) => {
+                                          if (checked) {
+                                            return current.length === 1
+                                              ? current
+                                              : current.filter((name) => name !== (exam.exam_key ?? exam.exam_name))
+                                          }
+                                          return [...current, exam.exam_key ?? exam.exam_name]
+                                        })
+                                      }
+                                    />
+                                    {exam.exam_name}
+                                  </label>
+                                )
+                              })}
+                            </div>
+                          </div>
+                          <div>
+                            <p className="mb-2 text-xs font-medium text-slate-500">选择指标</p>
+                            <Select value={frequencyMetric ?? undefined} onValueChange={setFrequencyMetric}>
+                              <SelectTrigger aria-label="排名频次指标"><SelectValue placeholder="选择指标" /></SelectTrigger>
+                              <SelectContent>
+                                {frequencyMetrics.map((metric) => (
+                                  <SelectItem key={metric.value} value={metric.value}>{metric.label}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
                           </div>
                         </div>
-                        <div>
-                          <p className="mb-2 text-xs font-medium text-slate-500">选择指标</p>
-                          <Select value={frequencyMetric ?? undefined} onValueChange={setFrequencyMetric}>
-                            <SelectTrigger aria-label="排名频次指标"><SelectValue placeholder="选择指标" /></SelectTrigger>
-                            <SelectContent>
-                              {frequencyMetrics.map((metric) => (
-                                <SelectItem key={metric.value} value={metric.value}>{metric.label}</SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      </div>
-                      {frequencyError ? (
-                        <p className="py-8 text-center text-sm text-slate-500">排名频次暂不可用：{frequencyError}</p>
-                      ) : frequency == null ? (
-                        <Skeleton className="h-48 w-full" />
-                      ) : frequency.students.length === 0 ? (
-                        <p className="py-8 text-center text-sm text-slate-500">所选考试与指标暂无可统计数据</p>
-                      ) : (
-                        <div className="max-h-[70vh] overflow-x-auto">
-                          {/* 2026-10-23 表头冻结：限高滚动容器在本层；内层 Table 默认包装也是
-                              overflow-auto（同样产生滚动容器，sticky 会绑错对象），改 overflow-visible
-                              让表头 sticky 绑定到本外层 —— 与教学分数段/学生表同款。
-                              表头底色由全局 thead th 渐变提供（不透明，滑过的行不会透出）。 */}
-                          <Table wrapperClassName="overflow-visible">
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="sticky top-0 z-20 whitespace-nowrap">学生</TableHead>
-                                <TableHead className="sticky top-0 z-20 whitespace-nowrap">别名</TableHead>
-                                {frequency.bins.map((bin) => (
-                                  <TableHead key={bin.key} className="sticky top-0 z-20 whitespace-nowrap text-right">{bin.label}</TableHead>
-                                ))}
-                                <TableHead className="sticky top-0 z-20 whitespace-nowrap text-right">有效次数</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {frequency.students.map((student) => (
-                                <TableRow key={String(student.person_id)}>
-                                  <TableCell className="whitespace-nowrap font-medium">{student.name ?? '（未命名）'}</TableCell>
-                                  <TableCell className="whitespace-nowrap text-xs text-slate-500">{student.alias ?? '—'}</TableCell>
-                                  {frequency.bins.map((bin) => (
-                                    <TableCell key={bin.key} className="text-right tabular-nums">{student.counts[bin.key] || 0}</TableCell>
+                        {frequencyError ? (
+                          <p className="py-8 text-center text-sm text-slate-500">排名频次暂不可用：{frequencyError}</p>
+                        ) : frequency == null ? (
+                          <Skeleton className="h-48 w-full" />
+                        ) : frequency.students.length === 0 ? (
+                          <p className="py-8 text-center text-sm text-slate-500">所选考试与指标暂无可统计数据</p>
+                        ) : (
+                          <>
+                            <div className="max-h-[70vh] overflow-x-auto">
+                              {/* 2026-10-23 表头冻结：限高滚动容器在本层；内层 Table 默认包装也是
+                                  overflow-auto（同样产生滚动容器，sticky 会绑错对象），改 overflow-visible
+                                  让表头 sticky 绑定到本外层 —— 与教学分数段/学生表同款。
+                                  表头底色由全局 thead th 渐变提供（不透明，滑过的行不会透出）。 */}
+                              <Table wrapperClassName="overflow-visible">
+                                <TableHeader>
+                                  <TableRow>
+                                    <TableHead className="sticky top-0 z-20 whitespace-nowrap">学生</TableHead>
+                                    <TableHead className="sticky top-0 z-20 whitespace-nowrap">别名</TableHead>
+                                    {frequency.bins.map((bin) => (
+                                      <TableHead key={bin.key} className="sticky top-0 z-20 whitespace-nowrap text-right">{bin.label}</TableHead>
+                                    ))}
+                                    <TableHead className="sticky top-0 z-20 whitespace-nowrap text-right">有效次数</TableHead>
+                                    <TableHead className="sticky top-0 z-20 whitespace-nowrap text-right">缺考数</TableHead>
+                                  </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                  {frequency.students.map((student) => (
+                                    <TableRow key={String(student.person_id)}>
+                                      <TableCell className="whitespace-nowrap font-medium">{student.name ?? '（未命名）'}</TableCell>
+                                      <TableCell className="whitespace-nowrap text-xs text-slate-500">{student.alias ?? '—'}</TableCell>
+                                      {frequency.bins.map((bin) => (
+                                        <TableCell key={bin.key} className="text-right tabular-nums">{student.counts[bin.key] || 0}</TableCell>
+                                      ))}
+                                      <TableCell className="text-right font-medium tabular-nums">
+                                        {String(student.total_count)}
+                                        {student.selected_exam_count ? (
+                                          <span className="ml-0.5 text-[11px] font-normal text-slate-400">/{String(student.selected_exam_count)}</span>
+                                        ) : null}
+                                      </TableCell>
+                                      <TableCell className="text-right tabular-nums text-amber-700">
+                                        {String(student.absent_count != null ? student.absent_count : 0)}
+                                      </TableCell>
+                                    </TableRow>
                                   ))}
-                                  <TableCell className="text-right font-medium tabular-nums">{student.total_count}</TableCell>
-                                </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      )}
-                      {frequencyCoverageText ? <p className="text-xs text-slate-500">{frequencyCoverageText}</p> : null}
-                      {frequency ? <p className="text-xs text-slate-400">{frequency.metric_note}</p> : null}
-                    </CardContent>
-                  </Card>
+                                </TableBody>
+                              </Table>
+                            </div>
+
+                            {/* 高级查询：完整矩阵、首末散点图、首末差 */}
+                            <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <p className="text-xs font-semibold text-slate-700">高级查询（完整矩阵 / 首末散点 / 首末差）</p>
+                                  <p className="text-[11px] text-slate-500">按时间先后展开各场明细矩阵、首末场散点与首末差值。</p>
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setShowFrequencyAdvanced((v) => !v)}
+                                >
+                                  {showFrequencyAdvanced ? '收起高级查询' : '展开高级查询'}
+                                </Button>
+                              </div>
+                              {showFrequencyAdvanced ? (
+                                <div className="mt-4 space-y-5">
+                                  {/* 1. 完整矩阵 + 首末差 */}
+                                  <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                                    <Table className="text-xs">
+                                      <TableHeader>
+                                        <TableRow className="bg-slate-50">
+                                          <TableHead className="whitespace-nowrap">学生</TableHead>
+                                          {frequency.exams.map((ex) => (
+                                            <TableHead key={`${ex.exam_name}|${ex.exam_date ?? ''}`} className="whitespace-nowrap text-right">
+                                              {ex.exam_name}
+                                            </TableHead>
+                                          ))}
+                                          <TableHead className="whitespace-nowrap text-right">首场</TableHead>
+                                          <TableHead className="whitespace-nowrap text-right">末场</TableHead>
+                                          <TableHead className="whitespace-nowrap text-right">首末差</TableHead>
+                                        </TableRow>
+                                      </TableHeader>
+                                      <TableBody>
+                                        {frequency.students.map((student) => (
+                                          <TableRow key={String(student.person_id)}>
+                                            <TableCell className="whitespace-nowrap font-medium">{student.name ?? '（未命名）'}</TableCell>
+                                            {frequency.exams.map((ex) => {
+                                              const rec = (student.exam_values ?? []).find(
+                                                (v) => v.exam_name === ex.exam_name && (v.exam_date ?? null) === (ex.exam_date ?? null),
+                                              )
+                                              return (
+                                                <TableCell key={`${ex.exam_name}|${ex.exam_date ?? ''}`} className="text-right tabular-nums">
+                                                  {rec?.status === 'absent'
+                                                    ? <span className="text-amber-600">缺考</span>
+                                                    : rec?.value != null
+                                                      ? frequency.metric_kind === 'subject_percentile'
+                                                        ? `${String(rec.value)}%`
+                                                        : String(rec.value)
+                                                      : <span className="text-slate-300">—</span>}
+                                                </TableCell>
+                                              )
+                                            })}
+                                            <TableCell className="text-right tabular-nums">{formatScore(student.first_value)}</TableCell>
+                                            <TableCell className="text-right tabular-nums">{formatScore(student.last_value)}</TableCell>
+                                            <TableCell className="text-right font-medium tabular-nums">
+                                              {student.first_last_delta == null
+                                                ? '—'
+                                                : `${student.first_last_delta > 0 ? '+' : ''}${String(student.first_last_delta)}`}
+                                            </TableCell>
+                                          </TableRow>
+                                        ))}
+                                      </TableBody>
+                                    </Table>
+                                  </div>
+
+                                  {/* 2. 首末散点图 */}
+                                  {frequencyScatterData.length > 0 ? (
+                                    <div className="rounded-lg border border-slate-200 bg-white p-3">
+                                      <p className="mb-2 text-xs font-medium text-slate-600">首场 vs 末场散点分布（横轴首场、纵轴末场）</p>
+                                      <div className="h-[240px] w-full" aria-label="多场频次首末散点图">
+                                        <ResponsiveContainer width="100%" height="100%">
+                                          <ScatterChart margin={{ top: 12, right: 16, bottom: 12, left: 0 }}>
+                                            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                                            <XAxis type="number" dataKey="first" name="首场" tick={{ fontSize: 11, fill: '#64748b' }} />
+                                            <YAxis type="number" dataKey="last" name="末场" tick={{ fontSize: 11, fill: '#64748b' }} />
+                                            <ZAxis range={[48, 48]} />
+                                            <Tooltip cursor={{ strokeDasharray: '3 3' }} />
+                                            <Scatter name="学生" data={frequencyScatterData} fill="#2f73b8" />
+                                          </ScatterChart>
+                                        </ResponsiveContainer>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <p className="text-xs text-slate-400">至少需要两场有效成绩方可绘制首末散点图。</p>
+                                  )}
+                                </div>
+                              ) : null}
+                            </div>
+                          </>
+                        )}
+                        {frequencyCoverageText ? <p className="text-xs text-slate-500">{frequencyCoverageText}</p> : null}
+                        {frequency ? <p className="text-xs text-slate-400">{frequency.metric_note}</p> : null}
+                      </CardContent>
+                    </Card>
+                  ) : null}
                 </TabsContent>
 
-                <TabsContent value="range">
+                {/* 对比入口：全年级班级均分表 + 班级两场配对对比 */}
+                <TabsContent value="compare" className="space-y-4">
+                  <ClassAveragesTable data={classAverages} />
+                  <PairedComparePanel
+                    exams={exams ?? []}
+                    selectedExam={selectedExam}
+                    scopeQ={scopeQ}
+                    subjects={subjectCols}
+                    totalTypes={totalCols}
+                    scoreBasis={scoreBasis}
+                    onSelectStudent={(pid) => {
+                      setFocusedPersonId(pid)
+                      setActiveTab('students')
+                      setTabExplicit(true)
+                      persistHomeroomState({ tab: 'students', focusedPersonId: pid })
+                    }}
+                  />
+                </TabsContent>
+
+                {/* 跟进入口：重点关注名单 + B3 对接插槽 */}
+                <TabsContent value="followup" className="space-y-4">
+                  <div data-slot="homeroom-followup-b3-slot" />
                   <Card>
                     <CardHeader>
-                      <CardTitle className="flex items-center gap-2"><Search className="h-4 w-4 text-brand-500" />排名区间筛选</CardTitle>
+                      <CardTitle>重点关注名单</CardTitle>
                       <CardDescription>
-                        按指标类型筛选：总分按名次（学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；语数英与高一各学科按年级排名百分位（前%，越小越靠前）；加三学科按等级分（40–70）。同时显示本班名次；筛选依据值缺失的学生不进名单。
+                        主三门名次标注明显进退步、波动、临界段、薄弱段与稳定优秀（名次按学籍代码取列：学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；单科年级百分位较主三门落后 20 个百分点时标注严重偏科。
+                        {focus ? ` 当前明显进退步阈值 ${String(focus.config.progress_rank_threshold)} 名，波动阈值 ${String(focus.config.volatility_rank_threshold)} 名；临界段 ${String(focus.config.critical_min)}–${String(focus.config.critical_max)} 名，薄弱段从 ${String(focus.config.weak_min)} 名起。` : ''}
                       </CardDescription>
+                      {focusCoverageText ? (
+                        <p className="text-xs text-slate-500">{focusCoverageText}</p>
+                      ) : null}
                     </CardHeader>
-                    <CardContent className="space-y-5">
-                      <div className="grid gap-3 sm:grid-cols-3">
-                        <div>
-                          <p className="mb-1.5 text-xs font-medium text-slate-500">指标</p>
-                          <Select
-                            value={rangeMetric ?? undefined}
-                            onValueChange={(value) => {
-                              // 跨类型切换（名次/前%/等级分）时区间单位变了，
-                              // 沿用旧数值会立刻 422，重置为该类型默认区间。
-                              const nextKind = rangeMetrics.find((metric) => metric.value === value)?.kind ?? 'total_rank'
-                              if (nextKind !== rangeKind) {
-                                const next = RANGE_KIND_BOUNDS[nextKind]
-                                setRangeMin(next.defMin)
-                                setRangeMax(next.defMax)
-                              }
-                              setRangeMetric(value)
-                            }}
-                          >
-                            <SelectTrigger aria-label="排名区间指标"><SelectValue placeholder="选择指标" /></SelectTrigger>
-                            <SelectContent>
-                              {rangeMetrics.map((metric) => (
-                                <SelectItem key={metric.value} value={metric.value}>{metric.label}</SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                    <CardContent>
+                      {focusError ? (
+                        <p className="text-sm text-slate-500">重点关注暂不可用：{focusError}</p>
+                      ) : focus == null ? (
+                        <Skeleton className="h-24 w-full" />
+                      ) : focus.students.length === 0 ? (
+                        <div className="flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-3 text-sm text-emerald-700">
+                          <CheckCircle2 className="h-4 w-4" /> 当前考试暂无重点关注标注
                         </div>
-                        <label className="text-xs font-medium text-slate-500">
-                          {rangeBounds.minLabel}
-                          <Input className="mt-1.5" inputMode="numeric" value={rangeMin} onChange={(event) => setRangeMin(Math.min(rangeBounds.hi, Math.max(rangeBounds.lo, Number(event.target.value) || rangeBounds.lo)))} />
-                        </label>
-                        <label className="text-xs font-medium text-slate-500">
-                          {rangeBounds.maxLabel}
-                          <Input className="mt-1.5" inputMode="numeric" value={rangeMax} onChange={(event) => setRangeMax(Math.min(rangeBounds.hi, Math.max(rangeMin, Number(event.target.value) || rangeMin)))} />
-                        </label>
-                      </div>
-                      {rankRangeError ? (
-                        <p className="py-8 text-center text-sm text-slate-500">排名区间暂不可用：{rankRangeError}</p>
-                      ) : rankRange == null ? (
-                        <Skeleton className="h-40 w-full" />
-                      ) : rankRange.students.length === 0 ? (
-                        <p className="py-8 text-center text-sm text-slate-500">当前区间暂无学生</p>
                       ) : (
                         <div className="overflow-x-auto">
                           <Table>
                             <TableHeader>
                               <TableRow>
                                 <TableHead>学生</TableHead>
-                                <TableHead>别名</TableHead>
-                                <TableHead className="text-right">成绩</TableHead>
-                                <TableHead className="text-right">班级名次</TableHead>
-                                <TableHead className="text-right">{rangeKind === 'subject_percentile' ? '年级前%' : rangeKind === 'subject_grade_score' ? '等级分' : '年级名次'}</TableHead>
+                                <TableHead className="text-right">名次</TableHead>
+                                <TableHead className="text-right">主三门</TableHead>
+                                <TableHead>关注原因</TableHead>
                               </TableRow>
                             </TableHeader>
                             <TableBody>
-                              {rankRange.students.map((student) => (
+                              {focus.students.map((student) => (
                                 <TableRow key={String(student.person_id)}>
-                                  <TableCell className="font-medium">{student.name ?? '（未命名）'}</TableCell>
-                                  <TableCell className="text-xs text-slate-500">{student.alias ?? '—'}</TableCell>
-                                  <TableCell className="text-right tabular-nums">{formatScore(student.score)}</TableCell>
-                                  <TableCell className="text-right tabular-nums">{student.class_rank ?? '—'}</TableCell>
-                                  <TableCell className="text-right font-medium tabular-nums">
-                                    {rangeKind === 'subject_percentile'
-                                      ? (student.metric_value != null ? `${student.metric_value}%` : '—')
-                                      : rangeKind === 'subject_grade_score'
-                                        ? (student.metric_value ?? '—')
-                                        : (student.year_rank ?? '—')}
+                                  <TableCell>
+                                    <p className="font-medium text-slate-800">{student.name ?? '（未命名）'}</p>
+                                    <p className="text-xs text-slate-400">{student.alias ?? '—'}</p>
+                                  </TableCell>
+                                  <TableCell className="text-right tabular-nums">{student.xueji_rank ?? '—'}</TableCell>
+                                  <TableCell className="text-right tabular-nums">{formatScore(student.total_score)}</TableCell>
+                                  <TableCell>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {student.issues.map((issue) => (
+                                        <span
+                                          key={issue}
+                                          className={cn(
+                                            'rounded-md px-2 py-1 text-xs font-medium',
+                                            issue.startsWith('严重偏科')
+                                              ? 'bg-rose-50 text-rose-700'
+                                              : issue === '明显进步' || issue === '稳定优秀'
+                                                ? 'bg-emerald-50 text-emerald-700'
+                                                : issue === '明显退步' || issue === '波动风险'
+                                                  ? 'bg-orange-50 text-orange-700'
+                                              : issue === '薄弱段'
+                                                ? 'bg-red-50 text-red-700'
+                                                : 'bg-amber-50 text-amber-700',
+                                          )}
+                                        >
+                                          {issue}
+                                        </span>
+                                      ))}
+                                    </div>
+                                    {student.rank_change != null || student.rank_range != null ? (
+                                      <p className="mt-1.5 text-xs text-slate-400">
+                                        {student.rank_change == null
+                                          ? ''
+                                          : `较前次${student.rank_change >= 0 ? '前进' : '后退'} ${String(Math.abs(student.rank_change))} 名`}
+                                        {student.rank_change != null && student.rank_range != null ? '；' : ''}
+                                        {student.rank_range == null ? '' : `近 ${String(student.exam_count)} 次排名极差 ${String(student.rank_range)} 名`}
+                                      </p>
+                                    ) : null}
                                   </TableCell>
                                 </TableRow>
                               ))}
                             </TableBody>
                           </Table>
                         </div>
-                      )}
-                      {rankRangeCoverageText ? <p className="text-xs text-slate-500">{rankRangeCoverageText}</p> : null}
-                      {rankRange ? <p className="text-xs text-slate-400">{rankRange.metric_note}</p> : null}
-                    </CardContent>
-                  </Card>
-                </TabsContent>
-
-                <TabsContent value="focus">
-              <Card>
-                <CardHeader>
-                  <CardTitle>重点关注名单</CardTitle>
-                  <CardDescription>
-                    主三门名次标注明显进退步、波动、临界段、薄弱段与稳定优秀（名次按学籍代码取列：学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；单科年级百分位较主三门落后 20 个百分点时标注严重偏科。
-                    {focus ? ` 当前明显进退步阈值 ${String(focus.config.progress_rank_threshold)} 名，波动阈值 ${String(focus.config.volatility_rank_threshold)} 名；临界段 ${String(focus.config.critical_min)}–${String(focus.config.critical_max)} 名，薄弱段从 ${String(focus.config.weak_min)} 名起。` : ''}
-                  </CardDescription>
-                  {focusCoverageText ? (
-                    <p className="text-xs text-slate-500">{focusCoverageText}</p>
-                  ) : null}
-                </CardHeader>
-                <CardContent>
-                  {focusError ? (
-                    <p className="text-sm text-slate-500">重点关注暂不可用：{focusError}</p>
-                  ) : focus == null ? (
-                    <Skeleton className="h-24 w-full" />
-                  ) : focus.students.length === 0 ? (
-                    <div className="flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-3 text-sm text-emerald-700">
-                      <CheckCircle2 className="h-4 w-4" /> 当前考试暂无重点关注标注
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <Table>
-                        <TableHeader>
-                          <TableRow>
-                            <TableHead>学生</TableHead>
-                            <TableHead className="text-right">名次</TableHead>
-                            <TableHead className="text-right">主三门</TableHead>
-                            <TableHead>关注原因</TableHead>
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {focus.students.map((student) => (
-                            <TableRow key={String(student.person_id)}>
-                              <TableCell>
-                                <p className="font-medium text-slate-800">{student.name ?? '（未命名）'}</p>
-                                <p className="text-xs text-slate-400">{student.alias ?? '—'}</p>
-                              </TableCell>
-                              <TableCell className="text-right tabular-nums">{student.xueji_rank ?? '—'}</TableCell>
-                              <TableCell className="text-right tabular-nums">{formatScore(student.total_score)}</TableCell>
-                              <TableCell>
-                                <div className="flex flex-wrap gap-1.5">
-                                  {student.issues.map((issue) => (
-                                    <span
-                                      key={issue}
-                                      className={cn(
-                                        'rounded-md px-2 py-1 text-xs font-medium',
-                                        issue.startsWith('严重偏科')
-                                          ? 'bg-rose-50 text-rose-700'
-                                          : issue === '明显进步' || issue === '稳定优秀'
-                                            ? 'bg-emerald-50 text-emerald-700'
-                                            : issue === '明显退步' || issue === '波动风险'
-                                              ? 'bg-orange-50 text-orange-700'
-                                          : issue === '薄弱段'
-                                            ? 'bg-red-50 text-red-700'
-                                            : 'bg-amber-50 text-amber-700',
-                                      )}
-                                    >
-                                      {issue}
-                                    </span>
-                                  ))}
-                                </div>
-                                {student.rank_change != null || student.rank_range != null ? (
-                                  <p className="mt-1.5 text-xs text-slate-400">
-                                    {student.rank_change == null
-                                      ? ''
-                                      : `较前次${student.rank_change >= 0 ? '前进' : '后退'} ${String(Math.abs(student.rank_change))} 名`}
-                                    {student.rank_change != null && student.rank_range != null ? '；' : ''}
-                                    {student.rank_range == null ? '' : `近 ${String(student.exam_count)} 次排名极差 ${String(student.rank_range)} 名`}
-                                  </p>
-                                ) : null}
-                              </TableCell>
-                            </TableRow>
-                          ))}
-                        </TableBody>
-                      </Table>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-                </TabsContent>
-
-                <TabsContent value="bands">
-                  {/* 名次段分布（2026-10-19）：读导入的名次段表（3+3总分/主三门两口径）；
-                      堆叠条样式与教学工作台分数段卡同源（Viridis，段色按段绝对位置、
-                      高名次亮端），表格为学校名次段表原样（行=班级，列=段）。 */}
-                  <Card>
-                    <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <CardTitle>名次段分布</CardTitle>
-                        <CardDescription>
-                          {rankBands != null && rankBands.classes.length > 0
-                            ? `${rankBands.exam_name} · ${rankBands.total_type} 口径 · 全年级 ${String(rankBands.grade_bands.reduce((sum, b) => sum + b.count, 0))} 人；分段按导入的名次段表。`
-                            : '按导入的《3+3总分名次段》《主三门名次段》表展示各班名次段人数。'}
-                        </CardDescription>
-                      </div>
-                      {rankBands != null && rankBands.available_total_types.length > 0 ? (
-                        <Select
-                          value={rankBandsMetric ?? rankBands.total_type ?? undefined}
-                          onValueChange={setRankBandsMetric}
-                        >
-                          <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="名次段口径">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {rankBands.available_total_types.map((tt) => (
-                              <SelectItem key={tt} value={tt}>
-                                {tt === '3+3' ? '3+3总分' : `${tt}总分`}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      ) : null}
-                    </CardHeader>
-                    <CardContent>
-                      {rankBandsError ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-sm text-slate-600">{rankBandsError}</p>
-                          <Button variant="outline" size="sm" onClick={() => setRankBandsNonce((n) => n + 1)}>
-                            重试
-                          </Button>
-                        </div>
-                      ) : rankBands == null ? (
-                        <Skeleton className="h-40 w-full" />
-                      ) : rankBands.classes.length === 0 ? (
-                        <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-3">
-                          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-                          <div>
-                            <p className="text-sm font-medium text-slate-600">本场考试尚未导入名次段表</p>
-                            <p className="mt-0.5 text-xs text-slate-400">
-                              请到「数据上传」随考试上传学校的《3+3总分名次段表》与《主三门名次段表》，导入后这里展示各班分段人数。
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <RankBandsPanel data={rankBands} />
-                      )}
-                    </CardContent>
-                  </Card>
-                </TabsContent>
-
-                <TabsContent value="duanwei">
-                  {/* 段位分布（2026-10-20 恢复，F10 三段阈值）：按成绩明细表导入的名次现算；
-                      仅总分口径。2026-10-24 起名次按学籍代码取列（学籍=1 学籍排名、
-                      学籍非1 年级排名、未采集学籍排名优先），全员参与统计。 */}
-                  <Card>
-                    <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <CardTitle>段位分布</CardTitle>
-                        <CardDescription>
-                          按成绩明细表名次计算（学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；段位阈值沿用分析配置。悬浮分段条可查看段内学生名单。
-                        </CardDescription>
-                      </div>
-                      {duanweiOptions.length > 0 ? (
-                        <Select value={activeDuanwei ?? undefined} onValueChange={setBandMetric}>
-                          <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="段位口径">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {duanweiOptions.map((o) => (
-                              <SelectItem key={o.value} value={o.value}>
-                                {o.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      ) : null}
-                    </CardHeader>
-                    <CardContent>
-                      {duanweiError && duanweiUnavailable ? (
-                        /* 契约 p3 §2.1 v2.1（F10）：无名次口径时 409，呈现「不可计算」
-                           提示卡而非错误分段或永久骨架 */
-                        <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-3">
-                          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-                          <div>
-                            <p className="text-sm font-medium text-slate-600">段位不可计算（无名次口径）</p>
-                            <p className="mt-0.5 text-xs text-slate-400">
-                              当前口径的学生没有名次数据；导入带排名的成绩明细表后可计算。
-                            </p>
-                          </div>
-                        </div>
-                      ) : duanweiError ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-sm text-slate-600">{duanweiError}</p>
-                          <Button variant="outline" size="sm" onClick={() => setDuanweiNonce((n) => n + 1)}>
-                            重试
-                          </Button>
-                        </div>
-                      ) : duanweiBands == null ? (
-                        <Skeleton className="h-32 w-full" />
-                      ) : duanweiBands.bands.length === 0 ? (
-                        <p className="py-6 text-center text-sm text-slate-500">
-                          当前口径暂无段位数据（该场可能全部缺考或尚未导入）。
-                        </p>
-                      ) : (
-                        /* 2026-10-23：悬浮分段条浮出段内学生名单（names 按名次升序，与 students 同序） */
-                        <TooltipProvider delayDuration={150}>
-                          <ul className="space-y-2">
-                            {duanweiBands.bands.map((b) => {
-                              const pct = Math.round((b.count / duanweiMaxCount) * 100)
-                              const totalPeople = duanweiBands.bands.reduce((sum, x) => sum + x.count, 0)
-                              const namesLabel = (b.names ?? []).filter(Boolean).join('、')
-                              const track = (
-                                <div className="h-3 flex-1 cursor-default overflow-hidden rounded-full bg-slate-100">
-                                  <div
-                                    className="h-full rounded-full bg-gradient-to-r from-[#1f7fd6] to-[#35b9e9]"
-                                    style={{ width: `${String(pct)}%` }}
-                                  />
-                                </div>
-                              )
-                              return (
-                                <li key={b.label} className="flex items-center gap-3">
-                                  <span className="w-40 shrink-0 truncate text-xs text-slate-500" title={b.label}>
-                                    {b.label}
-                                  </span>
-                                  {b.count > 0 ? (
-                                    <UITooltip>
-                                      <TooltipTrigger asChild>{track}</TooltipTrigger>
-                                      <TooltipContent sideOffset={6} className="max-w-[320px] whitespace-normal">
-                                        <p className="font-medium">
-                                          {b.label} · {String(b.count)} 人
-                                        </p>
-                                        {namesLabel ? (
-                                          <p className="mt-1 leading-relaxed text-slate-600">{namesLabel}</p>
-                                        ) : null}
-                                      </TooltipContent>
-                                    </UITooltip>
-                                  ) : (
-                                    track
-                                  )}
-                                  <span className="w-24 shrink-0 text-right text-xs tabular-nums text-slate-600">
-                                    {String(b.count)} 人{totalPeople > 0 ? ` · ${((b.count / totalPeople) * 100).toFixed(1)}%` : ''}
-                                  </span>
-                                </li>
-                              )
-                            })}
-                          </ul>
-                        </TooltipProvider>
                       )}
                     </CardContent>
                   </Card>

@@ -10,7 +10,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { AlertCircle, BarChart3, BookOpen, Download, Users } from 'lucide-react'
+import { AlertCircle, ArrowLeft, BarChart3, BookOpen, Download, FileQuestion, Filter, Users, X } from 'lucide-react'
 
 import {
   fetchTeachingScoreBands,
@@ -57,11 +57,18 @@ import { TeachingStudentDetails } from './TeachingStudentDetails'
 import { ClassScopePicker } from '@/components/ClassScopePicker'
 import { analysisScopeQuery, formatScore, scoreBasisLabel, sortExamsDesc } from './shared'
 import { buildTeachingStudentsCsv, formatCoverageLine } from '@/lib/score-export'
+import {
+  formatScoreBandLabel,
+  loadScoresState,
+  rangePresetsForKind,
+  saveScoresState,
+  type ActiveBandFilter,
+  type ScoreBasisMode,
+} from './scores-navigation'
 
-/** 分数段段口标签：顶段 [90,+∞)，其余 [80,90)（左闭右开）。 */
-function bandLabel(low: number, high: number | null): string {
-  const edge = (n: number) => (Number.isInteger(n) ? String(n) : String(n))
-  return high == null ? `[${edge(low)}, +∞)` : `[${edge(low)}, ${edge(high)})`
+/** 分数段段口标签：顶段 [90,+∞) 或 [140,150]，其余 [80,90)（左闭右开）。 */
+function bandLabel(low: number, high: number | null, fullScore?: number | null): string {
+  return formatScoreBandLabel(low, high, fullScore)
 }
 
 // 段位配色自本文件抽出至 band-colors.ts（两工作台共用，2026-10-19）；
@@ -83,11 +90,14 @@ function bandCellTone(count: number, valid: number): string {
 function ScoreBandsPanel({
   bands,
   detail,
+  onSelectBand,
 }: {
   bands: TeachingScoreBandsResponse
   detail: boolean
+  onSelectBand?: (label: string, personIds: string[]) => void
 }) {
   const [hoverBand, setHoverBand] = useState<number | null>(null)
+  const displayCeiling = bands.full_score ?? bands.band_ceiling ?? null
   const showMerged = bands.classes.length > 1
   const cols = showMerged ? [...bands.classes, bands.merged] : bands.classes
   const bandCount = bands.merged.bands.length
@@ -129,11 +139,19 @@ function ScoreBandsPanel({
                       <TooltipTrigger asChild>
                         <div
                           className={cn(
-                            'h-full cursor-default transition-opacity',
+                            'h-full transition-opacity',
+                            onSelectBand ? 'cursor-pointer' : 'cursor-default',
                             hoverBand != null && hoverBand !== i && 'opacity-25',
                             hoverBand === i && 'ring-1 ring-inset ring-slate-900/50',
                           )}
                           onMouseEnter={() => setHoverBand(i)}
+                          onClick={() => {
+                            if (!onSelectBand || !b.students || b.students.length === 0) return
+                            onSelectBand(
+                              `${colLabel(c)} ${bandLabel(b.low, b.high, displayCeiling)}`,
+                              b.students.map(String),
+                            )
+                          }}
                           style={{
                             width: `${String((b.count / c.valid_count) * 100)}%`,
                             background: bandBarColor(i, c.bands.length),
@@ -141,7 +159,7 @@ function ScoreBandsPanel({
                         />
                       </TooltipTrigger>
                       <TooltipContent sideOffset={6}>
-                        <span className="font-medium">{bandLabel(b.low, b.high)}</span>
+                        <span className="font-medium">{bandLabel(b.low, b.high, displayCeiling)}</span>
                         <span className="ml-2 text-slate-500">
                           {String(b.count)} 人 ·{' '}
                           {((b.count / c.valid_count) * 100).toFixed(1)}%
@@ -167,7 +185,7 @@ function ScoreBandsPanel({
                 className="inline-block h-2 w-2 rounded-sm"
                 style={{ background: bandBarColor(i, bandCount) }}
               />
-              {bandLabel(b.low, b.high)}
+              {bandLabel(b.low, b.high, displayCeiling)}
             </span>
           )
         })}
@@ -219,10 +237,19 @@ function ScoreBandsPanel({
             <TableBody>
               {visibleIdx.map((i) => {
                 const proto = bands.merged.bands[i]
+                const mergedIds = (proto.students ?? []).map(String)
+                const clickable = Boolean(onSelectBand && mergedIds.length > 0)
                 return (
-                  <TableRow key={i}>
+                  <TableRow
+                    key={i}
+                    className={cn(clickable && 'cursor-pointer hover:bg-brand-50/40')}
+                    onClick={() => {
+                      if (!clickable || !onSelectBand) return
+                      onSelectBand(`分数段 ${bandLabel(proto.low, proto.high, displayCeiling)}`, mergedIds)
+                    }}
+                  >
                     <TableCell className="sticky left-0 z-10 bg-white whitespace-nowrap text-xs font-medium text-slate-600">
-                      {bandLabel(proto.low, proto.high)}
+                      {bandLabel(proto.low, proto.high, displayCeiling)}
                     </TableCell>
                     {cols.map((c) => {
                       const b = c.bands[i]
@@ -339,12 +366,45 @@ export function TeachingScores() {
   const [bandsNonce, setBandsNonce] = useState(0)
   const bandsReqRef = useRef(0)
 
+  // Issue #9：固定口径上下文、共享快速筛选、分数段点击筛人与返回原行定位
+  const [scoreBasis, setScoreBasis] = useState<ScoreBasisMode>('raw')
+  const [activeBandFilter, setActiveBandFilter] = useState<ActiveBandFilter | null>(null)
+  const [focusedPersonId, setFocusedPersonId] = useState<string | null>(null)
+  const studentsCardRef = useRef<HTMLDivElement | null>(null)
+  const studentsTableScrollRef = useRef<HTMLDivElement | null>(null)
+  const bandsCardRef = useRef<HTMLDivElement | null>(null)
+  const pendingRestoreRef = useRef<{ scrollY?: number; tableScrollTop?: number; focusedPersonId?: string | null } | null>(null)
+
   // 请求序号按资源分离（F11）：考试清单与 stats+students各自比对各自序号，
   // 任一资源重拉绝不使另一资源的合法回包失效（否则切考试后骨架永久加载）
   const examsReqRef = useRef(0)
   const dataReqRef = useRef(0)
 
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
+  const scopeSig = useMemo(() => JSON.stringify(scopeQ), [scopeQ])
+
+  // 首次加载时恢复上一次保存的筛选、段宽、聚焦行与滚动位置
+  useEffect(() => {
+    const saved = loadScoresState('teaching', scopeSig)
+    if (!saved) return
+    if (saved.bandWidth === 5 || saved.bandWidth === 10 || saved.bandWidth === 20) {
+      setBandWidth(saved.bandWidth)
+    }
+    if (saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade') {
+      setScoreBasis(saved.scoreBasis)
+    }
+    if (saved.activeBandFilter) {
+      setActiveBandFilter(saved.activeBandFilter)
+    }
+    if (saved.focusedPersonId) {
+      setFocusedPersonId(saved.focusedPersonId)
+    }
+    pendingRestoreRef.current = {
+      scrollY: saved.scrollY,
+      tableScrollTop: saved.tableScrollTop,
+      focusedPersonId: saved.focusedPersonId ?? null,
+    }
+  }, [scopeSig])
 
   // 相关性卡走作业域作用域（homeworkScopeQuery，不带 term_id），考试跟随页面顶部选择
   const hwScopeQ = useMemo(() => homeworkScopeQuery(filter), [filter])
@@ -363,7 +423,18 @@ export function TeachingScores() {
         const sorted = sortExamsDesc(r.exams ?? [])
         setExams(sorted)
         if (sorted.length > 0) {
-          setSelectedExam((sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === requestedExam || exam.exam_name === requestedExam)?.exam_key ?? sorted.find((exam) => exam.exam_name === requestedExam)?.exam_name ?? sorted[0].exam_key ?? sorted[0].exam_name))
+          const savedExam = loadScoresState('teaching', scopeSig)?.exam ?? null
+          const matchRequested = requestedExam
+            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === requestedExam || exam.exam_name === requestedExam)
+            : undefined
+          const matchSaved = !matchRequested && savedExam
+            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
+            : undefined
+          setSelectedExam(
+            (matchRequested ?? matchSaved)?.exam_key ??
+              (matchRequested ?? matchSaved)?.exam_name ??
+              (sorted[0].exam_key ?? sorted[0].exam_name),
+          )
         }
       })
       .catch((err: unknown) => {
@@ -428,9 +499,104 @@ export function TeachingScores() {
   )
   const statsCoverageText = formatCoverageLine(stats?.coverage)
 
+  const filteredStudents = useMemo(() => {
+    if (!students) return null
+    if (!activeBandFilter) return students
+    const idSet = new Set(activeBandFilter.personIds)
+    return students.filter((s) => idSet.has(String(s.person_id)))
+  }, [students, activeBandFilter])
+
+  // 学生明细就绪后恢复返回位置与原行定位
+  useEffect(() => {
+    if (!filteredStudents || !pendingRestoreRef.current) return
+    const restore = pendingRestoreRef.current
+    pendingRestoreRef.current = null
+    if (typeof window !== 'undefined' && typeof restore.scrollY === 'number') {
+      window.scrollTo({ top: restore.scrollY, behavior: 'auto' })
+    }
+    if (studentsTableScrollRef.current && typeof restore.tableScrollTop === 'number') {
+      studentsTableScrollRef.current.scrollTop = restore.tableScrollTop
+    }
+    if (restore.focusedPersonId && studentsTableScrollRef.current) {
+      const row = studentsTableScrollRef.current.querySelector(
+        `[data-person-id="${restore.focusedPersonId}"]`,
+      )
+      if (row && typeof row.scrollIntoView === 'function') {
+        row.scrollIntoView({ block: 'nearest' })
+      }
+    }
+  }, [filteredStudents])
+
+  function persistCurrentState(extra?: { focusedPersonId?: string | null }) {
+    saveScoresState('teaching', scopeSig, {
+      exam: selectedExam,
+      bandWidth,
+      scoreBasis,
+      activeBandFilter,
+      focusedPersonId: extra?.focusedPersonId !== undefined ? extra.focusedPersonId : focusedPersonId,
+      scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+      tableScrollTop: studentsTableScrollRef.current ? studentsTableScrollRef.current.scrollTop : 0,
+    })
+  }
+
+  function applyTeachingBandFilter(label: string, personIds: string[]) {
+    const returnScrollY = typeof window !== 'undefined' ? window.scrollY : 0
+    const nextFilter: ActiveBandFilter = {
+      label,
+      personIds,
+      sourceTab: 'bands',
+      returnScrollY,
+    }
+    setActiveBandFilter(nextFilter)
+    saveScoresState('teaching', scopeSig, {
+      exam: selectedExam,
+      bandWidth,
+      scoreBasis,
+      activeBandFilter: nextFilter,
+      focusedPersonId,
+      scrollY: returnScrollY,
+      tableScrollTop: 0,
+    })
+    studentsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  function applyTeachingPresetFilter(label: string, predicate: (row: TeachingStudentRow) => boolean) {
+    if (!students) return
+    const matchedIds = students.filter(predicate).map((s) => String(s.person_id))
+    setActiveBandFilter({
+      label,
+      personIds: matchedIds,
+      sourceTab: 'students',
+    })
+  }
+
+  function returnToBandsSection() {
+    const targetY = activeBandFilter?.returnScrollY
+    setActiveBandFilter(null)
+    if (typeof window !== 'undefined' && typeof targetY === 'number') {
+      window.scrollTo({ top: targetY, behavior: 'smooth' })
+    } else {
+      bandsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }
+
+  const teachingPresets = useMemo(() => {
+    if (examGrade === 1 || examGrade == null) {
+      return rangePresetsForKind('subject_percentile').map((p) => ({
+        ...p,
+        kind: 'subject_percentile' as const,
+      }))
+    }
+    return rangePresetsForKind('subject_grade_score').map((p) => ({
+      ...p,
+      kind: 'subject_grade_score' as const,
+    }))
+  }, [examGrade])
+
   function exportStudentsCsv() {
-    if (!students || students.length === 0) return
-    const csv = buildTeachingStudentsCsv(students, stats?.subject ?? scopeSubject ?? '学科', examGrade)
+    const rowsToExport = filteredStudents ?? students
+    if (!rowsToExport || rowsToExport.length === 0) return
+    const csv = buildTeachingStudentsCsv(rowsToExport, stats?.subject ?? scopeSubject ?? '学科', examGrade)
     const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
     const anchor = document.createElement('a')
     anchor.href = url
@@ -460,6 +626,18 @@ export function TeachingScores() {
         <div className="flex flex-wrap items-center gap-2">
           {/* 分班查看：选中即切换全页统计/成绩表/相关性的教学班范围 */}
           <ClassScopePicker />
+          {/* 预留 D2（#18）小题分析入口插槽，避免后续重复重排导航 */}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled
+            data-slot="teaching-item-analysis-entry"
+            title="小题分析入口预留（将由 D2 逐卷导入模块接入）"
+            className="text-slate-400"
+          >
+            <FileQuestion className="h-4 w-4" />
+            小题分析（即将开放）
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -472,19 +650,56 @@ export function TeachingScores() {
         </div>
       </div>
 
-      {/* 考试选择卡（筛选控件不参与打印，U01） */}
-      <Card className="print:hidden">
-        <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-end">
+      {/* 固定上下文栏：考试、学年、班级范围与原始分/等级分口径（筛选控件不参与打印，U01） */}
+      <Card className="sticky top-0 z-30 border-slate-200/90 bg-white/95 backdrop-blur print:hidden">
+        <CardContent className="flex flex-wrap items-end gap-3 py-3">
           <ScoreYearPicker />
           <div className="space-y-1">
             <label className="text-xs font-medium text-slate-500">考试</label>
             <ExamSelect
               exams={exams ?? []}
               value={selectedExam}
-              onChange={setSelectedExam}
+              onChange={(nextExam) => {
+                setActiveBandFilter(null)
+                setSelectedExam(nextExam)
+                saveScoresState('teaching', scopeSig, {
+                  exam: nextExam,
+                  bandWidth,
+                  scoreBasis,
+                  activeBandFilter: null,
+                  focusedPersonId: null,
+                })
+              }}
               loading={loadingExams}
             />
           </div>
+          {examGrade !== 1 ? (
+            <div className="space-y-1">
+              <span className="block text-xs font-medium text-slate-500">分数口径</span>
+              <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="原始分或等级分口径">
+                <button
+                  type="button"
+                  onClick={() => setScoreBasis('raw')}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium transition-colors',
+                    scoreBasis === 'raw' ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500 hover:text-slate-700',
+                  )}
+                >
+                  原始分
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScoreBasis('grade')}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium transition-colors',
+                    scoreBasis === 'grade' ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500 hover:text-slate-700',
+                  )}
+                >
+                  等级分
+                </button>
+              </div>
+            </div>
+          ) : null}
           <p className="text-xs text-slate-400">
             显示所选学年教学班已导入的考试（日期降序）；缺考显示「—」，不计入均分与名次。
           </p>
@@ -591,15 +806,20 @@ export function TeachingScores() {
               </Card>
 
               {/* 分数段分析卡（官方《分数段分析》表同构的本班口径，2026-10-18） */}
-              <Card>
+              <Card ref={bandsCardRef}>
                 <CardHeader>
                   <CardTitle className="flex flex-wrap items-center gap-2">
                     分数段分析（原始分 · {String(bandWidth)} 分一段）
+                    {bands?.full_score != null || (bands?.band_ceiling != null && bands.band_ceiling !== 100) ? (
+                      <Badge variant="outline">
+                        {String(bands.full_score ?? bands.band_ceiling)} 分卷
+                      </Badge>
+                    ) : null}
                     {bands?.small_sample === true && <Badge variant="warning">样本&lt;5</Badge>}
                   </CardTitle>
                   <CardDescription>
                     各教学班与当前范围合并列的「本段 / 累计 / 累计比例」，底部为人数、最值、均分与标准差；
-                    数据由本域学生明细实时计算，缺考不计入任何段与计量。
+                    按实际满分适配 5/10/20 分段，点击任一分数段可直接筛选下方学生明细。
                   </CardDescription>
                   <div className="flex flex-wrap items-center gap-2 pt-1 print:hidden">
                     <label className="flex items-center gap-1.5 text-xs text-slate-500">
@@ -647,51 +867,119 @@ export function TeachingScores() {
                       <Skeleton className="h-4 w-2/3" />
                     </div>
                   ) : (
-                    <ScoreBandsPanel bands={bands} detail={bandDetail} />
+                    <ScoreBandsPanel
+                      bands={bands}
+                      detail={bandDetail}
+                      onSelectBand={applyTeachingBandFilter}
+                    />
                   )}
                 </CardContent>
               </Card>
 
               {/* 学生明细：当前范围合并展示，排名直接使用后端结果 */}
-              <Card>
+              <Card ref={studentsCardRef}>
                 <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                  <div>
+                  <div className="space-y-1.5">
                     <CardTitle>学生成绩明细</CardTitle>
                     <CardDescription>
                       仅本人管理班成员；名次按当前所选班级范围内原始分计算，同分同名次。学籍排名与年级百分比来自导入文件。
-                      点击姓名查看个人档案与历次成绩趋势。
+                      点击姓名查看个人档案与历次成绩趋势，返回后自动恢复筛选与滚动位置。
                     </CardDescription>
+                    {/* 共享常用区间快筛（前百分比 / 等级分） */}
+                    {students && students.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 print:hidden">
+                        <span className="inline-flex items-center gap-1 text-xs text-slate-400">
+                          <Filter className="h-3.5 w-3.5" />
+                          常用区间：
+                        </span>
+                        {teachingPresets.map((preset) => (
+                          <Button
+                            key={preset.id}
+                            type="button"
+                            size="sm"
+                            variant={activeBandFilter?.label === preset.label ? 'default' : 'outline'}
+                            className="h-7 px-2 text-xs"
+                            onClick={() =>
+                              applyTeachingPresetFilter(preset.label, (row) => {
+                                if (preset.kind === 'subject_percentile') {
+                                  if (row.grade_percentile == null) return false
+                                  const pct = row.grade_percentile * 100
+                                  return pct >= preset.min && pct <= preset.max
+                                }
+                                if (row.grade_score == null) return false
+                                return row.grade_score >= preset.min && row.grade_score <= preset.max
+                              })
+                            }
+                          >
+                            {preset.label}
+                          </Button>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                   <Button
                     variant="outline"
                     size="sm"
                     onClick={exportStudentsCsv}
-                    disabled={!students || students.length === 0}
+                    disabled={!filteredStudents || filteredStudents.length === 0}
                     className="shrink-0 print:hidden"
                   >
-                    <Download className="h-4 w-4" />导出明细
+                    <Download className="h-4 w-4" />
+                    {activeBandFilter ? `导出筛选明细（${String(filteredStudents ? filteredStudents.length : 0)}）` : '导出明细'}
                   </Button>
                 </CardHeader>
-                <CardContent>
-                  {students == null ? (
+                <CardContent className="space-y-3">
+                  {activeBandFilter ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-200 bg-brand-50/70 px-3 py-2 text-xs text-brand-800 print:hidden">
+                      <span>
+                        当前区间筛选：<strong>{activeBandFilter.label}</strong>（命中 {String(filteredStudents ? filteredStudents.length : 0)} 人，导出与当前列表一致）
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {activeBandFilter.sourceTab === 'bands' ? (
+                          <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={returnToBandsSection}>
+                            <ArrowLeft className="h-3.5 w-3.5" />
+                            返回原分数段
+                          </Button>
+                        ) : null}
+                        <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setActiveBandFilter(null)}>
+                          <X className="h-3.5 w-3.5" />
+                          清除筛选
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                  {filteredStudents == null ? (
                     <div className="space-y-2">
                       <Skeleton className="h-8 w-full" />
                       <Skeleton className="h-8 w-full" />
                       <Skeleton className="h-8 w-2/3" />
                     </div>
-                  ) : students.length === 0 ? (
+                  ) : filteredStudents.length === 0 ? (
                     <div className="py-8 text-center">
                       <Users className="mx-auto h-8 w-8 text-slate-300" />
-                      <p className="mt-2 text-sm text-slate-600">本场考试暂无本班学生成绩</p>
+                      <p className="mt-2 text-sm text-slate-600">
+                        {activeBandFilter ? '当前区间筛选下暂无学生' : '本场考试暂无本班学生成绩'}
+                      </p>
                       <p className="mt-1 text-xs text-slate-400">
-                        可能名册为空或尚未导入该场成绩；空范围不会扩展到其他班级。
+                        {activeBandFilter
+                          ? '可点击上方「清除筛选」查看本场全部学生。'
+                          : '可能名册为空或尚未导入该场成绩；空范围不会扩展到其他班级。'}
                       </p>
                     </div>
                   ) : (
                     /* 2026-10-22 尺寸改造：限高纵向滚动（表头粘性在 TeachingStudentDetails
                        内部实现，受文件所有权约束本轮仅加容器限高） */
-                    <div className="max-h-[70vh] overflow-x-auto">
-                      <TeachingStudentDetails rows={students} grade={examGrade} />
+                    <div ref={studentsTableScrollRef} className="max-h-[70vh] overflow-x-auto">
+                      <TeachingStudentDetails
+                        rows={filteredStudents}
+                        grade={examGrade}
+                        focusedPersonId={focusedPersonId}
+                        scoreBasis={scoreBasis}
+                        onSelectStudent={(pid) => {
+                          setFocusedPersonId(pid)
+                          persistCurrentState({ focusedPersonId: pid })
+                        }}
+                      />
                     </div>
                   )}
                 </CardContent>

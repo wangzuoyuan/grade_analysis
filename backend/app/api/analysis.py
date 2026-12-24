@@ -26,7 +26,7 @@
 import logging
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
@@ -35,6 +35,7 @@ from app.api import _queries as q
 from app.api import current_teacher_id, domain_endpoint
 from app.api.analysis_schemas import (
     AnalysisMetadata,
+    BandEntry,
     BandsResponse,
     ClassCompareEntry,
     ClassCompareResponse,
@@ -48,6 +49,7 @@ from app.api.analysis_schemas import (
     HomeroomFocusStudent,
     HomeroomRankFrequencyBin,
     HomeroomRankFrequencyExam,
+    HomeroomRankFrequencyExamValue,
     HomeroomRankFrequencyResponse,
     HomeroomRankFrequencyStudent,
     HomeroomRankBandClass,
@@ -61,6 +63,9 @@ from app.api.analysis_schemas import (
     HomeroomSubjectStat,
     HomeroomTotalStat,
     HomeroomWeeklyFocusResponse,
+    PairedCompareGroupSummary,
+    PairedCompareResponse,
+    PairedCompareStudent,
     ScoreCoverage,
     WeeklyFocusStudent,
     TeachingAnalysisStudent,
@@ -955,6 +960,10 @@ def homeroom_rank_frequency(
     rank_keys = set()
     coverages = []
     distinct_valid_pids = set()
+    absent_counts: Dict[int, int] = defaultdict(int)
+    missing_metric_counts: Dict[int, int] = defaultdict(int)
+    per_exam_records: Dict[int, List[HomeroomRankFrequencyExamValue]] = defaultdict(list)
+    exam_snapshots: List[Tuple[str, str, Optional[str], Any]] = []
     from app.api import exam_events as events
 
     # 先在当前授权范围内把唯一当前名、已归并旧名与 event:<id> 解析到同一稳定根键再去重，
@@ -979,32 +988,97 @@ def homeroom_rank_frequency(
         )
         coverages.append(avail.coverage)
         entries = list(avail.scope.entries)
+        exam_date_str = next(
+            (q.display_exam_date(entry.fact) for entry in entries if q.display_exam_date(entry.fact)),
+            None,
+        )
         exam_rows.append(
             HomeroomRankFrequencyExam(
                 exam_name=avail.scope.exam_label,
-                exam_date=next(
-                    (q.display_exam_date(entry.fact) for entry in entries if q.display_exam_date(entry.fact)),
-                    None,
-                ),
+                exam_date=exam_date_str,
             )
         )
+        exam_snapshots.append((exam_name, avail.scope.exam_label, exam_date_str, avail))
+
+    # 按时间升序排列考试快照，确保矩阵、散点、首末差按真实考次先后计算
+    exam_snapshots.sort(key=lambda item: (item[2] is not None, item[2] or "", item[1]))
+
+    for exam_key, exam_label, exam_date_str, avail in exam_snapshots:
         for pid, fv in avail.by_person.items():
             if not fv.is_valid:
-                continue  # A1：缺考/非法原始分残留值绝不进频次分箱
+                # A1：缺考/非法原始分残留值绝不进频次分箱；记录缺考次数供多场频次展示
+                if fv.is_absent:
+                    absent_counts[pid] += 1
+                    per_exam_records[pid].append(
+                        HomeroomRankFrequencyExamValue(
+                            exam_key=exam_key,
+                            exam_name=exam_label,
+                            exam_date=exam_date_str,
+                            value=None,
+                            score=None,
+                            bin_key=None,
+                            status="absent",
+                        )
+                    )
+                else:
+                    missing_metric_counts[pid] += 1
+                    per_exam_records[pid].append(
+                        HomeroomRankFrequencyExamValue(
+                            exam_key=exam_key,
+                            exam_name=exam_label,
+                            exam_date=exam_date_str,
+                            value=None,
+                            score=fv.score,
+                            bin_key=None,
+                            status="missing_metric",
+                        )
+                    )
+                continue
             distinct_valid_pids.add(pid)
             key = None
+            metric_val: Optional[float] = None
             if meta["kind"] == "total_rank":
                 key = _rank_bin(fv.year_rank)
+                metric_val = float(fv.year_rank) if fv.year_rank is not None else None
                 if key:
                     rank_keys.add(key)
             elif meta["kind"] == "subject_percentile":
                 key = _percentile_bin(fv.grade_percentile)
+                metric_val = (
+                    round(fv.grade_percentile * 100, 1)
+                    if fv.grade_percentile is not None
+                    else None
+                )
             elif meta["kind"] == "subject_grade_score":
                 key = defs.grade_score_bin(fv.grade_score)
+                metric_val = float(fv.grade_score) if fv.grade_score is not None else None
             if key is None:
+                missing_metric_counts[pid] += 1
+                per_exam_records[pid].append(
+                    HomeroomRankFrequencyExamValue(
+                        exam_key=exam_key,
+                        exam_name=exam_label,
+                        exam_date=exam_date_str,
+                        value=metric_val,
+                        score=fv.score,
+                        bin_key=None,
+                        status="missing_metric",
+                    )
+                )
                 continue
             rows[pid][key] += 1
             person_ids.add(pid)
+            per_exam_records[pid].append(
+                HomeroomRankFrequencyExamValue(
+                    exam_key=exam_key,
+                    exam_name=exam_label,
+                    exam_date=exam_date_str,
+                    value=metric_val,
+                    score=fv.score,
+                    bin_key=key,
+                    status="valid",
+                )
+            )
             entry = avail.entries_by_person.get(pid)
             if entry is not None:
                 revisions.append(entry.fact.data_revision)
@@ -1016,16 +1090,34 @@ def homeroom_rank_frequency(
         ]
     names = q.names_for(db, person_ids)
     aliases = q.aliases_for(db, person_ids, "homeroom", ctx.academic_year_id)
-    students = [
-        HomeroomRankFrequencyStudent(
-            person_id=person_id,
-            name=names.get(person_id),
-            alias=aliases.get(person_id),
-            counts={bin_row.key: counts.get(bin_row.key, 0) for bin_row in bins},
-            total_count=sum(counts.values()),
+    selected_exam_count = len(exam_snapshots)
+    students = []
+    for person_id, counts in rows.items():
+        records = per_exam_records.get(person_id, [])
+        valid_vals = [r.value for r in records if r.status == "valid" and r.value is not None]
+        first_val = valid_vals[0] if valid_vals else None
+        last_val = valid_vals[-1] if valid_vals else None
+        first_last_delta = (
+            round(last_val - first_val, 2)
+            if len(valid_vals) >= 2 and first_val is not None and last_val is not None
+            else None
         )
-        for person_id, counts in rows.items()
-    ]
+        students.append(
+            HomeroomRankFrequencyStudent(
+                person_id=person_id,
+                name=names.get(person_id),
+                alias=aliases.get(person_id),
+                counts={bin_row.key: counts.get(bin_row.key, 0) for bin_row in bins},
+                total_count=sum(counts.values()),
+                absent_count=absent_counts.get(person_id, 0),
+                missing_metric_count=missing_metric_counts.get(person_id, 0),
+                selected_exam_count=selected_exam_count,
+                first_value=first_val,
+                last_value=last_val,
+                first_last_delta=first_last_delta,
+                exam_values=records,
+            )
+        )
     students.sort(
         key=lambda student: (
             -sum((index + 1) * student.counts.get(bin_row.key, 0) for index, bin_row in enumerate(bins)),
@@ -1214,6 +1306,9 @@ def homeroom_rank_distribution(
     entries = list(scope.entries)
     xueji_map = _xueji_map(db, member_ids)
     counts = {total_type: defaultdict(int) for total_type in total_types}
+    students_by_bin: Dict[str, Dict[str, List[int]]] = {
+        total_type: defaultdict(list) for total_type in total_types
+    }
     coverage_by_total: Dict[str, ScoreCoverage] = {}
     max_rank = 0
     for total_type in total_types:
@@ -1227,13 +1322,14 @@ def homeroom_rank_distribution(
             xueji_map=xueji_map,
         )
         coverage_by_total[total_type] = ScoreCoverage(**avail.coverage)
-        for fv in avail.by_person.values():
+        for pid, fv in avail.by_person.items():
             if not fv.is_valid or fv.year_rank is None:
                 continue  # A1：缺考/非法总分残留名次绝不进名次分布
             key = _rank_bin(fv.year_rank)
             if key is None:
                 continue
             counts[total_type][key] += 1
+            students_by_bin[total_type][key].append(pid)
             max_rank = max(max_rank, int(fv.year_rank))
     bin_rows = []
     if max_rank > 0:
@@ -1251,6 +1347,10 @@ def homeroom_rank_distribution(
             HomeroomRankDistributionSeries(
                 total_type=total_type,
                 counts={bin_row.key: counts[total_type].get(bin_row.key, 0) for bin_row in bin_rows},
+                students_by_bin={
+                    bin_row.key: students_by_bin[total_type].get(bin_row.key, [])
+                    for bin_row in bin_rows
+                },
             )
             for total_type in total_types
         ],
@@ -1687,38 +1787,121 @@ def homeroom_bands(
     flags_by_person = {
         person_id: defs.band_flags(rank, config) for person_id, rank in ranked
     }
+    high_max = int(config["high_score_max"])
+    crit_min = int(config["critical_min"])
+    crit_max = int(config["critical_max"])
+    weak_min = int(config["weak_min"])
     definitions = [
-        (f"高分段（1–{config['high_score_max']}名）", "high_score"),
-        (
-            f"临界段（{config['critical_min']}–{config['critical_max']}名）",
-            "critical",
-        ),
-        (f"薄弱段（{config['weak_min']}名起）", "weak"),
+        (f"高分段（1–{high_max}名）", "high_score", 1, high_max),
+        (f"临界段（{crit_min}–{crit_max}名）", "critical", crit_min, crit_max),
+        (f"薄弱段（{weak_min}名起）", "weak", weak_min, None),
     ]
-    # 2026-10-23：每段附 names（按名次升序、与 students 一一对应），供前端悬浮展示名单
-    names = q.names_for(db, [person_id for person_id, _rank in ranked])
-    bands = []
-    for label, key in definitions:
-        members = sorted(
-            (
-                (person_id, rank)
-                for person_id, rank in ranked
-                if flags_by_person[person_id][key]
+    all_member_ids = list(avail.scope.applicable_member_ids)
+    ranked_id_set = {person_id for person_id, _rank in ranked}
+    unranked_ids = [pid for pid in all_member_ids if pid not in ranked_id_set]
+    names = q.names_for(db, all_member_ids)
+
+    def _entry_for(
+        label: str,
+        members: List[Tuple[int, int]],
+        *,
+        kind: str,
+        r_min: Optional[int],
+        r_max: Optional[int],
+        cumulative: Optional[int] = None,
+        denominator: int = 0,
+    ) -> BandEntry:
+        sorted_m = sorted(members, key=lambda item: item[1])
+        return BandEntry(
+            label=label,
+            count=len(sorted_m),
+            students=[pid for pid, _r in sorted_m],
+            names=[n for n in (names.get(pid) for pid, _r in sorted_m) if n],
+            kind=kind,
+            rank_min=r_min,
+            rank_max=r_max,
+            cumulative=cumulative,
+            cumulative_pct=(
+                round(cumulative / denominator * 100, 1)
+                if cumulative is not None and denominator > 0
+                else None
             ),
-            key=lambda item: item[1],
         )
+
+    denom = len(ranked)
+    bands: List[BandEntry] = []
+    for label, key, r_min, r_max in definitions:
+        members = [
+            (person_id, rank)
+            for person_id, rank in ranked
+            if flags_by_person[person_id][key]
+        ]
         bands.append(
-            {
-                "label": label,
-                "count": len(members),
-                "students": [person_id for person_id, _rank in members],
-                "names": [
-                    name
-                    for name in (names.get(person_id) for person_id, _rank in members)
-                    if name
-                ],
-            }
+            _entry_for(label, members, kind=key, r_min=r_min, r_max=r_max, denominator=denom)
         )
+
+    # Issue #9：完整覆盖有名次区间（补齐 81–399 等未被三段覆盖的区间，并附累计人数与占比）
+    complete_specs: List[Tuple[str, str, int, Optional[int]]] = [
+        (f"高分段（1–{high_max}名）", "high_score", 1, high_max),
+    ]
+    if crit_min > high_max + 1:
+        complete_specs.append(
+            (f"其他有名次（{high_max + 1}–{crit_min - 1}名）", "gap", high_max + 1, crit_min - 1)
+        )
+    complete_specs.append(
+        (f"临界段（{crit_min}–{crit_max}名）", "critical", crit_min, crit_max)
+    )
+    if weak_min > crit_max + 1:
+        complete_specs.append(
+            (f"其他有名次（{crit_max + 1}–{weak_min - 1}名）", "gap", crit_max + 1, weak_min - 1)
+        )
+    complete_specs.append((f"薄弱段（{weak_min}名起）", "weak", weak_min, None))
+
+    complete_bands: List[BandEntry] = []
+    running_cum = 0
+    for label, kind, r_min, r_max in complete_specs:
+        members = [
+            (pid, r)
+            for pid, r in ranked
+            if r >= r_min and (r_max is None or r <= r_max)
+        ]
+        running_cum += len(members)
+        complete_bands.append(
+            _entry_for(
+                label,
+                members,
+                kind=kind,
+                r_min=r_min,
+                r_max=r_max,
+                cumulative=running_cum,
+                denominator=denom,
+            )
+        )
+
+    other_ranked_members = [
+        (pid, r)
+        for pid, r in ranked
+        if not any(flags_by_person[pid].values())
+    ]
+    other_ranked = _entry_for(
+        f"其他有名次（{high_max + 1}–{crit_min - 1}名）"
+        if crit_min > high_max + 1
+        else "其他有名次",
+        other_ranked_members,
+        kind="gap",
+        r_min=high_max + 1 if crit_min > high_max + 1 else None,
+        r_max=crit_min - 1 if crit_min > high_max + 1 else None,
+        denominator=denom,
+    )
+
+    unranked = BandEntry(
+        label="无名次（缺考或名次缺失）",
+        count=len(unranked_ids),
+        students=unranked_ids,
+        names=[n for n in (names.get(pid) for pid in unranked_ids) if n],
+        kind="unranked",
+    )
+
     return BandsResponse(
         metadata=_analysis_metadata(
             ctx,
@@ -1727,9 +1910,329 @@ def homeroom_bands(
         ),
         total_type=subject,
         bands=bands,
-        denominator=len(ranked),
-        cohort_size=len(avail.scope.applicable_member_ids),
+        complete_bands=complete_bands,
+        other_ranked=other_ranked,
+        unranked=unranked,
+        denominator=denom,
+        cohort_size=len(all_member_ids),
         coverage=ScoreCoverage(**avail.coverage),
+    )
+
+
+# ────────────────────── homeroom：班级两场配对对比（Issue #9） ──────────────────────
+
+
+def _paired_metric_spec(grade: int, metric: str) -> Dict[str, Any]:
+    """解析班级配对对比指标：
+    - total:<total_type>（原始总分，越高越好）
+    - total_rank:<total_type>（年级/学籍名次，越小越好）
+    - subject:<subject>（单科原始分，越高越好）
+    - subject_grade:<subject>（选科等级分，越高越好）
+    - subject_pct:<subject>（单科年级前%，越小越好）
+    """
+    raw = (metric or "").strip()
+    if ":" not in raw:
+        raise InvalidScopeParam("metric format invalid", details={"metric": metric})
+    prefix, key = raw.split(":", 1)
+    key = key.strip()
+    if not key:
+        raise InvalidScopeParam("metric key is required", details={"metric": metric})
+    if prefix == "total":
+        return {
+            "kind": "total_score",
+            "key": key,
+            "label": f"{key}总分",
+            "higher_is_better": True,
+            "unit": "分",
+            "avail_subject": None,
+            "avail_total": key,
+            "avail_metric_kind": "raw_score",
+        }
+    if prefix == "total_rank":
+        return {
+            "kind": "total_rank",
+            "key": key,
+            "label": f"{key}总分名次",
+            "higher_is_better": False,
+            "unit": "名",
+            "avail_subject": None,
+            "avail_total": key,
+            "avail_metric_kind": "total_rank",
+        }
+    if prefix == "subject":
+        return {
+            "kind": "subject_score",
+            "key": key,
+            "label": f"{key}原始分",
+            "higher_is_better": True,
+            "unit": "分",
+            "avail_subject": key,
+            "avail_total": None,
+            "avail_metric_kind": "raw_score",
+        }
+    if prefix == "subject_grade":
+        return {
+            "kind": "subject_grade_score",
+            "key": key,
+            "label": f"{key}等级分",
+            "higher_is_better": True,
+            "unit": "分",
+            "avail_subject": key,
+            "avail_total": None,
+            "avail_metric_kind": "subject_grade_score",
+        }
+    if prefix == "subject_pct":
+        return {
+            "kind": "subject_percentile",
+            "key": key,
+            "label": f"{key}年级前%",
+            "higher_is_better": False,
+            "unit": "%",
+            "avail_subject": key,
+            "avail_total": None,
+            "avail_metric_kind": "subject_percentile",
+        }
+    raise InvalidScopeParam("unsupported paired compare metric", details={"metric": metric})
+
+
+def _extract_paired_value(fv: val.FactValidity, kind: str) -> Optional[float]:
+    if not fv.is_valid:
+        return None
+    if kind in ("total_score", "subject_score"):
+        return float(fv.score) if fv.score is not None else None
+    if kind == "total_rank":
+        return float(fv.year_rank) if fv.year_rank is not None else None
+    if kind == "subject_grade_score":
+        return float(fv.grade_score) if fv.grade_score is not None else None
+    if kind == "subject_percentile":
+        return round(fv.grade_percentile * 100, 1) if fv.grade_percentile is not None else None
+    return None
+
+
+def _group_ranks(pairs: Sequence[Tuple[int, float]], higher_is_better: bool) -> Dict[int, int]:
+    ordered = sorted(
+        pairs,
+        key=lambda item: (-item[1] if higher_is_better else item[1], item[0]),
+    )
+    ranks: Dict[int, int] = {}
+    last_val: Optional[float] = None
+    last_rank = 0
+    for idx, (pid, value) in enumerate(ordered, start=1):
+        if last_val is None or value != last_val:
+            last_rank = idx
+            last_val = value
+        ranks[pid] = last_rank
+    return ranks
+
+
+@router.get(
+    "/homeroom/analysis/paired-compare",
+    response_model=PairedCompareResponse,
+)
+@domain_endpoint
+def homeroom_paired_compare(
+    exam_a: str,
+    exam_b: str,
+    metric: str = "total:主三门",
+    academic_year_id: Optional[int] = None,
+    class_id: Optional[int] = None,
+    term_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+) -> PairedCompareResponse:
+    """班级两场配对对比（Issue #9）：
+    - 仅取两场均存在有效可比值的同一学生交集；
+    - 公布剔除人数（仅A场/仅B场/两场均缺）与小样本限制（<5）；
+    - 按真实分数/指标变化计算整体与分组中位变化，组内换位单列，
+      绝不因组内名次未动而误判无人改善。"""
+    teacher_id = current_teacher_id(db)
+    ctx = _resolve_homeroom_ctx(db, teacher_id, academic_year_id, class_id, term_id)
+    for ex in (exam_a, exam_b):
+        if not _exam_exists_for_homeroom(db, ctx, ex):
+            raise ResourceOutOfScope(
+                "exam not found in homeroom domain", details={"exam_name": ex}
+            )
+    spec = _paired_metric_spec(_homeroom_grade(db, ctx), metric)
+    avail_a = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_a,
+        subject=spec["avail_subject"],
+        total_type=spec["avail_total"],
+        metric_kind=spec["avail_metric_kind"],
+    )
+    avail_b = val.evaluate_exam_availability(
+        db,
+        ctx,
+        exam_b,
+        subject=spec["avail_subject"],
+        total_type=spec["avail_total"],
+        metric_kind=spec["avail_metric_kind"],
+    )
+    union_ids = sorted(
+        set(avail_a.scope.applicable_member_ids) | set(avail_b.scope.applicable_member_ids)
+    )
+    vals_a: Dict[int, float] = {}
+    vals_b: Dict[int, float] = {}
+    for pid in union_ids:
+        fv_a = avail_a.by_person.get(pid)
+        fv_b = avail_b.by_person.get(pid)
+        va = _extract_paired_value(fv_a, spec["kind"]) if fv_a is not None else None
+        vb = _extract_paired_value(fv_b, spec["kind"]) if fv_b is not None else None
+        if va is not None:
+            vals_a[pid] = va
+        if vb is not None:
+            vals_b[pid] = vb
+
+    paired_ids = [pid for pid in union_ids if pid in vals_a and pid in vals_b]
+    only_a_count = sum(1 for pid in union_ids if pid in vals_a and pid not in vals_b)
+    only_b_count = sum(1 for pid in union_ids if pid not in vals_a and pid in vals_b)
+    both_missing_count = sum(1 for pid in union_ids if pid not in vals_a and pid not in vals_b)
+    excluded_count = only_a_count + only_b_count + both_missing_count
+
+    higher_is_better: bool = spec["higher_is_better"]
+    ranks_a = _group_ranks([(pid, vals_a[pid]) for pid in paired_ids], higher_is_better)
+    ranks_b = _group_ranks([(pid, vals_b[pid]) for pid in paired_ids], higher_is_better)
+
+    # 按基线（exam_a）从优到劣分三组（人数 ≥ 6 时分高/中/后三段；否则整组展示）
+    ordered_by_a = sorted(
+        paired_ids,
+        key=lambda pid: (-vals_a[pid] if higher_is_better else vals_a[pid], pid),
+    )
+    tier_by_pid: Dict[int, str] = {}
+    if len(ordered_by_a) >= 6:
+        n = len(ordered_by_a)
+        cut1 = n // 3
+        cut2 = (2 * n) // 3
+        for idx, pid in enumerate(ordered_by_a):
+            if idx < cut1:
+                tier_by_pid[pid] = "high"
+            elif idx < cut2:
+                tier_by_pid[pid] = "mid"
+            else:
+                tier_by_pid[pid] = "low"
+    else:
+        for pid in ordered_by_a:
+            tier_by_pid[pid] = "all"
+
+    names = q.names_for(db, paired_ids)
+    aliases = q.aliases_for(db, paired_ids, "homeroom", ctx.academic_year_id)
+    students: List[PairedCompareStudent] = []
+    for pid in ordered_by_a:
+        va = vals_a[pid]
+        vb = vals_b[pid]
+        delta = round(vb - va, 2)
+        imp = delta if higher_is_better else round(va - vb, 2)
+        if imp > 0:
+            direction = "improved"
+        elif imp < 0:
+            direction = "declined"
+        else:
+            direction = "unchanged"
+        ra = ranks_a[pid]
+        rb = ranks_b[pid]
+        students.append(
+            PairedCompareStudent(
+                person_id=pid,
+                name=names.get(pid),
+                alias=aliases.get(pid),
+                value_a=va,
+                value_b=vb,
+                delta=delta,
+                improvement_delta=imp,
+                direction=direction,
+                group_rank_a=ra,
+                group_rank_b=rb,
+                group_rank_change=ra - rb,
+                tier=tier_by_pid[pid],
+            )
+        )
+
+    def _median(values: Sequence[float]) -> Optional[float]:
+        if not values:
+            return None
+        return ccs.compute_distribution_stats(values)["median"]
+
+    tier_defs = (
+        [("high", "基线高分组"), ("mid", "基线中段组"), ("low", "基线后段组")]
+        if len(ordered_by_a) >= 6
+        else [("all", "全部配对同人")]
+    )
+    groups: List[PairedCompareGroupSummary] = []
+    for tier_key, tier_label in tier_defs:
+        subset = [s for s in students if s.tier == tier_key]
+        if not subset:
+            continue
+        groups.append(
+            PairedCompareGroupSummary(
+                tier=tier_key,
+                label=tier_label,
+                count=len(subset),
+                median_a=_median([s.value_a for s in subset]),
+                median_b=_median([s.value_b for s in subset]),
+                median_delta=_median([s.delta for s in subset]),
+                improved_count=sum(1 for s in subset if s.direction == "improved"),
+                unchanged_count=sum(1 for s in subset if s.direction == "unchanged"),
+                declined_count=sum(1 for s in subset if s.direction == "declined"),
+            )
+        )
+
+    improved_count = sum(1 for s in students if s.direction == "improved")
+    unchanged_count = sum(1 for s in students if s.direction == "unchanged")
+    declined_count = sum(1 for s in students if s.direction == "declined")
+    rank_swaps = sorted(
+        [s for s in students if s.group_rank_change != 0],
+        key=lambda s: (-abs(s.group_rank_change), s.name or ""),
+    )
+    median_a = _median([s.value_a for s in students])
+    median_b = _median([s.value_b for s in students])
+    median_delta = _median([s.delta for s in students])
+    small_sample = len(students) < 5
+    small_sample_note = (
+        "两场可比同人不足 5 人（小样本），中位变化与分组结果仅供参考。"
+        if small_sample
+        else None
+    )
+    if not students:
+        summary_note = "两场考试在该口径下没有同时有效的可比学生，无法计算配对变化。"
+    else:
+        sign = "+" if (median_delta or 0) > 0 else ""
+        summary_note = (
+            f"配对可比 {len(students)} 人（剔除 {excluded_count} 人），"
+            f"中位变化 {sign}{median_delta}{spec['unit']}，"
+            f"实际提升 {improved_count} 人、持平 {unchanged_count} 人、下降 {declined_count} 人；"
+            f"组内换位 {len(rank_swaps)} 人（单列，不作为是否改善的判定依据）。"
+        )
+
+    revisions = [
+        e.fact.data_revision for e in (*avail_a.scope.entries, *avail_b.scope.entries)
+    ]
+    return PairedCompareResponse(
+        metadata=_analysis_metadata(ctx, "exam", fact_revisions=revisions),
+        exam_a=avail_a.scope.exam_label,
+        exam_b=avail_b.scope.exam_label,
+        metric=metric,
+        metric_label=spec["label"],
+        metric_kind=spec["kind"],
+        higher_is_better=higher_is_better,
+        unit=spec["unit"],
+        paired_count=len(students),
+        excluded_count=excluded_count,
+        only_a_count=only_a_count,
+        only_b_count=only_b_count,
+        both_missing_count=both_missing_count,
+        small_sample=small_sample,
+        small_sample_note=small_sample_note,
+        median_a=median_a,
+        median_b=median_b,
+        median_delta=median_delta,
+        improved_count=improved_count,
+        unchanged_count=unchanged_count,
+        declined_count=declined_count,
+        rank_swap_count=len(rank_swaps),
+        groups=groups,
+        students=students,
+        rank_swaps=rank_swaps,
+        summary_note=summary_note,
     )
 
 
@@ -1979,12 +2482,34 @@ def teaching_exam_students(
 SCORE_BAND_WIDTHS = (5, 10, 20)
 
 
-def _score_band_edges(width: int) -> List[float]:
-    """分数段下界序列（降序）：顶段下界 = 严格小于满分 100 的最大 width
-    整数倍（10 分段 → [90,+∞)，与官方《分数段分析》导出表同构），
-    依次降至 0（[0,width) 为底段）。"""
-    top = 100 - width if 100 % width == 0 else (100 // width) * width
+def _score_band_edges(width: int, ceiling: float = 100.0) -> List[float]:
+    """分数段下界序列（降序）：按实际满分 ceiling 适配 5/10/20 分段。
+    顶段下界 = 严格小于 ceiling 的最大 width 整数倍
+    （100 分卷 10 分段 → [90,+∞)；150 分卷 10 分段 → [140,+∞)，20 分段 → [140,+∞)），
+    依次降至 0（[0,width) 为底段），边界值不漏不重。"""
+    ceil_int = max(int(ceiling), width)
+    top = ceil_int - width if ceil_int % width == 0 else (ceil_int // width) * width
     return [float(top - width * i) for i in range(top // width + 1)]
+
+
+def _resolve_score_band_ceiling(
+    full_score: Optional[float],
+    max_observed: Optional[float],
+    width: int,
+) -> float:
+    """按显式满分与实测最高分决定分数段上界：
+    - 有显式满分（如 150/120/100）时以满分为基准，若有实测分高于满分则向上取 width 整倍数；
+    - 无显式满分时：实测最高分 > 100 按 150（或更高 width 整倍数），否则维持 100。"""
+    if full_score is not None and full_score > 0:
+        base = float(full_score)
+        if max_observed is not None and max_observed > base:
+            return float(((int(max_observed) // width) + 1) * width)
+        return base
+    if max_observed is not None and max_observed > 100.0:
+        if max_observed <= 150.0:
+            return 150.0
+        return float(((int(max_observed) // width) + 1) * width)
+    return 100.0
 
 
 def _score_band_class(
@@ -1993,21 +2518,44 @@ def _score_band_class(
     validities: Sequence[val.FactValidity],
     width: int,
     coverage: Optional[dict] = None,
+    *,
+    ceiling: float = 100.0,
+    person_validities: Optional[Dict[int, val.FactValidity]] = None,
 ) -> TeachingScoreBandClass:
     """单列（一个教学班或当前范围合并）的分数段统计。段口左闭右开：
-    90 入顶段 [90,+∞)、89.5 入 [80,90)、0 入 [0,10)（0 分计入段与
-    均分，E02）；累计自高分段向下；σ 为总体标准差；缺考/非法原始分
-    不计入任何段与计量，缺考单独计 missing_count。"""
-    edges = _score_band_edges(width)
+    顶段左闭（如 100 分卷 90 入 [90,+∞)、150 分卷 140/150 入 [140,+∞)），
+    其余按 floor 下界归段（89.5 入 [80,90)、0 入 [0,10)，E02）；
+    累计自高分段向下；σ 为总体标准差；缺考/非法原始分不计入任何段与计量，
+    缺考单独计 missing_count。"""
+    edges = _score_band_edges(width, ceiling)
     idx_of = {edge: i for i, edge in enumerate(edges)}
-    valid = [fv.score for fv in validities if fv.is_valid and fv.score is not None]
-    absent_count = sum(1 for fv in validities if fv.is_absent)
+    if person_validities is not None:
+        valid_pairs = [
+            (pid, fv.score)
+            for pid, fv in person_validities.items()
+            if fv.is_valid and fv.score is not None
+        ]
+        absent_count = sum(1 for fv in person_validities.values() if fv.is_absent)
+    else:
+        valid_pairs = [
+            (None, fv.score)
+            for fv in validities
+            if fv.is_valid and fv.score is not None
+        ]
+        absent_count = sum(1 for fv in validities if fv.is_absent)
+    valid = [score for _, score in valid_pairs]
     counts = [0] * len(edges)
-    for score in valid:
+    band_students: List[List[int]] = [[] for _ in edges]
+    for pid, score in valid_pairs:
         if score >= edges[0]:
             counts[0] += 1
+            if pid is not None:
+                band_students[0].append(pid)
         else:
-            counts[idx_of[float(int(score // width)) * width]] += 1
+            b_idx = idx_of[float(int(score // width)) * width]
+            counts[b_idx] += 1
+            if pid is not None:
+                band_students[b_idx].append(pid)
     bands: List[TeachingScoreBand] = []
     cumulative = 0
     for i, edge in enumerate(edges):
@@ -2021,6 +2569,7 @@ def _score_band_class(
                 cumulative_pct=(
                     round(cumulative / len(valid) * 100, 2) if valid else None
                 ),
+                students=band_students[i],
             )
         )
     dist = ccs.compute_distribution_stats(valid)
@@ -2063,7 +2612,8 @@ def teaching_exam_score_bands(
 ) -> TeachingScoreBandsResponse:
     """分数段分析：当前范围每个适用教学班一列 + merged（当前范围合并）
     一列，本段/累计/累计比例与 人数/最高/最低/均分/σ。成员与计量口径
-    统一走 A1 可用性口径（排除其他年级教学班、屏蔽非法原始分）。"""
+    统一走 A1 可用性口径（排除其他年级教学班、屏蔽非法原始分），并按
+    实际满分适配 5/10/20 分段（Issue #9）。"""
     if band_width not in SCORE_BAND_WIDTHS:
         raise InvalidScopeParam(
             f"band_width must be one of {SCORE_BAND_WIDTHS}",
@@ -2086,6 +2636,15 @@ def teaching_exam_score_bands(
         metric_kind="raw_score",
         class_ids=class_ids,
     )
+    full_score = _teaching_exam_full_score(db, ctx.academic_year_id, subject, exam_name)
+    valid_merged_scores = [
+        fv.score
+        for fv in merged_avail.by_person.values()
+        if fv.is_valid and fv.score is not None
+    ]
+    max_observed = max(valid_merged_scores) if valid_merged_scores else None
+    band_ceiling = _resolve_score_band_ceiling(full_score, max_observed, band_width)
+
     applicable_ids = list(merged_avail.scope.applicable_class_ids)
     labels = _class_labels(db, applicable_ids)
     classes: List[TeachingScoreBandClass] = []
@@ -2105,6 +2664,8 @@ def teaching_exam_score_bands(
             list(cls_avail.by_person.values()),
             band_width,
             coverage=cls_avail.coverage,
+            ceiling=band_ceiling,
+            person_validities=cls_avail.by_person,
         )
         if entry.valid_count < 5:
             small_sample = True
@@ -2115,6 +2676,8 @@ def teaching_exam_score_bands(
         list(merged_avail.by_person.values()),
         band_width,
         coverage=merged_avail.coverage,
+        ceiling=band_ceiling,
+        person_validities=merged_avail.by_person,
     )
     if merged.valid_count < 5:
         small_sample = True
@@ -2127,6 +2690,8 @@ def teaching_exam_score_bands(
         ),
         subject=subject,
         band_width=band_width,
+        full_score=full_score,
+        band_ceiling=band_ceiling,
         score_basis="raw",
         classes=classes,
         merged=merged,

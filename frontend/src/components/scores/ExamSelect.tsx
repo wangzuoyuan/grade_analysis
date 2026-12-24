@@ -20,16 +20,22 @@ export function ExamSelect({
   value,
   onChange,
   loading = false,
+  ariaLabel = '选择考试',
+  placeholder,
+  className,
 }: {
   exams: ExamSummary[]
   value: string | null
   onChange: (examName: string) => void
   loading?: boolean
+  ariaLabel?: string
+  placeholder?: string
+  className?: string
 }) {
   return (
     <Select value={value ?? undefined} onValueChange={onChange}>
-      <SelectTrigger className="h-8 w-[260px] max-w-full text-xs" aria-label="选择考试">
-        <SelectValue placeholder={loading ? '考试加载中…' : '选择考试'} />
+      <SelectTrigger className={className ?? 'h-8 w-[260px] max-w-full text-xs'} aria-label={ariaLabel}>
+        <SelectValue placeholder={loading ? '考试加载中…' : (placeholder ?? '选择考试')} />
       </SelectTrigger>
       <SelectContent>
         {exams.length === 0 ? (
