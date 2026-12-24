@@ -93,6 +93,11 @@ import {
 import HomeworkCard from '@/components/HomeworkCard'
 import StudentHomeworkSubjectsCard from '@/components/students/StudentHomeworkSubjectsCard'
 import { StudentScoreRadar, totalTypeLabel, type RadarExamRow } from '@/components/students/StudentScoreRadar'
+import {
+  MultiExamComparisonView,
+  useMultiExamComparisonState,
+} from '@/components/students/MultiExamComparisonView'
+import type { MultiExamRecord } from '@/lib/multi-exam-comparison'
 import StudentNotes from '@/components/StudentNotes'
 import InterventionCard from '@/components/student/InterventionCard'
 import { DiagnosisCard } from '@/components/student/DiagnosisCard'
@@ -462,6 +467,58 @@ export function HomeroomProfileView() {
     })
   }, [])
 
+  // B1 (#8)：多场对比共享状态（默认近 5 场，支持近 3/5/全学期/自选多场，sessionStorage 持久化返回保留）
+  const multiExamRecords = useMemo<MultiExamRecord[]>(
+    () =>
+      examMatrix.map((row) => ({
+        exam_key: row.exam_key,
+        exam_name: row.exam_name,
+        exam_label: row.exam_label,
+        exam_date: row.exam_date,
+        grade: row.grade,
+        subjects: Object.fromEntries(
+          Object.entries(row.subjects).map(([s, c]) => [
+            s,
+            {
+              present: true,
+              score: c.score,
+              grade_score: c.grade_score,
+              percentile: c.percentile,
+            },
+          ]),
+        ),
+        totals: Object.fromEntries(
+          Object.entries(row.totals).map(([t, c]) => [
+            t,
+            {
+              present: true,
+              score: c.score,
+              rank: c.rank,
+              percentile: c.percentile,
+              rank_column: c.rank_column,
+              rank_fallback_used: c.rank_fallback_used,
+              rank_rule: c.rank_rule,
+            },
+          ]),
+        ),
+      })),
+    [examMatrix],
+  )
+
+  const comparisonState = useMultiExamComparisonState({
+    mode: 'homeroom',
+    personId: selectedPersonId ?? 'none',
+    academicYearId: report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null,
+    exams: multiExamRecords,
+    subjects: allSubjects,
+  })
+
+  // 三视图统一按共享考试选择过滤（严格保持时间顺序）
+  const selectedExamMatrix = useMemo(() => {
+    const keySet = new Set(comparisonState.selectedExamKeys)
+    return examMatrix.filter((row) => keySet.has(row.exam_key))
+  }, [examMatrix, comparisonState.selectedExamKeys])
+
   // 图A 学科按标准分组（2026-10-25 用户拍板）：任一考试有等级分 → 等级分组（加三），
   // 否则 → 年级前%组（语数英/高一全科）；两组都非空时刻度不同分图展示，数据驱动不依赖年级配置
   const gradeSubjects = useMemo(
@@ -476,23 +533,23 @@ export function HomeroomProfileView() {
   // 图A1 数据：键=学科名，值=年级前%（0–100，越小越靠前；缺考 null 断线不补连）
   const percentileTrendRows = useMemo(
     () =>
-      examMatrix.map((row) => {
+      selectedExamMatrix.map((row) => {
         const item: Record<string, string | number | null> = { exam_key: row.exam_key, exam_name: row.exam_label }
         for (const sub of percentileSubjects) item[sub] = row.subjects[sub]?.percentile ?? null
         return item
       }),
-    [examMatrix, percentileSubjects],
+    [selectedExamMatrix, percentileSubjects],
   )
 
   // 图A2 数据：键=加三学科名，值=等级分（40–70）
   const gradeTrendRows = useMemo(
     () =>
-      examMatrix.map((row) => {
+      selectedExamMatrix.map((row) => {
         const item: Record<string, string | number | null> = { exam_key: row.exam_key, exam_name: row.exam_label }
         for (const sub of gradeSubjects) item[sub] = row.subjects[sub]?.grade_score ?? null
         return item
       }),
-    [examMatrix, gradeSubjects],
+    [selectedExamMatrix, gradeSubjects],
   )
 
   // 图B 数据：按 rank_column 分段建图（学籍排名 ↔ 年级排名切换时物理断线并说明；+3 无名次不参与）
@@ -502,16 +559,16 @@ export function HomeroomProfileView() {
   )
   const totalRankChart = useMemo(
     () =>
-      buildHomeroomTotalRankChart(examMatrix, rankTotalTypes, {
+      buildHomeroomTotalRankChart(selectedExamMatrix, rankTotalTypes, {
         academicYearId: report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null,
       }),
-    [examMatrix, rankTotalTypes, report?.metadata?.scope?.academic_year_id, scopeQ.academic_year_id],
+    [selectedExamMatrix, rankTotalTypes, report?.metadata?.scope?.academic_year_id, scopeQ.academic_year_id],
   )
 
   // 雷达数据行（组装见 StudentScoreRadar 的 RadarExamRow 契约，键用稳定 exam_key）
   const radarRows = useMemo<RadarExamRow[]>(
     () =>
-      examMatrix.map((row) => ({
+      selectedExamMatrix.map((row) => ({
         exam_key: row.exam_key,
         exam_name: row.exam_label,
         exam_date: row.exam_date,
@@ -522,8 +579,21 @@ export function HomeroomProfileView() {
           Object.entries(row.totals).map(([t, c]) => [t, { percentile: c.percentile, rank: c.rank }]),
         ),
       })),
-    [examMatrix],
+    [selectedExamMatrix],
   )
+
+  const soloFocusedSubject = useCallback(() => {
+    const target = comparisonState.focusedSubject
+    if (!target) return
+    const others = allSubjects.filter((s) => s !== target)
+    const alreadySolo =
+      others.length > 0 && others.every((s) => hiddenSubjects.has(s)) && !hiddenSubjects.has(target)
+    if (alreadySolo) {
+      setHiddenSubjects(new Set())
+    } else {
+      setHiddenSubjects(new Set(others))
+    }
+  }, [allSubjects, comparisonState.focusedSubject, hiddenSubjects])
 
   const visiblePercentileSubjects = percentileSubjects.filter((s) => !hiddenSubjects.has(s))
   const visibleGradeSubjects = gradeSubjects.filter((s) => !hiddenSubjects.has(s))
@@ -842,37 +912,67 @@ export function HomeroomProfileView() {
             academicYearId={scopeQ.academic_year_id}
           />
 
-          {/* 历次成绩雷达（2026-10-25 用户拍板）：每场考试一个多边形重叠，轴值统一 0-100 位次分 */}
+          {/* B1 (#8) 联动多场考试对比：共享考试选择 + 历次矩阵 + 雷达图 + 单科趋势 */}
           {examMatrix.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <RadarIcon className="h-4 w-4" />
-                  历次成绩雷达
-                </CardTitle>
-                <CardDescription>
-                  每场考试一个多边形重叠对比，轴值统一换算 0–100 位次分（越靠外越好）：语数英/高一全科按年级前%、加三按等级分、总分轴按总分年级百分位定位（悬浮显示第 N 名）。点击图例按钮筛选考试。
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <StudentScoreRadar rows={radarRows} />
-              </CardContent>
-            </Card>
-          )}
-
-          {/* 历次走势：图A1 语数英/全科·年级前% + 图A2 加三·等级分（刻度不同分图）+ 图B 总分·校名次 */}
-          {examMatrix.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <LineChartIcon className="h-4 w-4" />
-                  历次走势
-                </CardTitle>
-                <CardDescription>
-                  图A 各科走势：语数英/高一全科按年级前%（越小越靠前），加三按等级分（40–70），标准不同分图展示；图B 总分按校名次（+3 无名次不参与）。点击图例按钮可筛选科目/口径，缺考点不连线。
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
+            <MultiExamComparisonView
+              mode="homeroom"
+              personId={selectedPersonId}
+              academicYearId={report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null}
+              exams={multiExamRecords}
+              subjects={allSubjects}
+              totalTypes={totalTypes}
+              state={comparisonState}
+              renderRadarSlot={() => (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <RadarIcon className="h-4 w-4" />
+                      历次成绩雷达
+                    </CardTitle>
+                    <CardDescription>
+                      每场考试一个多边形重叠对比（当前同步 {selectedExamMatrix.length} 场），轴值统一换算 0–100 位次分（仅为绘图坐标，不代表年级中位）：语数英/高一全科按年级前%、加三按等级分、总分轴按总分年级百分位定位（悬浮显示第 N 名）。支持多场叠加、并排对照、突出单场与触摸读数。
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <StudentScoreRadar rows={radarRows} />
+                  </CardContent>
+                </Card>
+              )}
+              renderTrendSlot={() => (
+                <Card>
+                  <CardHeader>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+                          <LineChartIcon className="h-4 w-4" />
+                          历次走势
+                          {comparisonState.focusedSubject && (
+                            <Badge variant="outline" className="text-xs font-normal text-brand-700 border-brand-200 bg-brand-50/50">
+                              联动学科：{comparisonState.focusedSubject}
+                            </Badge>
+                          )}
+                        </CardTitle>
+                        <CardDescription className="mt-1">
+                          当前与矩阵/雷达同步展示 {selectedExamMatrix.length} 场（按时间有序）。图A 各科走势：语数英/高一全科按年级前%（越小越靠前），加三按等级分（40–70），标准不同分图展示；图B 总分按校名次（+3 无名次不参与）。点击图例按钮可筛选科目/口径，缺考点不连线。
+                        </CardDescription>
+                      </div>
+                      {comparisonState.focusedSubject && allSubjects.length > 1 && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 shrink-0 text-xs"
+                          onClick={soloFocusedSubject}
+                        >
+                          {allSubjects.filter((s) => s !== comparisonState.focusedSubject).every((s) => hiddenSubjects.has(s)) &&
+                          !hiddenSubjects.has(comparisonState.focusedSubject)
+                            ? '恢复全科显示'
+                            : `仅看「${comparisonState.focusedSubject}」`}
+                        </Button>
+                      )}
+                    </div>
+                  </CardHeader>
+                  <CardContent>
               {/* 2026-10-25 用户反馈：三图一行排布节约纵向空间（窄屏自动回落单列） */}
               <div className="grid gap-4 xl:grid-cols-3">
                 {percentileSubjects.length > 0 && (
@@ -881,6 +981,7 @@ export function HomeroomProfileView() {
                     <div className="mb-2 flex flex-wrap gap-1.5">
                       {percentileSubjects.map((sub) => {
                         const active = !hiddenSubjects.has(sub)
+                        const isFocused = comparisonState.focusedSubject === sub
                         return (
                           <button
                             key={sub}
@@ -888,9 +989,11 @@ export function HomeroomProfileView() {
                             onClick={() => toggleSubject(sub)}
                             aria-pressed={active}
                             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors ${
-                              active
-                                ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
-                                : 'border-slate-200 bg-slate-50 text-slate-400'
+                              isFocused && active
+                                ? 'border-brand-500 bg-brand-50 font-medium text-brand-700 shadow-sm'
+                                : active
+                                  ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
+                                  : 'border-slate-200 bg-slate-50 text-slate-400'
                             }`}
                           >
                             <span
@@ -939,8 +1042,8 @@ export function HomeroomProfileView() {
                                 dataKey={sub}
                                 name={sub}
                                 stroke={trendLineColor(allSubjects, sub)}
-                                strokeWidth={2}
-                                dot={{ r: 3 }}
+                                strokeWidth={comparisonState.focusedSubject === sub ? 3 : 2}
+                                dot={{ r: comparisonState.focusedSubject === sub ? 4 : 3 }}
                                 connectNulls={false}
                                 isAnimationActive={false}
                               />
@@ -958,6 +1061,7 @@ export function HomeroomProfileView() {
                     <div className="mb-2 flex flex-wrap gap-1.5">
                       {gradeSubjects.map((sub) => {
                         const active = !hiddenSubjects.has(sub)
+                        const isFocused = comparisonState.focusedSubject === sub
                         return (
                           <button
                             key={sub}
@@ -965,9 +1069,11 @@ export function HomeroomProfileView() {
                             onClick={() => toggleSubject(sub)}
                             aria-pressed={active}
                             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors ${
-                              active
-                                ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
-                                : 'border-slate-200 bg-slate-50 text-slate-400'
+                              isFocused && active
+                                ? 'border-brand-500 bg-brand-50 font-medium text-brand-700 shadow-sm'
+                                : active
+                                  ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
+                                  : 'border-slate-200 bg-slate-50 text-slate-400'
                             }`}
                           >
                             <span
@@ -1010,8 +1116,8 @@ export function HomeroomProfileView() {
                                 dataKey={sub}
                                 name={sub}
                                 stroke={trendLineColor(allSubjects, sub)}
-                                strokeWidth={2}
-                                dot={{ r: 3 }}
+                                strokeWidth={comparisonState.focusedSubject === sub ? 3 : 2}
+                                dot={{ r: comparisonState.focusedSubject === sub ? 4 : 3 }}
                                 connectNulls={false}
                                 isAnimationActive={false}
                               />
@@ -1115,8 +1221,10 @@ export function HomeroomProfileView() {
                   </div>
                 )}
               </div>
-              </CardContent>
-            </Card>
+                  </CardContent>
+                </Card>
+              )}
+            />
           )}
 
           {/* 历次考试成绩全科明细表：各科（原始分+选修等级分小字）× 各总分口径（分数+校名次小字） */}
