@@ -935,6 +935,10 @@ class WsAttentionQueueAction(Base):
     reason = Column(Text, nullable=True)
     defer_until = Column(Date, nullable=True)
     evidence_key = Column(String(128), nullable=True)
+    # B6 (#13)：手动补选时刻系统是否也在提醒该生（0=未提醒，1=原已提醒，
+    # NULL=0025 之前的旧补选未记录）。漏报抽查据此区分「补选且系统漏报」
+    # 与「补选但系统本已提醒」，补选总数绝不直接当漏报率。
+    already_warned = Column(Integer, nullable=True)
     active = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -1016,4 +1020,131 @@ class WsGoalLine(Base):
         CheckConstraint("enabled IN (0, 1)", name="ck_goal_line_enabled"),
         UniqueConstraint("lineage_key", "version_no", name="uq_goal_line_version"),
         Index("idx_goal_line_scope", "data_domain", "academic_year_id", "subject", "metric"),
+    )
+
+
+class WsAlertFeedback(Base):
+    """预警有效性教师反馈（B6 / #13）：对单条系统提醒实例的轻量评价。
+
+    提醒实例稳定键 ``alert_key`` 由规则版本 + 作用域 + 学生 + 触发事实哈希
+    组成（见 app.diagnosis.feedback.alert_key_of）：同一考试重算产生相同
+    key（不重复计数）；规则版本变更产生新 key（旧版本反馈按追加行原样保留）；
+    同人多条规则各自成键（可分别反馈）。
+
+    版本模型沿用 ws_goal_line 的追加式版本行：修改反馈 = 旧行 active 置 0 +
+    追加 version_no+1 的新行（修改可追溯，旧行一律不改写 feedback 值）。
+    feedback='retracted' 表示教师撤回了原反馈（仍是独立版本行）。
+
+    处置进度与暂缓（defer/verify/跟进建档）不存本表——由
+    ws_attention_queue_action 与 ws_student_note 另存，反馈与处置是两个
+    独立维度，统计时分别核对，绝不互相推导。
+
+    subject_key 为非空冗余列（subject_scope 为空存 ''）：SQLite 的 UNIQUE
+    对 NULL 互不相等，无法表达「班主任域同键唯一」（先例：ScoreFact 的
+    subject_key/total_key）。
+    """
+
+    __tablename__ = "ws_alert_feedback"
+    id = Column(Integer, primary_key=True)
+    data_domain = Column(String(16), nullable=False)
+    academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
+    subject_scope = Column(String(32), nullable=True)
+    subject_key = Column(String(32), nullable=False, default="")
+    person_id = Column(Integer, ForeignKey("ws_student_identity.id"), nullable=False)
+    alert_key = Column(String(64), nullable=False)
+    # score_decline | homework_risk | teaching_learning | follow_up
+    alert_kind = Column(String(32), nullable=False)
+    fact_code = Column(String(64), nullable=True)
+    record_id = Column(Integer, nullable=True)  # follow_up 提醒的 ws_student_note.id
+    exam_key = Column(String(128), nullable=True)  # 触发考试（作业/复查类可空）
+    exam_name = Column(String(128), nullable=True)  # 可读考试名（lead_time 取数用）
+    rules_version = Column(String(32), nullable=False)
+    feedback = Column(String(24), nullable=False)
+    comment = Column(Text, nullable=True)
+    evidence_snapshot = Column(JSON, nullable=True)  # 反馈时刻的触发事实快照（追溯）
+    version_no = Column(Integer, nullable=False, default=1)
+    active = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "data_domain IN ('homeroom', 'teaching')",
+            name="ck_alert_feedback_domain",
+        ),
+        CheckConstraint(
+            "feedback IN ('helpful', 'duplicate', 'false_positive', 'bad_data', 'retracted')",
+            name="ck_alert_feedback_value",
+        ),
+        CheckConstraint("active IN (0, 1)", name="ck_alert_feedback_active"),
+        UniqueConstraint(
+            "data_domain",
+            "academic_year_id",
+            "subject_key",
+            "person_id",
+            "alert_key",
+            "version_no",
+            name="uq_alert_feedback_version",
+        ),
+        Index(
+            "idx_alert_feedback_scope",
+            "data_domain",
+            "academic_year_id",
+            "subject_key",
+            "active",
+        ),
+    )
+
+
+class WsMissedAlertSample(Base):
+    """未提醒抽查样本（B6 / #13）：从当前未被系统提醒覆盖的学生中按稳定
+    种子抽样，教师逐一核查「属漏报 / 提醒合理缺失」。
+
+    抽查与补选是两条独立证据线：漏报率只按本表已核查样本计（样本量小只
+    展示事实并注明），绝不把补选总数当漏报率；未核查样本一律 pending，
+    不并入任何占比。同一批次（batch_id）内同人唯一；重复生成同窗口批次
+    返回既有样本，不重复抽样。
+    """
+
+    __tablename__ = "ws_missed_alert_sample"
+    id = Column(Integer, primary_key=True)
+    data_domain = Column(String(16), nullable=False)
+    academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
+    subject_scope = Column(String(32), nullable=True)
+    subject_key = Column(String(32), nullable=False, default="")
+    person_id = Column(Integer, ForeignKey("ws_student_identity.id"), nullable=False)
+    batch_id = Column(String(64), nullable=False)
+    window_start = Column(Date, nullable=True)
+    window_end = Column(Date, nullable=True)
+    sampled_at = Column(DateTime, default=datetime.utcnow)
+    # pending（未核查）| not_missing（提醒合理缺失）| missed（系统漏报）| skipped（跳过）
+    check_status = Column(String(24), nullable=False, default="pending")
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "data_domain IN ('homeroom', 'teaching')",
+            name="ck_missed_alert_sample_domain",
+        ),
+        CheckConstraint(
+            "check_status IN ('pending', 'not_missing', 'missed', 'skipped')",
+            name="ck_missed_alert_sample_status",
+        ),
+        UniqueConstraint(
+            "data_domain",
+            "academic_year_id",
+            "subject_key",
+            "person_id",
+            "batch_id",
+            name="uq_missed_alert_sample_batch",
+        ),
+        Index(
+            "idx_missed_alert_sample_scope",
+            "data_domain",
+            "academic_year_id",
+            "subject_key",
+            "batch_id",
+        ),
     )

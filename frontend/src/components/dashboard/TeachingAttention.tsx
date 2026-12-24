@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { MoreToggle } from '@/components/ui/more-toggle'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { CardFoldToggle, useCardFold } from './card-fold'
+import { AlertFeedbackSlot } from './AlertFeedbackSlot'
 import { UnifiedAttentionQueue } from './UnifiedAttentionQueue'
 
 const fieldClass = 'w-full rounded-md border border-slate-200 bg-white p-2 text-sm'
@@ -98,6 +99,9 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
   <UnifiedAttentionQueue
     mode="teaching"
     scopeQuery={{ academic_year_id: year, teaching_class_id: classId, subject }}
+    renderFeedbackSlot={(item) => (
+      <AlertFeedbackSlot mode="teaching" scopeQuery={{ academic_year_id: year, teaching_class_id: classId, subject }} item={item} />
+    )}
     headerExtra={
       <Button size="sm" variant="ghost" disabled={!data} onClick={() => { setActionError(''); setConfigOpen(true) }}>
         <Settings2 className="mr-1 h-4 w-4" />关注规则
