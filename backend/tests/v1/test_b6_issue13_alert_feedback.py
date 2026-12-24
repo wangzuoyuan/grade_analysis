@@ -870,3 +870,304 @@ with engine.connect() as c:
         text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_missed_alert_batches_isolated_per_class_and_roster_changes(b6_env):
+    """审核 P1：抽查批次按班级作用域区分——B 班生成不复用/不泄露 A 班批次；
+    读取、统计与核查全部限定当前名册，转班/离班学生的既有样本不再出现在
+    当前班。抽查覆盖口径与提醒实例一致（表扬不算已覆盖）。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import TeachingClass, TeachingClassMember, WsStudentIdentity
+
+    client = b6_env["client"]
+    ay_id = b6_env["ay_id"]
+    t_cls_id = b6_env["t_cls_id"]
+    t_ids = b6_env["t_ids"]
+    today = b6_env["today"]
+    t_params = {"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"}
+
+    db = SessionLocal()
+    try:
+        cls_b = TeachingClass(academic_year_id=ay_id, grade=1, subject="物理", label="高一物理2班")
+        db.add(cls_b)
+        db.flush()
+        b_ids = {}
+        for idx, name in enumerate(("二班演示甲", "二班演示乙"), start=1):
+            ident = WsStudentIdentity(data_domain="teaching", display_name=name)
+            db.add(ident)
+            db.flush()
+            b_ids[name] = ident.id
+            db.add(TeachingClassMember(teaching_class_id=cls_b.id, identity_id=ident.id, valid_from=today - timedelta(days=90)))
+        cls_b_id = cls_b.id
+        db.commit()
+    finally:
+        db.close()
+
+    # A 班（fixture 教学班）：drop 有提醒；improve 只有表扬（表扬不是预警，
+    # 不构成「已提醒覆盖」→ 仍是抽查候选）；steady 平稳候选。
+    batch_a = client.post("/api/v1/teaching/diagnosis/research/missed-alert-samples", params=t_params).json()
+    assert batch_a["reused"] is False
+    a_picked = {s["person_id"] for s in batch_a["samples"]}
+    assert a_picked == {t_ids["improve"], t_ids["steady"]}
+
+    # B 班生成：不得复用 A 班批次，样本只含 B 班学生（绝不泄露 A 班姓名）
+    b_params = {"academic_year_id": ay_id, "teaching_class_id": cls_b_id, "subject": "物理"}
+    batch_b = client.post("/api/v1/teaching/diagnosis/research/missed-alert-samples", params=b_params).json()
+    assert batch_b["reused"] is False
+    assert batch_b["batch_id"] != batch_a["batch_id"]
+    b_picked = {s["person_id"] for s in batch_b["samples"]}
+    assert b_picked == set(b_ids.values())
+
+    # B 班统计只看本班样本；A 班学生 + A 班批次在 B 班核查 → 404
+    b_stats = client.get(TQ_STATS, params=b_params).json()
+    assert {s["person_id"] for s in b_stats["missed_alert_sampling"]["latest_samples"]} == b_picked
+    assert b_stats["missed_alert_sampling"]["sampled_n"] == 2
+    a_student_id = t_ids["steady"]
+    cross = client.post(
+        "/api/v1/teaching/diagnosis/research/missed-alert-samples/check",
+        params=b_params,
+        json={"person_id": a_student_id, "batch_id": batch_a["batch_id"], "check": "missed"},
+    )
+    assert cross.status_code == 404
+
+    # A 班重复生成：复用同一批次且仍只含 A 班学生
+    again = client.post("/api/v1/teaching/diagnosis/research/missed-alert-samples", params=t_params).json()
+    assert again["reused"] is True
+    assert again["batch_id"] == batch_a["batch_id"]
+    assert {s["person_id"] for s in again["samples"]} == a_picked
+
+    # 转班：b1 转入 A 班后，A 班复用批次仍不含 b1（不在既有批次内）
+    db = SessionLocal()
+    try:
+        db.add(TeachingClassMember(teaching_class_id=t_cls_id, identity_id=b_ids["二班演示甲"], valid_from=today))
+        db.commit()
+    finally:
+        db.close()
+    after_in = client.post("/api/v1/teaching/diagnosis/research/missed-alert-samples", params=t_params).json()
+    assert after_in["reused"] is True
+    assert b_ids["二班演示甲"] not in {s["person_id"] for s in after_in["samples"]}
+
+    # 离班：steady 转出 A 班后，既有批次中的该生不再出现在 A 班复用/统计里，
+    # 也不可再被 A 班核查。
+    db = SessionLocal()
+    try:
+        member = (
+            db.query(TeachingClassMember)
+            .filter(
+                TeachingClassMember.teaching_class_id == t_cls_id,
+                TeachingClassMember.identity_id == t_ids["steady"],
+            )
+            .one()
+        )
+        member.valid_to = today - timedelta(days=1)
+        db.commit()
+    finally:
+        db.close()
+    after_out = client.post("/api/v1/teaching/diagnosis/research/missed-alert-samples", params=t_params).json()
+    assert t_ids["steady"] not in {s["person_id"] for s in after_out["samples"]}
+    a_stats = client.get(TQ_STATS, params=t_params).json()
+    sampling_ids = {s["person_id"] for s in a_stats["missed_alert_sampling"]["latest_samples"]}
+    assert t_ids["steady"] not in sampling_ids
+    left_check = client.post(
+        "/api/v1/teaching/diagnosis/research/missed-alert-samples/check",
+        params=t_params,
+        json={"person_id": t_ids["steady"], "batch_id": batch_a["batch_id"], "check": "missed"},
+    )
+    assert left_check.status_code == 404
+
+
+def test_feedback_rejected_on_person_or_meta_mismatch(b6_env):
+    """审核 P2：反馈必须归属到提醒本人——拿 A 的 alert_key 记到 B 名下、
+    伪造 alert_key、元数据与队列不符一律拒绝，统计/回显按学生+提醒联合匹配。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import WsAlertFeedback
+
+    client = b6_env["client"]
+    ay_id = b6_env["ay_id"]
+    h_cls_id = b6_env["h_cls_id"]
+    h_ids = b6_env["h_ids"]
+    params = {"academic_year_id": ay_id, "class_id": h_cls_id}
+
+    body = client.get(HQ_PARAMS, params=params).json()
+    alerts = _alert_sources(body)
+    alert_item, alert_source = alerts[0]
+
+    # 1) 用有提醒学生的 alert_key 提交到平稳学生名下 → 404（提醒不属于该生）
+    mismatched = client.post(
+        HQ_FEEDBACK,
+        params=params,
+        json=_feedback_payload(h_ids["steady1"], alert_source, "helpful"),
+    )
+    assert mismatched.status_code == 404, mismatched.text
+
+    # 2) 伪造 alert_key → 404
+    forged = client.post(
+        HQ_FEEDBACK,
+        params=params,
+        json=_feedback_payload(alert_item["person_id"], {**alert_source, "alert_key": "f" * 64}, "helpful"),
+    )
+    assert forged.status_code == 404
+
+    # 3) 元数据与队列不符（alert_kind 错报）→ 422
+    bad_meta = client.post(
+        HQ_FEEDBACK,
+        params=params,
+        json=_feedback_payload(
+            alert_item["person_id"],
+            {**alert_source, "kind": "homework_risk", "fact_code": "homework_streak"},
+            "helpful",
+        ),
+    )
+    assert bad_meta.status_code == 422
+
+    # 库里没有任何错配行；平稳学生（无提醒）名下也没有反馈
+    db = SessionLocal()
+    try:
+        assert db.query(WsAlertFeedback).count() == 0
+    finally:
+        db.close()
+
+    # 4) 归属正确的提交成功；此后再用他人身份修改该键 → 404（归属校验先行）
+    ok = client.post(HQ_FEEDBACK, params=params, json=_feedback_payload(alert_item["person_id"], alert_source, "helpful"))
+    assert ok.status_code == 200
+    revise_as_other = client.post(
+        HQ_FEEDBACK,
+        params=params,
+        json=_feedback_payload(h_ids["steady1"], alert_source, "duplicate"),
+    )
+    assert revise_as_other.status_code == 404
+
+    # 5) 队列回显落在正确学生名下；统计按学生+键联合匹配（不错记）
+    body2 = client.get(HQ_PARAMS, params=params).json()
+    src2 = next(s for it, s in _alert_sources(body2) if s["alert_key"] == alert_source["alert_key"])
+    assert src2["current_feedback"]["feedback"] == "helpful"
+    steady_src = [s for it, s in _alert_sources(body2) if it["person_id"] == h_ids["steady1"]]
+    assert steady_src == []  # 平稳学生无系统提醒，名下不可能有反馈回显
+    stats = client.get(HQ_STATS, params=params).json()
+    assert stats["totals"]["reviewed_n"] == 1
+
+
+def test_lead_time_preserves_first_response_after_edit(b6_env):
+    """审核 P2：耗时按反馈历史追溯首次响应——修改改选、撤回都不改写首次时间。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, WsAlertFeedback
+
+    client = b6_env["client"]
+    ay_id = b6_env["ay_id"]
+    h_cls_id = b6_env["h_cls_id"]
+    h_ids = b6_env["h_ids"]
+    params = {"academic_year_id": ay_id, "class_id": h_cls_id}
+    now = datetime.utcnow()
+
+    db = SessionLocal()
+    try:
+        db.query(ScoreFact).filter(
+            ScoreFact.data_domain == "homeroom",
+            ScoreFact.identity_id == h_ids["drop3"],
+            ScoreFact.exam_name == "期末",
+        ).update({ScoreFact.created_at: now - timedelta(hours=24)}, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+    body = client.get(HQ_PARAMS, params=params).json()
+    item, source = next((it, s) for it, s in _alert_sources(body) if it["person_id"] == h_ids["drop3"])
+    key = source["alert_key"]
+
+    r1 = client.post(HQ_FEEDBACK, params=params, json=_feedback_payload(item["person_id"], source, "helpful"))
+    assert r1.status_code == 200
+    # 首版实际发生在导入后 1 小时（把首版 created_at 回拨到 now-23h）
+    db = SessionLocal()
+    try:
+        db.query(WsAlertFeedback).filter(
+            WsAlertFeedback.person_id == item["person_id"],
+            WsAlertFeedback.alert_key == key,
+            WsAlertFeedback.version_no == 1,
+        ).update({WsAlertFeedback.created_at: now - timedelta(hours=23)}, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+    # 导入后 24 小时改选「重复」（新版 created≈now）：耗时仍按首次响应 1 小时
+    r2 = client.post(HQ_FEEDBACK, params=params, json=_feedback_payload(item["person_id"], source, "duplicate"))
+    assert r2.status_code == 200 and r2.json()["version_no"] == 2
+    stats = client.get(HQ_STATS, params=params).json()
+    lead = stats["lead_time"]
+    assert lead["samples_n"] == 1
+    assert lead["median_hours"] is not None and 0.5 <= lead["median_hours"] <= 2.0
+
+    # 撤回：当前无生效反馈，但首次响应是已发生事实，耗时样本不消失
+    r3 = client.post(HQ_FEEDBACK, params=params, json=_feedback_payload(item["person_id"], source, "retracted"))
+    assert r3.status_code == 200
+    stats2 = client.get(HQ_STATS, params=params).json()
+    assert stats2["lead_time"]["samples_n"] == 1
+    assert stats2["lead_time"]["median_hours"] == lead["median_hours"]
+    assert stats2["totals"]["reviewed_n"] == 0
+
+
+def test_homework_episode_key_stable_within_month_and_distinct_across_months(b6_env):
+    """审核（作业 episode）：同学月内作业异常的计数变化（连缺加一天）不改键、
+    反馈保留；不同月份锚产生不同键（跨月新周期不回显旧反馈）。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import HomeworkAssignment, HomeworkSubmission
+    from app.diagnosis.action import _alert_key
+
+    client = b6_env["client"]
+    ay_id = b6_env["ay_id"]
+    h_cls_id = b6_env["h_cls_id"]
+    h_ids = b6_env["h_ids"]
+    today = b6_env["today"]
+    params = {"academic_year_id": ay_id, "class_id": h_cls_id}
+    expected = __import__("json").dumps([h_ids["drop9"]])
+
+    def add_missing(day):
+        db = SessionLocal()
+        try:
+            asg = HomeworkAssignment(
+                data_domain="homeroom", class_ref_id=h_cls_id, academic_year_id=ay_id,
+                subject="数学", homework_type="每日作业", assigned_date=day,
+                batch_token=f"b6-ep-{day.isoformat()}", expected_members_json=expected, status="active",
+            )
+            db.add(asg)
+            db.flush()
+            db.add(HomeworkSubmission(assignment_id=asg.id, person_id=h_ids["drop9"], submission_status="missing"))
+            db.commit()
+        finally:
+            db.close()
+
+    # 风波第 1 天：连缺 2 天 → 作业提醒，提交 helpful
+    add_missing(today - timedelta(days=1))
+    add_missing(today)
+    body = client.get(HQ_PARAMS, params=params).json()
+    hw_rows = [(it, s) for it, s in _alert_sources(body) if it["person_id"] == h_ids["drop9"] and s["kind"] == "homework_risk"]
+    assert len(hw_rows) == 1
+    hw_item, hw_source = hw_rows[0]
+    key_hw = hw_source["alert_key"]
+    # 作业类提醒不携带考试名（exam_name=None），lead_time 不误配考试
+    assert hw_source["exam_name"] is None
+    r = client.post(HQ_FEEDBACK, params=params, json=_feedback_payload(hw_item["person_id"], hw_source, "helpful"))
+    assert r.status_code == 200
+
+    # 风波持续（连缺加一天 = 缺 3 次）同月内重算：连缺规则键稳定、反馈保留；
+    # 缺交次数达到 30 天阈值后新增的 missing 规则是独立实例（新键、未核查）。
+    add_missing(today - timedelta(days=2))
+    body2 = client.get(HQ_PARAMS, params=params).json()
+    hw_rows2 = [(it, s) for it, s in _alert_sources(body2) if it["person_id"] == h_ids["drop9"] and s["kind"] == "homework_risk"]
+    streak2 = [s for _it, s in hw_rows2 if s["fact_code"] == "homework_streak"]
+    missing2 = [s for _it, s in hw_rows2 if s["fact_code"] == "homework_missing_30d"]
+    assert len(streak2) == 1 and streak2[0]["alert_key"] == key_hw
+    assert streak2[0]["current_feedback"]["feedback"] == "helpful"
+    assert len(missing2) == 1 and missing2[0]["current_feedback"] is None
+    stats = client.get(HQ_STATS, params=params).json()
+    streak_rule = next(r for r in stats["rules"] if r["fact_code"] == "homework_streak")
+    missing_rule = next(r for r in stats["rules"] if r["fact_code"] == "homework_missing_30d")
+    assert streak_rule["total_alerts"] == 1 and streak_rule["reviewed_n"] == 1
+    assert missing_rule["total_alerts"] == 1 and missing_rule["reviewed_n"] == 0
+
+    # 月锚生效：同 inner 不同月份锚 → 不同键（跨月视为新的作业状态周期）
+    anchor_a = _alert_key(mode="homeroom", academic_year_id=1, subject_scope=None, person_id=1, kind="fact", inner="x|hw:2026-11")
+    anchor_b = _alert_key(mode="homeroom", academic_year_id=1, subject_scope=None, person_id=1, kind="fact", inner="x|hw:2026-12")
+    assert anchor_a != anchor_b
+    no_anchor_a = _alert_key(mode="homeroom", academic_year_id=1, subject_scope=None, person_id=1, kind="fact", inner="x")
+    no_anchor_b = _alert_key(mode="homeroom", academic_year_id=1, subject_scope=None, person_id=1, kind="fact", inner="x|hw:2026-11")
+    assert no_anchor_a != no_anchor_b

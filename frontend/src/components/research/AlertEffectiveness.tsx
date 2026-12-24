@@ -2,7 +2,7 @@
 
 /**
  * B6 (#13) 教研页「预警有效性」面板：按规则和窗口展示已核查分母、有帮助
- * 占比、重复率、误报、补选、未提醒抽查、复查完成率与导入至形成名单耗时。
+ * 占比、重复率、误报、补选、未提醒抽查、复查完成率与导入至首次响应耗时。
  *
  * 口径纪律（与后端 alert_effectiveness 同源）：
  * - 分母为零显示「暂无」；未核查不计入任何占比；
@@ -21,6 +21,7 @@ import {
   type NoteScopeQuery,
   type WorkspaceMode,
 } from '@/lib/api-v1'
+import { subscribeAlertFeedbackChanged } from '@/lib/alert-feedback-sync'
 
 const selectClass = 'h-9 w-full rounded-lg border border-slate-200 bg-white pl-2 text-sm text-slate-700'
 
@@ -69,6 +70,8 @@ export function AlertEffectiveness({ mode, scopeQ }: { mode: WorkspaceMode; scop
   useEffect(() => {
     load(examKey)
   }, [load, examKey])
+  // 反馈提交/撤回后刷新统计（与队列同一广播；PR #38 审核）。
+  useEffect(() => subscribeAlertFeedbackChanged(() => load(examKey)), [load, examKey])
 
   async function generateSamples() {
     setGenerating(true)
@@ -133,7 +136,7 @@ export function AlertEffectiveness({ mode, scopeQ }: { mode: WorkspaceMode; scop
             <StatCard testId="alert-coverage" label={`提醒覆盖（已核查/全部 · ${data.rules_version}）`} value={data.totals.coverage_text} hint="未核查不计入占比" />
             <StatCard testId="alert-helpful" label="有帮助占比（有帮助/已核查）" value={data.totals.helpful_text} hint="分母为零时显示暂无" />
             <StatCard testId="alert-review-completion" label="复查完成率（已结案目标/全部目标）" value={data.review_completion.completion_text} hint={`dismissed ${data.review_completion.dismissed_n} 单列 · 只说明已回看，不是干预效果`} />
-            <StatCard testId="alert-lead-time" label="导入至形成名单耗时（中位数）" value={data.lead_time.median_hours != null ? `${data.lead_time.median_hours} 小时` : '暂无'} hint={`样本 ${data.lead_time.samples_n} · 补录排除 ${data.lead_time.excluded_negative_n} · 缺导入时刻 ${data.lead_time.missing_import_time_n}`} />
+            <StatCard testId="alert-lead-time" label="导入至首次响应耗时（中位数）" value={data.lead_time.median_hours != null ? `${data.lead_time.median_hours} 小时` : '暂无'} hint={`首次反馈/建档 · 样本 ${data.lead_time.samples_n} · 补录排除 ${data.lead_time.excluded_negative_n} · 缺导入时刻 ${data.lead_time.missing_import_time_n}`} />
           </div>
 
           <div className="overflow-x-auto">

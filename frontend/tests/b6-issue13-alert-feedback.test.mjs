@@ -124,3 +124,21 @@ test('B6 (#13): api-v1 exposes feedback endpoints and queue source feedback echo
   assert.match(api, /alert_key\?: string \| null/)
   assert.match(api, /AlertFeedbackMetaPayload/)
 })
+
+test('PR #38 review: saved feedback syncs back to the parent queue and research stats', () => {
+  const sync = readFileSync(new URL('../src/lib/alert-feedback-sync.ts', import.meta.url), 'utf8')
+  const slot = readFileSync(new URL('../src/components/dashboard/AlertFeedbackSlot.tsx', import.meta.url), 'utf8')
+  const queueUi = readFileSync(new URL('../src/components/dashboard/UnifiedAttentionQueue.tsx', import.meta.url), 'utf8')
+  const stats = readFileSync(new URL('../src/components/research/AlertEffectiveness.tsx', import.meta.url), 'utf8')
+
+  assert.match(sync, /export function notifyAlertFeedbackChanged/)
+  assert.match(sync, /export function subscribeAlertFeedbackChanged/)
+  // 提交成功后广播刷新（结果不只留在插槽本地状态）
+  assert.match(slot, /notifyAlertFeedbackChanged\(\)/)
+  // 插槽与父队列、教研统计订阅同一广播，刷新后以服务端回显为准
+  assert.match(slot, /subscribeAlertFeedbackChanged/)
+  assert.match(queueUi, /subscribeAlertFeedbackChanged/)
+  assert.match(stats, /subscribeAlertFeedbackChanged/)
+  // 首次响应口径的统一命名（编辑不改写首次耗时）
+  assert.match(stats, /导入至首次响应耗时/)
+})

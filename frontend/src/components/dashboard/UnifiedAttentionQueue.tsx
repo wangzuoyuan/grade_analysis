@@ -46,6 +46,7 @@ import {
   type TargetReviewDraftInput,
 } from '@/lib/attention-queue'
 import { localTodayIso, notifyFollowUpChanged, subscribeFollowUpChanged } from '@/lib/follow-up-sync'
+import { subscribeAlertFeedbackChanged } from '@/lib/alert-feedback-sync'
 import { buildTargetPayload, metricUnit, type TargetDraft } from '@/components/student/intervention-targets'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -207,6 +208,9 @@ export function UnifiedAttentionQueue({
   )
 
   useEffect(() => subscribeFollowUpChanged(() => setSyncNonce((n) => n + 1)), [])
+  // B6 (#13)：反馈提交/撤回后重新拉取队列，让插槽的回显（current_feedback）
+  // 以服务端为准——插槽本地覆盖只在提交到刷新之间短暂生效（PR #38 审核）。
+  useEffect(() => subscribeAlertFeedbackChanged(() => setSyncNonce((n) => n + 1)), [])
 
   useEffect(() => {
     const controller = new AbortController()

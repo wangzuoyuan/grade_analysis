@@ -725,6 +725,14 @@ def attention_queue(
                 for fact in priority_facts:
                     f_code = fact.get("code") or ""
                     is_hw = f_code.startswith("homework_")
+                    fact_inner = str(fact.get("key") or f"{f_code}:{fact.get('detail') or ''}")
+                    if is_hw:
+                        # 作业事实没有事件锚（event=None，fact_key 不含日期与证据）：
+                        # 同学年两次独立的缺交风波会复用同一 fact.key，旧反馈会被
+                        # 错误回显到新风波上。加自然月锚区分作业状态周期：同月内
+                        # 重算稳定（不重复计数），跨月视为新周期（旧反馈归档，
+                        # 不回显、不进新周期占比）（PR #38 审核）。
+                        fact_inner = f"{fact_inner}|hw:{as_of.strftime('%Y-%m')}"
                     entry["sources"].append(
                         {
                             "kind": "homework_risk" if is_hw else "score_decline",
@@ -740,12 +748,15 @@ def attention_queue(
                                 subject_scope=None,
                                 person_id=pid,
                                 kind="fact",
-                                inner=str(fact.get("key") or f"{f_code}:{fact.get('detail') or ''}"),
+                                inner=fact_inner,
                             ),
                             "fact_code": f_code,
+                            # 成绩类事实 event 是考试唯一键（无事件表时为考试名、
+                            # 有事件表时为 event:<id>）；可读考试名单独取变化窗口
+                            # 的终点考试，lead_time 用它查 ScoreFact.exam_name，
+                            # 绝不拿 event:<id> 冒充考试名（PR #38 审核）。
                             "exam_key": fact.get("event"),
-                            # 成绩类事实 event=考试名（作业类 None），lead_time 取数用
-                            "exam_name": fact.get("event"),
+                            "exam_name": None if is_hw else entry["change_window"].get("to_exam"),
                             "rules_version": th.RULES_VERSION,
                         }
                     )
@@ -1153,9 +1164,13 @@ def attention_queue(
             }
 
         source_kinds = sorted({s["kind"] for s in entry["sources"]})
-        # B6 (#13)：把当前生效反馈回显到对应提醒实例（无反馈 → null）
+        # B6 (#13)：把当前生效反馈回显到对应提醒实例（无反馈 → null）。
+        # 按学生 + 提醒键联合匹配（PR #38 审核）：反馈行的 person_id 必须
+        # 等于该行学生，错挂到他人名下的行一律不回显。
         for s in entry["sources"]:
             fb_row = feedback_rows.get(s.get("alert_key")) if s.get("alert_key") else None
+            if fb_row is not None and fb_row.person_id != pid:
+                fb_row = None
             s["current_feedback"] = _source_feedback_payload(fb_row) if fb_row is not None else None
         items.append(
             {

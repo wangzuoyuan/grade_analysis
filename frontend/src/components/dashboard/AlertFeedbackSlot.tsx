@@ -12,7 +12,7 @@
  *   反馈由队列 source.current_feedback 回显，提交后本地即时更新。
  */
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { MessageSquarePlus } from 'lucide-react'
 
 import { postAlertFeedback, type AttentionQueueItem, type AttentionQueueSource, type NoteScopeQuery, type WorkspaceMode } from '@/lib/api-v1'
@@ -24,6 +24,7 @@ import {
   nextFeedbackOnClick,
   type AlertFeedbackValue,
 } from '@/lib/attention-queue'
+import { notifyAlertFeedbackChanged, subscribeAlertFeedbackChanged } from '@/lib/alert-feedback-sync'
 
 const FEEDBACK_ACTIVE_CLASS: Record<string, string> = {
   helpful: 'border-emerald-500 bg-emerald-50 text-emerald-800',
@@ -44,8 +45,19 @@ export function AlertFeedbackSlot({ mode, scopeQuery, item }: AlertFeedbackSlotP
   const [open, setOpen] = useState(false)
   const [savingKey, setSavingKey] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  // alert_key → 本地覆盖（null = 已撤回；undefined = 未提交过，读队列回显）
+  // alert_key → 本地覆盖（null = 已撤回；undefined = 未提交过，读队列回显）。
+  // 本地覆盖只在「提交成功 → 队列重取完成」之间生效；父队列刷新广播到达后
+  // 一律清空，以服务端回显为准（PR #38 审核：筛选切换/卸载重建不得让已保存
+  // 的反馈消失或回退）。
   const [local, setLocal] = useState<Record<string, AlertFeedbackValue | null>>({})
+  useEffect(
+    () =>
+      subscribeAlertFeedbackChanged(() => {
+        setLocal({})
+        setError(null)
+      }),
+    [],
+  )
 
   if (sources.length === 0) return null
 
@@ -72,6 +84,8 @@ export function AlertFeedbackSlot({ mode, scopeQuery, item }: AlertFeedbackSlotP
         scopeQuery,
       )
       setLocal((prev) => ({ ...prev, [alertKey]: value === 'retracted' ? null : value }))
+      // 通知父队列与教研统计重新拉取（PR #38 审核：保存结果不能只留在插槽本地）。
+      notifyAlertFeedbackChanged()
     } catch (e) {
       setError(e instanceof Error ? e.message : '反馈保存失败，请重试')
     } finally {

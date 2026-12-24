@@ -113,11 +113,44 @@ def _feedback_response(row: WsAlertFeedback, *, is_new: bool) -> dict:
     }
 
 
+def _owned_alert_source(
+    db: Session, ctx: WorkspaceContext, person_id: int, alert_key: str
+) -> dict:
+    """服务端核对「提醒实例归属」（审核 P2）：重算当前队列，确认该 alert_key
+    确实是该学生本人、按当前规则版本与触发事实产生的提醒，并返回队列中的
+    原始 source（用于元数据一致性校验）。学生或键任一不匹配 → 404。"""
+    queue = attention_queue(db, ctx, ctx.academic_year_id)
+    for item in queue.get("items") or []:
+        if item.get("person_id") != person_id:
+            continue
+        for source in item.get("sources") or []:
+            if source.get("alert_key") == alert_key:
+                return source
+    raise ResourceOutOfScope(
+        "该提醒不属于此学生或已不在当前名单（请刷新队列后重试）",
+        details={"person_id": person_id, "alert_key": alert_key[:12]},
+    )
+
+
+def _meta_matches_source(meta: AlertFeedbackMeta, source: dict) -> bool:
+    """首次反馈的元数据必须与队列重算出的 source 一致（审核 P2：防止把
+    别人/别的规则的提醒元数据挂到错配的键上）。"""
+    return (
+        meta.alert_kind == source.get("kind")
+        and meta.fact_code == source.get("fact_code")
+        and meta.exam_key == source.get("exam_key")
+        and meta.exam_name == source.get("exam_name")
+        and meta.rules_version == source.get("rules_version")
+    )
+
+
 def submit_alert_feedback(db: Session, ctx: WorkspaceContext, req: AlertFeedbackRequest) -> dict:
     """提交/修改单条提醒实例的反馈（追加式版本行，修改可追溯）。
 
-    - 首次反馈必须附 alert_meta（元数据锁定首版，修改只改 feedback/comment，
-      绝不让后续版本改写事实快照）；
+    - 归属校验（审核 P2）：服务端重算队列，核对 alert_key 与学生、规则、
+      触发事实的归属；错配一律 404/422，绝不按客户端自报落库；
+    - 首次反馈必须附 alert_meta 且与队列 source 一致（元数据锁定首版，
+      修改只改 feedback/comment，绝不让后续版本改写事实快照）；
     - 同值重复提交幂等返回（不追加版本行）；
     - 撤回（retracted）是独立版本行：旧版本仍在，统计按当前 active 版本计；
     - 处置维度（defer/verify/建档）完全独立，本函数不读写任何处置表。
@@ -126,6 +159,13 @@ def submit_alert_feedback(db: Session, ctx: WorkspaceContext, req: AlertFeedback
         raise ResourceOutOfScope(
             "学生不在当前工作台名册范围内",
             details={"person_id": req.person_id},
+        )
+    # 归属与元数据一致性：首次与修改都按当前队列核对（错配/伪造 → 拒绝）
+    source = _owned_alert_source(db, ctx, req.person_id, req.alert_key)
+    if req.alert_meta is not None and not _meta_matches_source(req.alert_meta, source):
+        raise InvalidScopeParam(
+            "提醒元数据与当前队列不一致（请刷新队列后重试）",
+            details={"param": "alert_meta"},
         )
     subject_key = _subject_key_of(ctx)
     current = (
@@ -216,8 +256,17 @@ def submit_alert_feedback(db: Session, ctx: WorkspaceContext, req: AlertFeedback
 
 
 def _missed_sample_batch_id(ctx: WorkspaceContext) -> str:
-    """批次 ID 由作用域 + 日期派生（确定性，可复现）；同日重复生成同批次。"""
-    payload = [ctx.data_domain, ctx.academic_year_id, _subject_key_of(ctx), ctx.as_of.isoformat()]
+    """批次 ID 由完整作用域（含班级）+ 日期派生（确定性，可复现）。
+
+    班级进键（审核 P1）：同学年同学科的两个名册互不重叠的教学班各自成批，
+    A 班的批次绝不会被 B 班复用或读到。"""
+    payload = [
+        ctx.data_domain,
+        ctx.academic_year_id,
+        _subject_key_of(ctx),
+        sorted(ctx.class_ids),
+        ctx.as_of.isoformat(),
+    ]
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return "missed-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -242,11 +291,13 @@ def _missed_sample_payload(db: Session, ctx: WorkspaceContext, rows: List[WsMiss
 def generate_missed_alert_samples(db: Session, ctx: WorkspaceContext) -> dict:
     """生成（或返回当日既有）未提醒抽查批次。
 
-    候选 = 当前名册 − 当前系统提醒覆盖的学生（队列 items 中任一 system 来源
-    覆盖的人）。批次 ID 由作用域 + 日期派生：同日重复生成返回同一批次，
-    不重复抽样；抽样用批次 ID 作确定性种子，同批次可复现。
+    候选 = 当前名册 − 当前系统提醒覆盖的学生。批次 ID 由完整作用域（含班级）
+    + 日期派生：同日同班重复生成返回同一批次，不重复抽样；抽样用批次 ID 作
+    确定性种子，同批次可复现。读取与写入都限定当前可见名册（审核 P1）：
+    转班/离班学生的既有样本不再出现在当前班，也不可被当前班修改。
     """
     subject_key = _subject_key_of(ctx)
+    roster_ids = sorted(set(ctx.member_person_ids))
     batch_id = _missed_sample_batch_id(ctx)
     existing = (
         db.query(WsMissedAlertSample)
@@ -255,6 +306,7 @@ def generate_missed_alert_samples(db: Session, ctx: WorkspaceContext) -> dict:
             WsMissedAlertSample.academic_year_id == ctx.academic_year_id,
             WsMissedAlertSample.subject_key == subject_key,
             WsMissedAlertSample.batch_id == batch_id,
+            WsMissedAlertSample.person_id.in_(roster_ids),
         )
         .order_by(WsMissedAlertSample.id)
         .all()
@@ -268,12 +320,14 @@ def generate_missed_alert_samples(db: Session, ctx: WorkspaceContext) -> dict:
         }
 
     queue = attention_queue(db, ctx, ctx.academic_year_id)
+    # 已被提醒的判定与 alert_effectiveness 同一实例口径（带 alert_key 的来源：
+    # 系统预警 + 到期复查提醒）；表扬与手动补选不是预警，不构成「已覆盖」。
     system_covered = {
         item["person_id"]
         for item in queue.get("items") or []
-        if any((s.get("origin") == "system") for s in item.get("sources") or [])
+        if any(s.get("alert_key") for s in item.get("sources") or [])
     }
-    candidates = sorted(set(ctx.member_person_ids) - system_covered)
+    candidates = sorted(set(roster_ids) - system_covered)
     note_parts: List[str] = []
     if not candidates:
         note_parts.append("当前名册成员均已被系统提醒覆盖或名册为空，无可抽查样本")
@@ -318,8 +372,14 @@ class MissedAlertCheckRequest(BaseModel):
 
 def check_missed_alert_sample(db: Session, ctx: WorkspaceContext, req: MissedAlertCheckRequest) -> dict:
     """核查一条抽查样本：属漏报 / 提醒合理缺失 / 跳过。未核查一律 pending，
-    不并入任何占比。"""
+    不并入任何占比。样本必须属于当前可见名册（审核 P1：转班/其他班的既有
+    样本不可被当前班读取或修改）。"""
     subject_key = _subject_key_of(ctx)
+    if req.person_id not in set(ctx.member_person_ids):
+        raise ResourceOutOfScope(
+            "抽查样本不在当前作用域或批次不存在",
+            details={"person_id": req.person_id, "batch_id": req.batch_id},
+        )
     row = (
         db.query(WsMissedAlertSample)
         .filter(
@@ -384,7 +444,10 @@ def _manual_add_stats(db: Session, ctx: WorkspaceContext) -> dict:
 
 
 def _sampling_stats(db: Session, ctx: WorkspaceContext) -> dict:
-    """未提醒抽查统计：漏报率 = 漏报数 / 已核查抽查数（checked=0 → 暂无）。"""
+    """未提醒抽查统计：漏报率 = 漏报数 / 已核查抽查数（checked=0 → 暂无）。
+
+    只统计当前可见名册的样本（审核 P1：同学年同学科其他班的批次与转班、
+    离班学生的历史样本不进当前班统计）。"""
     subject_key = _subject_key_of(ctx)
     rows = (
         db.query(WsMissedAlertSample)
@@ -392,6 +455,7 @@ def _sampling_stats(db: Session, ctx: WorkspaceContext) -> dict:
             WsMissedAlertSample.data_domain == ctx.data_domain,
             WsMissedAlertSample.academic_year_id == ctx.academic_year_id,
             WsMissedAlertSample.subject_key == subject_key,
+            WsMissedAlertSample.person_id.in_(sorted(set(ctx.member_person_ids))),
         )
         .order_by(WsMissedAlertSample.id)
         .all()
@@ -465,10 +529,12 @@ def _import_time_of_exam(db: Session, ctx: WorkspaceContext, exam_name: str) -> 
 
 
 def _lead_time_stats(db: Session, ctx: WorkspaceContext, feedback_rows: List[WsAlertFeedback]) -> dict:
-    """导入至形成名单耗时：考试成绩最早入库 → 教师首次响应（反馈/建档）。
+    """导入至首次响应耗时：考试成绩最早入库 → 教师首次响应（反馈/建档）。
 
     响应样本两类：
-    - 对带可读考试名的提醒提交了反馈（ws_alert_feedback.exam_name）；
+    - 对带可读考试名的提醒提交了反馈：**按反馈历史追溯首次响应**（审核 P2：
+      取同一提醒实例全部版本行的最早 created_at——修改、撤回都不改写首次
+      时间，撤回的响应也仍是一次已发生的事实）；
     - 从关注名单建立跟进（ws_student_note.baseline_value.source='attention-v1'，
       取其快照证据里最后一场可读考试）。
     响应早于导入（补录历史考试）为负样本，排除并如实计数；导入时刻缺失
@@ -491,8 +557,21 @@ def _lead_time_stats(db: Session, ctx: WorkspaceContext, feedback_rows: List[WsA
             return
         samples.append(hours)
 
+    # 反馈历史按 (person_id, alert_key) 分组：最早 created_at = 首次响应，
+    # exam_name 取该键最早版本（首版）的可读考试名。
+    first_response: Dict[tuple, WsAlertFeedback] = {}
     for row in feedback_rows:
-        _ingest(row.created_at, row.exam_name)
+        group_key = (row.person_id, row.alert_key)
+        held = first_response.get(group_key)
+        if held is None:
+            first_response[group_key] = row
+        else:
+            held_at = held.created_at or datetime.max
+            row_at = row.created_at or datetime.max
+            if (row_at, row.version_no) < (held_at, held.version_no):
+                first_response[group_key] = row
+    for first in first_response.values():
+        _ingest(first.created_at, first.exam_name)
 
     notes = (
         db.query(WsStudentNote)
@@ -542,14 +621,17 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
     - 规则版本变更后不在当前实例集中的旧反馈按版本单列（保留旧版本事实）。
     """
     queue = attention_queue(db, ctx, ctx.academic_year_id, exam_key=exam_key)
-    current_keys: Dict[str, dict] = {}
+    # current_keys[key] = (person_id, source)：统计与读取一律按「学生 + 提醒键」
+    # 联合匹配（审核 P2），拒绝错挂到他人名下的反馈行。
+    current_keys: Dict[str, tuple] = {}
     groups: Dict[str, dict] = {}
     for item in queue.get("items") or []:
+        pid = item.get("person_id")
         for s in item.get("sources") or []:
             key = s.get("alert_key")
             if not key:
                 continue  # 手动补选 / 表扬 / 未到期跟进不是系统预警
-            current_keys[key] = s
+            current_keys[key] = (pid, s)
             gk = f"{s['kind']}|{s.get('fact_code') or ''}"
             g = groups.setdefault(
                 gk,
@@ -559,11 +641,12 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
                     "fact_code": s.get("fact_code"),
                     "label": s.get("label") or s["kind"],
                     "rules_version": s.get("rules_version"),
-                    "alert_keys": [],
+                    "alert_pairs": [],
                 },
             )
-            if key not in g["alert_keys"]:
-                g["alert_keys"].append(key)
+            if (pid, key) not in g["alert_pairs"]:
+                g["alert_pairs"].append((pid, key))
+    owned_pairs = {(pid, key) for key, (pid, _s) in current_keys.items()}
 
     subject_key = _subject_key_of(ctx)
     active_rows = (
@@ -576,9 +659,27 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
         )
         .all()
     )
+    # lead_time 取反馈的全部版本行（含被修改/撤回的历史版本）：首次响应是
+    # 已发生的事实，不随后续编辑改写（审核 P2）。
+    all_rows = (
+        db.query(WsAlertFeedback)
+        .filter(
+            WsAlertFeedback.data_domain == ctx.data_domain,
+            WsAlertFeedback.academic_year_id == ctx.academic_year_id,
+            WsAlertFeedback.subject_key == subject_key,
+        )
+        .all()
+    )
     # retracted（撤回）= 当前无反馈：不算已核查，也不进任何占比
-    fb_by_key = {r.alert_key: r for r in active_rows if r.feedback != "retracted"}
-    historical = [r for r in active_rows if r.alert_key not in current_keys and r.feedback != "retracted"]
+    fb_by_pair = {
+        (r.person_id, r.alert_key): r
+        for r in active_rows
+        if r.feedback != "retracted" and (r.person_id, r.alert_key) in owned_pairs
+    }
+    historical = [
+        r for r in active_rows
+        if (r.person_id, r.alert_key) not in owned_pairs and r.feedback != "retracted"
+    ]
     historical_versions = [
         {"rules_version": version, "feedback_n": count}
         for version, count in sorted(Counter(r.rules_version for r in historical).items())
@@ -586,9 +687,9 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
 
     rule_groups: List[dict] = []
     for g in groups.values():
-        keys = g.pop("alert_keys")
-        total = len(keys)
-        reviewed_rows = [fb_by_key[k] for k in keys if k in fb_by_key]
+        pairs = g.pop("alert_pairs")
+        total = len(pairs)
+        reviewed_rows = [fb_by_pair[pair] for pair in pairs if pair in fb_by_pair]
         counts = Counter(r.feedback for r in reviewed_rows)
         reviewed = len(reviewed_rows)
         helpful = counts.get("helpful", 0)
@@ -619,8 +720,14 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
     rule_groups.sort(key=lambda g: (-g["total_alerts"], g["rule_key"]))
 
     total_alerts = len(current_keys)
-    total_reviewed = sum(1 for k in current_keys if k in fb_by_key)
-    total_helpful = sum(1 for k in current_keys if k in fb_by_key and fb_by_key[k].feedback == "helpful")
+    total_reviewed = 0
+    total_helpful = 0
+    for key, (pid, _s) in current_keys.items():
+        row = fb_by_pair.get((pid, key))
+        if row is not None:
+            total_reviewed += 1
+            if row.feedback == "helpful":
+                total_helpful += 1
 
     return {
         "calc_version": CALC_VERSION,
@@ -649,9 +756,7 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
         "supplements": _manual_add_stats(db, ctx),
         "missed_alert_sampling": _sampling_stats(db, ctx),
         "review_completion": _review_completion_stats(db, ctx),
-        "lead_time": _lead_time_stats(
-            db, ctx, [r for r in active_rows if r.feedback != "retracted"]
-        ),
+        "lead_time": _lead_time_stats(db, ctx, all_rows),
         "historical_versions": historical_versions,
         "limitations": [
             "本页只陈述事实与既定口径，不宣称任何干预因果效果；复查后好转、"
