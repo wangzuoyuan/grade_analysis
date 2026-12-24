@@ -787,3 +787,280 @@ with engine.connect() as c:
         text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_pr34_p1_cross_class_teaching_queue_actions_isolated(b3_env):
+    """PR #34 P1 #1: 同学年同学科两个教学班的 manual_add / praise / defer 严禁串班泄露。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import TeachingClass, TeachingClassMember, WsStudentIdentity
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    t_cls_1 = b3_env["t_cls_id"]
+    t_ids = b3_env["t_ids"]
+    today = b3_env["today"]
+
+    db = SessionLocal()
+    try:
+        t_cls_2 = TeachingClass(academic_year_id=ay_id, grade=1, subject="物理", label="高一物理2班")
+        db.add(t_cls_2)
+        db.flush()
+        other = WsStudentIdentity(data_domain="teaching", display_name="二班独有学生")
+        db.add(other)
+        db.flush()
+        db.add(TeachingClassMember(teaching_class_id=t_cls_2.id, identity_id=other.id, valid_from=today - timedelta(days=90)))
+        t_cls_2_id = t_cls_2.id
+        other_id = other.id
+        db.commit()
+    finally:
+        db.close()
+
+    # 在一班给一班独有学生执行 manual_add / praise / defer
+    for payload in (
+        {"person_id": t_ids["manual"], "action_type": "manual_add", "reason": "一班补选"},
+        {"person_id": t_ids["improve"], "action_type": "praise", "reason": "一班表扬"},
+        {"person_id": t_ids["drop"], "action_type": "defer", "defer_until": (today + timedelta(days=5)).isoformat(), "reason": "一班暂缓"},
+    ):
+        res = client.post(
+            "/api/v1/teaching/diagnosis/attention-queue/actions",
+            params={"academic_year_id": ay_id, "teaching_class_id": t_cls_1, "subject": "物理"},
+            json=payload,
+        )
+        assert res.status_code == 200, res.text
+
+    # 按二班查询：不得出现一班独有学生的姓名、补选理由、表扬或暂缓
+    q2 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_2_id, "subject": "物理"},
+    )
+    assert q2.status_code == 200, q2.text
+    body2 = q2.json()
+    leaked_ids = {t_ids["manual"], t_ids["improve"], t_ids["drop"]}
+    assert all(it["person_id"] not in leaked_ids for it in body2["items"])
+    assert body2["totals"]["manual_person_count"] == 0
+    assert body2["totals"]["deferred_person_count"] == 0
+    assert other_id not in leaked_ids
+
+
+def test_pr34_p1_teaching_queue_anchor_exam_and_same_name_exams(b3_env):
+    """PR #34 P1 #2: 教学队列按期中 exam_key 回看时应检出当时的下滑，且支持同名不同场考试区分。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact, TeachingExamScope
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    t_cls_id = b3_env["t_cls_id"]
+    t_ids = b3_env["t_ids"]
+    d2 = b3_env["d2"]
+
+    tq_latest = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    ).json()
+    mid_exam = next(e for e in tq_latest["exams"] if e["exam_name"] == "期中")
+
+    # 教学甲：月考一前20% -> 期中前40% -> 期末前25%。回看期中时必须在 new_check 中！
+    tq_mid = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={
+            "academic_year_id": ay_id,
+            "teaching_class_id": t_cls_id,
+            "subject": "物理",
+            "exam_key": mid_exam["exam_key"],
+        },
+    )
+    assert tq_mid.status_code == 200, tq_mid.text
+    mid_body = tq_mid.json()
+    assert mid_body["anchor_exam"]["exam_key"] == mid_exam["exam_key"]
+    drop_row = next((it for it in mid_body["items"] if it["person_id"] == t_ids["drop"]), None)
+    assert drop_row is not None
+    assert "new_check" in drop_row["buckets"]
+    assert "期中" in drop_row["change_window"]["summary"]
+
+    # 新增同名不同日考试（两场都叫「周测」，各自绑定独立 WorkspaceExamEvent），按 unique exam_key 仍可精确区分
+    from app.db.workspace_models import WorkspaceExamEvent
+
+    db = SessionLocal()
+    try:
+        ev_a = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        ev_b = WorkspaceExamEvent(academic_year_id=ay_id, grade=1, exam_name="周测")
+        db.add_all([ev_a, ev_b])
+        db.flush()
+        e_a = TeachingExamScope(academic_year_id=ay_id, grade=1, subject="物理", exam_name="周测", exam_event_id=ev_a.id, exam_date=d2 + timedelta(days=5))
+        e_b = TeachingExamScope(academic_year_id=ay_id, grade=1, subject="物理", exam_name="周测", exam_event_id=ev_b.id, exam_date=d2 + timedelta(days=12))
+        db.add_all([e_a, e_b])
+        db.flush()
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev_a.id, exam_date=e_a.exam_date, class_ref_id=t_cls_id, teaching_exam_id=e_a.id, identity_id=t_ids["drop"], subject="物理", score=60.0, grade_percentile=0.65, source="synthetic"))
+        db.add(ScoreFact(data_domain="teaching", academic_year_id=ay_id, exam_name="周测", exam_event_id=ev_b.id, exam_date=e_b.exam_date, class_ref_id=t_cls_id, teaching_exam_id=e_b.id, identity_id=t_ids["drop"], subject="物理", score=92.0, grade_percentile=0.15, source="synthetic"))
+        db.commit()
+    finally:
+        db.close()
+
+    tq_after = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    ).json()
+    same_names = [e for e in tq_after["exams"] if e["exam_name"] == "周测"]
+    assert len(same_names) == 2
+    assert same_names[0]["exam_key"] != same_names[1]["exam_key"]
+    older_key = min(same_names, key=lambda e: e["exam_date"])["exam_key"]
+    tq_older = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": older_key},
+    )
+    assert tq_older.status_code == 200, tq_older.text
+    older_drop = next(it for it in tq_older.json()["items"] if it["person_id"] == t_ids["drop"])
+    assert "new_check" in older_drop["buckets"]
+
+
+def test_pr34_p1_verify_ends_manual_add_and_reenters_on_new_evidence(b3_env):
+    """PR #34 P1 #3: manual_add -> verify 移出 new_check；系统异常 verify 后仅抑制相同 evidence_key，新异常重新入列。"""
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import ScoreFact
+
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    h_cls_id = b3_env["h_cls_id"]
+    t_cls_id = b3_env["t_cls_id"]
+    h_ids = b3_env["h_ids"]
+    t_ids = b3_env["t_ids"]
+
+    # 1) manual_add -> verify 应移出 new_check
+    assert client.post(
+        "/api/v1/homeroom/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id},
+        json={"person_id": h_ids["manual"], "action_type": "manual_add", "reason": "临时补选"},
+    ).status_code == 200
+    assert client.post(
+        "/api/v1/homeroom/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id},
+        json={"person_id": h_ids["manual"], "action_type": "verify", "reason": "已核实无需继续关注"},
+    ).status_code == 200
+    hq = client.get("/api/v1/homeroom/diagnosis/attention-queue", params={"academic_year_id": ay_id, "class_id": h_cls_id}).json()
+    m_row = next((it for it in hq["items"] if it["person_id"] == h_ids["manual"]), None)
+    assert m_row is None or "new_check" not in m_row["buckets"]
+
+    # 2) 班主任系统异常 verify -> 相同证据隐藏 -> 成绩更正恶化 -> 重新入列
+    multi_before = next(it for it in hq["items"] if it["person_id"] == h_ids["multi"])
+    assert multi_before["evidence_key"]
+    assert client.post(
+        "/api/v1/homeroom/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id},
+        json={"person_id": h_ids["multi"], "action_type": "verify", "reason": "已核实", "evidence_key": multi_before["evidence_key"]},
+    ).status_code == 200
+    hq_verified = client.get("/api/v1/homeroom/diagnosis/attention-queue", params={"academic_year_id": ay_id, "class_id": h_cls_id}).json()
+    multi_ver = next((it for it in hq_verified["items"] if it["person_id"] == h_ids["multi"]), None)
+    assert multi_ver is None or "new_check" not in multi_ver["buckets"]
+
+    db = SessionLocal()
+    try:
+        sf = db.query(ScoreFact).filter(
+            ScoreFact.data_domain == "homeroom",
+            ScoreFact.identity_id == h_ids["multi"],
+            ScoreFact.exam_name == "期末",
+            ScoreFact.total_type == "主三门",
+        ).one()
+        sf.xueji_rank = 420
+        sf.grade_rank = 420
+        sf.grade_percentile = 0.84
+        db.commit()
+    finally:
+        db.close()
+
+    hq_changed = client.get("/api/v1/homeroom/diagnosis/attention-queue", params={"academic_year_id": ay_id, "class_id": h_cls_id}).json()
+    multi_new = next(it for it in hq_changed["items"] if it["person_id"] == h_ids["multi"])
+    assert multi_new["evidence_key"] != multi_before["evidence_key"]
+    assert "new_check" in multi_new["buckets"]
+
+    # 3) 教学侧同理：verify 期中下滑 -> 更正恶化后重新入列
+    tq_mid_before = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+    ).json()
+    mid_key = next(e["exam_key"] for e in tq_mid_before["exams"] if e["exam_name"] == "期中")
+    tq_m1 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": mid_key},
+    ).json()
+    t_drop1 = next(it for it in tq_m1["items"] if it["person_id"] == t_ids["drop"])
+    assert t_drop1["evidence_key"]
+    assert client.post(
+        "/api/v1/teaching/diagnosis/attention-queue/actions",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理"},
+        json={"person_id": t_ids["drop"], "action_type": "verify", "reason": "核实期中", "evidence_key": t_drop1["evidence_key"]},
+    ).status_code == 200
+    tq_m2 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": mid_key},
+    ).json()
+    t_drop2 = next((it for it in tq_m2["items"] if it["person_id"] == t_ids["drop"]), None)
+    assert t_drop2 is None or "new_check" not in t_drop2["buckets"]
+
+    db = SessionLocal()
+    try:
+        sf_t = db.query(ScoreFact).filter(
+            ScoreFact.data_domain == "teaching",
+            ScoreFact.identity_id == t_ids["drop"],
+            ScoreFact.exam_name == "期中",
+            ScoreFact.subject == "物理",
+        ).one()
+        sf_t.grade_percentile = 0.75
+        sf_t.score = 45.0
+        db.commit()
+    finally:
+        db.close()
+
+    tq_m3 = client.get(
+        "/api/v1/teaching/diagnosis/attention-queue",
+        params={"academic_year_id": ay_id, "teaching_class_id": t_cls_id, "subject": "物理", "exam_key": mid_key},
+    ).json()
+    t_drop3 = next(it for it in tq_m3["items"] if it["person_id"] == t_ids["drop"])
+    assert t_drop3["evidence_key"] != t_drop1["evidence_key"]
+    assert "new_check" in t_drop3["buckets"]
+
+
+def test_pr34_p1_cross_day_dual_target_preserves_historical_evidence_date(b3_env):
+    """PR #34 P1 #5: 仅修改一个目标的结果/证据时，另一目标的历史 evidence_date 不得被覆盖。"""
+    client = b3_env["client"]
+    ay_id = b3_env["ay_id"]
+    h_cls_id = b3_env["h_cls_id"]
+    h_ids = b3_env["h_ids"]
+    today = b3_env["today"]
+    hist_date = (today - timedelta(days=30)).isoformat()
+
+    created = client.post(
+        f"/api/v1/homeroom/students/{h_ids['noexam']}/notes",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id},
+        json={
+            "date": hist_date,
+            "category": "谈话",
+            "content": "跨日双目标回归",
+            "problem": "双目标问题",
+            "start_date": hist_date,
+            "review_date": today.isoformat(),
+            "targets": [
+                {"metric": "total:主三门", "status": "done", "classroom_evidence": "历史课堂证据", "evidence_date": hist_date},
+                {"metric": "subject:数学", "status": "open"},
+            ],
+        },
+    )
+    assert created.status_code == 200, created.text
+    note_id = created.json()["id"]
+
+    # 仅更新数学目标（省略主三门的 evidence_date）
+    patched = client.patch(
+        f"/api/v1/homeroom/notes/{note_id}",
+        params={"academic_year_id": ay_id, "class_id": h_cls_id},
+        json={
+            "targets": [
+                {"metric": "total:主三门", "status": "done"},
+                {"metric": "subject:数学", "status": "open", "result_note": "今日补写数学结果", "evidence_date": today.isoformat()},
+            ]
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    t_map = {t["metric"]: t for t in patched.json()["targets"]}
+    assert t_map["total:主三门"]["evidence_date"] == hist_date
+    assert t_map["total:主三门"]["classroom_evidence"] == "历史课堂证据"
+    assert t_map["subject:数学"]["evidence_date"] == today.isoformat()
+    assert t_map["subject:数学"]["result_note"] == "今日补写数学结果"

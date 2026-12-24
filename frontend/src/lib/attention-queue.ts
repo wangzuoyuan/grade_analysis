@@ -100,6 +100,101 @@ export function outcomeStatusLabel(status?: TargetOutcomeStatus | string | null)
   }
 }
 
+export interface TargetReviewDraftInput {
+  metric: string
+  status: 'open' | 'done' | 'dismissed'
+  outcome_status: TargetOutcomeStatus | ''
+  result_note: string
+  classroom_evidence: string
+  original: {
+    status: 'open' | 'done' | 'dismissed'
+    outcome_status: TargetOutcomeStatus | ''
+    result_note: string
+    classroom_evidence: string
+    evidence_date: string | null
+  }
+}
+
+/**
+ * Pick a default intervention metric strictly from the backend-provided catalog.
+ * Returns null when the catalog is empty (never invents an unsupported metric).
+ */
+export function selectDefaultTargetMetric(
+  options: Array<{ value: string; label: string }>,
+  mode: 'homeroom' | 'teaching',
+  subject?: string | null,
+): string | null {
+  if (!options.length) return null
+  const values = new Set(options.map((o) => o.value))
+  if (mode === 'teaching' && subject) {
+    const gradeMetric = `subject_grade:${subject}`
+    if (values.has(gradeMetric)) return gradeMetric
+    const pctMetric = `subject:${subject}`
+    if (values.has(pctMetric)) return pctMetric
+  }
+  if (mode === 'homeroom' && values.has('total:主三门')) {
+    return 'total:主三门'
+  }
+  return options[0].value
+}
+
+/**
+ * Build PATCH payload for multi-target review while preserving untouched historical evidence_date.
+ * - All targets and their statuses are preserved.
+ * - Only targets whose result_note / classroom_evidence actually changed receive a new evidence_date.
+ * - Targets with no evidence never get today's date auto-filled.
+ */
+export function buildTargetReviewPatch(
+  drafts: TargetReviewDraftInput[],
+  todayIso: string,
+): Array<{
+  metric: string
+  status: 'open' | 'done' | 'dismissed'
+  outcome_status?: TargetOutcomeStatus | null
+  result_note?: string | null
+  classroom_evidence?: string | null
+  evidence_date?: string | null
+}> {
+  return drafts.map((d) => {
+    const cleanNote = d.result_note.trim()
+    const cleanEv = d.classroom_evidence.trim()
+    const origNote = d.original.result_note.trim()
+    const origEv = d.original.classroom_evidence.trim()
+    const noteChanged = cleanNote !== origNote
+    const evChanged = cleanEv !== origEv
+    const outcomeChanged = d.outcome_status !== d.original.outcome_status
+
+    const patch: {
+      metric: string
+      status: 'open' | 'done' | 'dismissed'
+      outcome_status?: TargetOutcomeStatus | null
+      result_note?: string | null
+      classroom_evidence?: string | null
+      evidence_date?: string | null
+    } = {
+      metric: d.metric,
+      status: d.status,
+    }
+    if (outcomeChanged) {
+      patch.outcome_status = d.outcome_status ? d.outcome_status : null
+    }
+    if (noteChanged) {
+      patch.result_note = cleanNote || null
+    }
+    if (evChanged) {
+      patch.classroom_evidence = cleanEv || null
+    }
+    if (noteChanged || evChanged) {
+      if (cleanNote || cleanEv) {
+        patch.evidence_date = todayIso
+      } else {
+        patch.evidence_date = null
+      }
+    }
+    return patch
+  })
+}
+
 export function reconcileQueueCounts(queue: AttentionQueueResponse): {
   ok: boolean
   mismatches: string[]

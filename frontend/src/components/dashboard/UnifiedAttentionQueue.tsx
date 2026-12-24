@@ -19,7 +19,9 @@ import {
   ApiV1Error,
   createFollowUp,
   fetchAttentionQueue,
+  fetchClasses,
   fetchInterventionMetrics,
+  fetchSharedConfig,
   fetchStudents,
   patchFollowUp,
   postAttentionQueueAction,
@@ -33,11 +35,14 @@ import {
 } from '@/lib/api-v1'
 import {
   ATTENTION_QUEUE_BUCKETS,
+  buildTargetReviewPatch,
   filterAttentionQueueItems,
   formatOriginBadge,
   outcomeStatusLabel,
+  selectDefaultTargetMetric,
   type AttentionOriginFilter,
   type AttentionQueueFilter,
+  type TargetReviewDraftInput,
 } from '@/lib/attention-queue'
 import { localTodayIso, notifyFollowUpChanged, subscribeFollowUpChanged } from '@/lib/follow-up-sync'
 import { buildTargetPayload, metricUnit, type TargetDraft } from '@/components/student/intervention-targets'
@@ -171,7 +176,11 @@ export function UnifiedAttentionQueue({
   const [syncNonce, setSyncNonce] = useState(0)
 
   const [metricOptions, setMetricOptions] = useState<Array<{ value: string; label: string; kind: string }>>([])
+  const [metricsLoading, setMetricsLoading] = useState(false)
+  const [metricsError, setMetricsError] = useState<string | null>(null)
   const [roster, setRoster] = useState<Array<{ person_id: number; name: string | null }>>([])
+  const [rosterLoading, setRosterLoading] = useState(false)
+  const [rosterError, setRosterError] = useState<string | null>(null)
 
   const [modal, setModal] = useState<ModalMode | null>(null)
   const [saving, setSaving] = useState(false)
@@ -186,7 +195,7 @@ export function UnifiedAttentionQueue({
   const [fuTargets, setFuTargets] = useState<TargetDraft[]>([])
 
   // Per-target review / classroom evidence state
-  const [targetDrafts, setTargetDrafts] = useState<TargetReviewDraft[]>([])
+  const [targetDrafts, setTargetDrafts] = useState<TargetReviewDraftInput[]>([])
 
   // Defer / verify / praise / manual_add form state
   const [actionReason, setActionReason] = useState('')
@@ -233,25 +242,97 @@ export function UnifiedAttentionQueue({
     return () => controller.abort()
   }, [mode, stableScope, selectedExamKey, syncNonce])
 
-  const loadFormCatalog = useCallback(async () => {
+  const loadMetricsCatalog = useCallback(async () => {
+    setMetricsLoading(true)
+    setMetricsError(null)
     try {
-      const [metricsRes, studentsRes] = await Promise.all([
-        fetchInterventionMetrics(mode, stableScope).catch(() => ({ options: [] })),
-        fetchStudents(mode, {
-          academic_year_id: stableScope.academic_year_id,
-          class_id: stableScope.class_id,
-          teaching_class_id: stableScope.teaching_class_id,
-        }).catch(() => ({ students: [] })),
-      ])
-      setMetricOptions(metricsRes.options ?? [])
-      setRoster(
-        (studentsRes.students ?? []).map((s: { person_id: number | string; name?: string | null }) => ({
-          person_id: Number(s.person_id),
-          name: s.name ?? null,
-        })),
-      )
-    } catch {
-      // ignore non-fatal catalog errors
+      const metricsRes = await fetchInterventionMetrics(mode, stableScope)
+      const options = metricsRes.options ?? []
+      setMetricOptions(options)
+      return options
+    } catch (err: unknown) {
+      setMetricOptions([])
+      setMetricsError(err instanceof Error ? err.message : '指标目录加载失败，请重试')
+      return []
+    } finally {
+      setMetricsLoading(false)
+    }
+  }, [mode, stableScope])
+
+  const loadRosterCatalog = useCallback(async () => {
+    setRosterLoading(true)
+    setRosterError(null)
+    try {
+      let ayId = stableScope.academic_year_id
+      if (typeof ayId !== 'number') {
+        const cfg = await fetchSharedConfig()
+        ayId = cfg.current_academic_year?.id
+      }
+      if (typeof ayId !== 'number') {
+        setRoster([])
+        setRosterError('未找到当前学年，请先在顶部选择学年。')
+        return
+      }
+      if (mode === 'homeroom') {
+        let classId = stableScope.class_id
+        if (typeof classId !== 'number') {
+          const catalog = await fetchClasses(ayId)
+          classId = catalog.homeroom?.class_id
+        }
+        if (typeof classId !== 'number') {
+          setRoster([])
+          setRosterError('未能解析当前绑定班级，请先在顶部选择班级后再手动补选。')
+          return
+        }
+        const studentsRes = await fetchStudents('homeroom', {
+          academic_year_id: ayId,
+          class_id: classId,
+        })
+        setRoster(
+          (studentsRes.students ?? []).map((s: { person_id: number | string; name?: string | null }) => ({
+            person_id: Number(s.person_id),
+            name: s.name ?? null,
+          })),
+        )
+      } else {
+        let targetClassIds: number[] = []
+        if (typeof stableScope.teaching_class_id === 'number') {
+          targetClassIds = [stableScope.teaching_class_id]
+        } else {
+          const catalog = await fetchClasses(ayId)
+          targetClassIds = (catalog.teaching ?? [])
+            .filter((tc) => !stableScope.subject || tc.subject === stableScope.subject)
+            .map((tc) => tc.class_id)
+        }
+        if (targetClassIds.length === 0) {
+          setRoster([])
+          setRosterError('当前没有可选教学班，请先在顶部选择教学班。')
+          return
+        }
+        const responses = await Promise.all(
+          targetClassIds.map((tcId) =>
+            fetchStudents('teaching', {
+              academic_year_id: ayId,
+              teaching_class_id: tcId,
+            }),
+          ),
+        )
+        const dedup = new Map<number, { person_id: number; name: string | null }>()
+        for (const res of responses) {
+          for (const s of res.students ?? []) {
+            const pid = Number(s.person_id)
+            if (!dedup.has(pid)) {
+              dedup.set(pid, { person_id: pid, name: s.name ?? null })
+            }
+          }
+        }
+        setRoster(Array.from(dedup.values()))
+      }
+    } catch (err: unknown) {
+      setRoster([])
+      setRosterError(err instanceof Error ? err.message : '学生名册加载失败，请重试')
+    } finally {
+      setRosterLoading(false)
     }
   }, [mode, stableScope])
 
@@ -261,24 +342,23 @@ export function UnifiedAttentionQueue({
   )
 
   function openFollowUpModal(item: AttentionQueueItem) {
-    void loadFormCatalog()
     const defaultProblem = item.sources.map((s) => s.detail).slice(0, 2).join('；') || '重点跟进'
     setFuProblem(defaultProblem)
     setFuMeasures('')
     setFuStartDate(queue?.as_of ?? localTodayIso())
     setFuReviewDate(localTodayIso(14))
-    setFuTargets(
-      mode === 'teaching' && stableScope.subject
-        ? [{ metric: `subject:${stableScope.subject}`, baseline: '' }]
-        : [{ metric: 'total:主三门', baseline: '' }],
-    )
+    setFuTargets([])
     setDuplicateWarning(false)
     setModalError(null)
     setModal({ kind: 'followup', item })
+    void loadMetricsCatalog().then((options) => {
+      const defaultMetric = selectDefaultTargetMetric(options, mode, stableScope.subject)
+      setFuTargets(defaultMetric ? [{ metric: defaultMetric, baseline: '' }] : [])
+    })
   }
 
   function openTargetReviewModal(item: AttentionQueueItem, record: AttentionQueueFollowUpItem) {
-    void loadFormCatalog()
+    void loadMetricsCatalog()
     const targets = record.targets?.length ? record.targets : []
     setTargetDrafts(
       targets.map((t) => ({
@@ -287,6 +367,13 @@ export function UnifiedAttentionQueue({
         outcome_status: (t.outcome_status ?? '') as TargetOutcomeStatus | '',
         result_note: t.result_note ?? '',
         classroom_evidence: t.classroom_evidence ?? '',
+        original: {
+          status: t.status,
+          outcome_status: (t.outcome_status ?? '') as TargetOutcomeStatus | '',
+          result_note: t.result_note ?? '',
+          classroom_evidence: t.classroom_evidence ?? '',
+          evidence_date: t.evidence_date ?? null,
+        },
       })),
     )
     setModalError(null)
@@ -301,17 +388,24 @@ export function UnifiedAttentionQueue({
   }
 
   function openManualAddModal() {
-    void loadFormCatalog()
     setManualPersonId('')
     setActionReason('')
     setModalError(null)
     setModal({ kind: 'manual_add' })
+    void loadRosterCatalog()
   }
 
   async function submitFollowUp(force = false) {
     if (!modal || modal.kind !== 'followup' || saving) return
-    if (!fuProblem.trim() || fuTargets.length === 0) {
-      setModalError('请填写关注问题并至少选择一个目标指标')
+    const validMetrics = new Set(metricOptions.map((o) => o.value))
+    const filteredTargets = fuTargets.filter((t) => validMetrics.has(t.metric))
+    if (!fuProblem.trim() || filteredTargets.length === 0) {
+      setModalError('请填写关注问题并至少选择一个当前学段有效的目标指标')
+      return
+    }
+    if (filteredTargets.length !== fuTargets.length) {
+      setFuTargets(filteredTargets)
+      setModalError('部分目标指标不适用于当前学段，已自动移除，请核对后再提交')
       return
     }
     setSaving(true)
@@ -330,7 +424,7 @@ export function UnifiedAttentionQueue({
           start_date: fuStartDate || null,
           review_date: fuReviewDate || null,
           follow_up: fuReviewDate ? `复查：${fuReviewDate}` : null,
-          targets: buildTargetPayload(fuTargets),
+          targets: buildTargetPayload(filteredTargets),
           force,
         },
         stableScope,
@@ -355,14 +449,10 @@ export function UnifiedAttentionQueue({
     setSaving(true)
     setModalError(null)
     try {
-      const payloadTargets: InterventionTarget[] = targetDrafts.map((d) => ({
-        metric: d.metric,
-        status: d.status,
-        outcome_status: d.outcome_status ? (d.outcome_status as TargetOutcomeStatus) : null,
-        result_note: d.result_note.trim() || null,
-        classroom_evidence: d.classroom_evidence.trim() || null,
-        evidence_date: queue?.as_of ?? localTodayIso(),
-      }))
+      const payloadTargets: InterventionTarget[] = buildTargetReviewPatch(
+        targetDrafts,
+        queue?.as_of ?? localTodayIso(),
+      )
       await patchFollowUp(
         mode,
         modal.record.id,
@@ -875,27 +965,40 @@ export function UnifiedAttentionQueue({
                 </div>
                 <fieldset className="rounded-md border border-slate-200 p-3">
                   <legend className="px-1 text-xs font-medium text-slate-700">目标指标（可多选，各自独立复查与完成）</legend>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    {metricOptions.map((opt) => {
-                      const checked = fuTargets.some((t) => t.metric === opt.value)
-                      return (
-                        <label key={opt.value} className="flex items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setFuTargets((prev) =>
-                                checked
-                                  ? prev.filter((t) => t.metric !== opt.value)
-                                  : [...prev, { metric: opt.value, baseline: '' }],
-                              )
-                            }
-                          />
-                          <span>{opt.label}</span>
-                        </label>
-                      )
-                    })}
-                  </div>
+                  {metricsLoading ? (
+                    <p className="text-xs text-slate-500">正在加载当前学段可用指标…</p>
+                  ) : metricsError ? (
+                    <div role="alert" className="flex items-center justify-between gap-2 text-xs text-rose-700">
+                      <span>{metricsError}</span>
+                      <Button type="button" size="sm" variant="outline" onClick={() => void loadMetricsCatalog()}>
+                        重试
+                      </Button>
+                    </div>
+                  ) : metricOptions.length === 0 ? (
+                    <p className="text-xs text-slate-500">当前学段暂无可用目标指标。</p>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      {metricOptions.map((opt) => {
+                        const checked = fuTargets.some((t) => t.metric === opt.value)
+                        return (
+                          <label key={opt.value} className="flex items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setFuTargets((prev) =>
+                                  checked
+                                    ? prev.filter((t) => t.metric !== opt.value)
+                                    : [...prev, { metric: opt.value, baseline: '' }],
+                                )
+                              }
+                            />
+                            <span>{opt.label}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  )}
                 </fieldset>
                 {fuTargets.length > 0 ? (
                   <div className="space-y-2">
@@ -1048,19 +1151,36 @@ export function UnifiedAttentionQueue({
               >
                 <label className="block space-y-1 text-sm">
                   <span>选择学生</span>
-                  <select
-                    required
-                    value={manualPersonId}
-                    onChange={(e) => setManualPersonId(e.target.value)}
-                    className={selectFieldClass}
-                  >
-                    <option value="">请选择本班学生…</option>
-                    {roster.map((s) => (
-                      <option key={s.person_id} value={String(s.person_id)}>
-                        {s.name ?? `学生 ${s.person_id}`}
-                      </option>
-                    ))}
-                  </select>
+                  {rosterLoading ? (
+                    <p className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                      正在加载当前范围学生名册…
+                    </p>
+                  ) : rosterError ? (
+                    <div role="alert" className="flex items-center justify-between gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                      <span>{rosterError}</span>
+                      <Button type="button" size="sm" variant="outline" onClick={() => void loadRosterCatalog()}>
+                        重试
+                      </Button>
+                    </div>
+                  ) : roster.length === 0 ? (
+                    <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      当前范围内暂无可选学生，请先核对班级名册。
+                    </p>
+                  ) : (
+                    <select
+                      required
+                      value={manualPersonId}
+                      onChange={(e) => setManualPersonId(e.target.value)}
+                      className={selectFieldClass}
+                    >
+                      <option value="">请选择本班学生…</option>
+                      {roster.map((s) => (
+                        <option key={s.person_id} value={String(s.person_id)}>
+                          {s.name ?? `学生 ${s.person_id}`}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </label>
                 <label className="block space-y-1 text-sm">
                   <span>补选原因</span>

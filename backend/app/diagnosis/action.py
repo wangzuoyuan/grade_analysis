@@ -45,6 +45,8 @@ structure / homework / follow_ups）。
 本模块输出不构成因果判断，也不预测成绩（作业风险=已观察异常的描述）。
 """
 
+import hashlib
+import json
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -345,14 +347,24 @@ def _follow_ups(db: Session, ctx: WorkspaceContext, cls: dict, as_of: date) -> d
 
 
 def _active_queue_actions(
-    db: Session, ctx: WorkspaceContext
+    db: Session,
+    ctx: WorkspaceContext,
+    allowed_person_ids: Optional[set] = None,
 ) -> Dict[int, List[WsAttentionQueueAction]]:
-    """读取当前域 + 当前学年（教学域含当前学科）的有效队列动作。"""
+    """读取当前域 + 当前学年（教学域含当前学科）且属于当前可见名册的有效队列动作。
+
+    严格限定 ``person_id in allowed_person_ids``，避免同学年同学科多教学班之间
+    通过 manual_add / praise / defer / verify 动作串班泄露姓名与理由。
+    """
+    if allowed_person_ids is not None and not allowed_person_ids:
+        return {}
     query = db.query(WsAttentionQueueAction).filter(
         WsAttentionQueueAction.data_domain == ctx.data_domain,
         WsAttentionQueueAction.academic_year_id == ctx.academic_year_id,
         WsAttentionQueueAction.active == 1,
     )
+    if allowed_person_ids is not None:
+        query = query.filter(WsAttentionQueueAction.person_id.in_(sorted(allowed_person_ids)))
     if ctx.mode == "teaching":
         query = query.filter(WsAttentionQueueAction.subject_scope == ctx.subject)
     else:
@@ -362,6 +374,40 @@ def _active_queue_actions(
     for row in rows:
         by_person.setdefault(row.person_id, []).append(row)
     return by_person
+
+
+def _queue_evidence_key(
+    *,
+    mode: str,
+    academic_year_id: int,
+    person_id: int,
+    anchor_exam_key: Optional[str],
+    system_sources: List[dict],
+    change_window: dict,
+    homework_facts: dict,
+) -> str:
+    """生成随系统证据内容变化的稳定哈希 key，用于核实（verify）后区分新旧异常。"""
+    payload = {
+        "mode": mode,
+        "ay": academic_year_id,
+        "pid": person_id,
+        "anchor": anchor_exam_key,
+        "sources": sorted(
+            (
+                {
+                    "kind": s.get("kind"),
+                    "label": s.get("label"),
+                    "detail": s.get("detail"),
+                }
+                for s in system_sources
+            ),
+            key=lambda x: (str(x["kind"]), str(x["label"]), str(x["detail"])),
+        ),
+        "change_window": change_window,
+        "homework_facts": homework_facts,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _homeroom_change_window(features: dict) -> dict:
@@ -528,7 +574,11 @@ def attention_queue(
     teaching = ctx.data_domain == "teaching" or ctx.mode == "teaching"
     summaries = q.readable_exam_summaries(db, ctx)
     anchor_entry = _resolve_exam_anchor(summaries, exam_key)
+    anchor_exam_key = (
+        (anchor_entry.get("exam_key") or anchor_entry["exam_name"]) if anchor_entry else None
+    )
     anchor_exam_name = anchor_entry["exam_name"] if anchor_entry else None
+    anchor_exam_date = anchor_entry.get("exam_date") if anchor_entry else None
 
     if _excluded_ids is None:
         from app.api.homework import _stats_excluded_ids
@@ -547,8 +597,10 @@ def attention_queue(
     for rec in all_follow_records:
         records_by_person.setdefault(rec["person_id"], []).append(rec)
 
-    actions_by_person = _active_queue_actions(db, ctx)
     members_set = set(ctx.member_person_ids)
+    # 队列动作（manual_add / praise / defer / verify）仅在当前可见名册内生效，
+    # 严禁跨班泄露其他教学班学生的姓名与补选理由；离班历史跟进单独沿用 A4 授权范围。
+    actions_by_person = _active_queue_actions(db, ctx, allowed_person_ids=members_set)
 
     # Collect per-person merged state
     merged: Dict[int, Dict[str, Any]] = {}
@@ -670,15 +722,35 @@ def attention_queue(
                         "bucket": "praise_worthy",
                     }
                 )
+            if has_risk:
+                sys_risk_sources = [
+                    s
+                    for s in entry["sources"]
+                    if s.get("origin") == "system" and s.get("bucket") == "new_check"
+                ]
+                entry["evidence_key"] = _queue_evidence_key(
+                    mode=ctx.mode,
+                    academic_year_id=academic_year_id,
+                    person_id=pid,
+                    anchor_exam_key=anchor_exam_key,
+                    system_sources=sys_risk_sources,
+                    change_window=entry["change_window"],
+                    homework_facts=entry["homework_facts"],
+                )
     else:
-        from app.diagnosis.attention import attention_summary
+        from app.diagnosis.attention import attention_summary, slice_teaching_exams_to_anchor
 
-        att = attention_summary(db, ctx)
+        att = attention_summary(
+            db,
+            ctx,
+            anchor_exam_key=anchor_exam_key,
+            anchor_exam_name=anchor_exam_name,
+            anchor_exam_date=anchor_exam_date,
+        )
         for stu in att.get("students") or []:
             pid = stu["person_id"]
             entry = ensure_person(pid, stu.get("name"))
             entry["change_window"] = _teaching_change_window(stu.get("timeline") or [])
-            entry["evidence_key"] = stu.get("evidence_key")
             hw_signals = [s for s in stu.get("signals") or [] if s.get("category") == "homework"]
             if hw_signals:
                 entry["homework_facts"] = {
@@ -702,19 +774,34 @@ def attention_queue(
                         "bucket": "new_check",
                     }
                 )
+            if entry["system_check"]:
+                sys_risk_sources = [
+                    s
+                    for s in entry["sources"]
+                    if s.get("origin") == "system" and s.get("bucket") == "new_check"
+                ]
+                entry["evidence_key"] = _queue_evidence_key(
+                    mode=ctx.mode,
+                    academic_year_id=academic_year_id,
+                    person_id=pid,
+                    anchor_exam_key=anchor_exam_key,
+                    system_sources=sys_risk_sources,
+                    change_window=entry["change_window"],
+                    homework_facts=entry["homework_facts"],
+                )
         # Teaching praise-worthy: check recent improvement on teaching subject (>=2 comparable exams)
         from app.diagnosis.student_homework import _catalog, _observation
         from collections import Counter
 
         _classes, t_exams = _catalog(db, ctx, ctx.subject)
         t_exams = [e for e in t_exams if e["date"] is None or e["date"] <= as_of]
-        if anchor_exam_name is not None:
-            anchor_idx = next(
-                (i for i, e in enumerate(t_exams) if e.get("exam_name") == anchor_exam_name),
-                None,
+        if anchor_exam_key or anchor_exam_name:
+            t_exams, _matched_t_anchor = slice_teaching_exams_to_anchor(
+                t_exams,
+                anchor_exam_key=anchor_exam_key,
+                anchor_exam_name=anchor_exam_name,
+                anchor_exam_date=anchor_exam_date,
             )
-            if anchor_idx is not None:
-                t_exams = t_exams[: anchor_idx + 1]
         t_settings = att.get("settings") or {}
         pct_th = float(t_settings.get("percentile_drop") or 5)
         gs_th = float(t_settings.get("grade_score_drop") or 3)
@@ -862,8 +949,20 @@ def attention_queue(
         if due_pending_recs:
             buckets.append("due_pending")
 
+        # 核实（verify）仅抑制当时已核实的那组证据（evidence_key 精确匹配）；
+        # 若成绩/作业变化导致 evidence_key 改变，新异常自动重新进入 new_check。
+        verify_matches_current = (
+            verify_act is not None
+            and (
+                (not entry["system_check"])
+                or (
+                    bool(verify_act.evidence_key)
+                    and verify_act.evidence_key == entry["evidence_key"]
+                )
+            )
+        )
         suppressed_new_check = defer_act is not None or (
-            verify_act is not None and manual_act is None
+            verify_matches_current and manual_act is None
         )
         if (entry["system_check"] or entry["manual_add"]) and not suppressed_new_check:
             buckets.append("new_check")
@@ -931,7 +1030,7 @@ def attention_queue(
                 "reason": defer_act.reason,
                 "updated_at": defer_act.updated_at.isoformat() if defer_act.updated_at else None,
             }
-        elif verify_act is not None:
+        elif verify_matches_current:
             manual_queue_state = {
                 "state": "verified",
                 "defer_until": None,
@@ -1131,15 +1230,22 @@ def apply_queue_action(
             parsed_defer = as_of + timedelta(days=7)
 
     # Mutually exclusive queue state transitions:
-    # - manual_add clears prior defer/verify so the student enters new_check immediately
-    # - defer/verify clears prior defer/verify of same type
+    # - manual_add clears prior manual_add/defer/verify so the student enters new_check immediately
+    # - verify clears prior defer/verify AND current manual_add (verifying ends the manual add)
+    # - defer clears prior defer/verify
     if action_type == "manual_add":
         for row in base_q.filter(
             WsAttentionQueueAction.action_type.in_(("manual_add", "defer", "verify"))
         ).all():
             row.active = 0
             row.updated_at = datetime.utcnow()
-    elif action_type in ("defer", "verify"):
+    elif action_type == "verify":
+        for row in base_q.filter(
+            WsAttentionQueueAction.action_type.in_(("manual_add", "defer", "verify"))
+        ).all():
+            row.active = 0
+            row.updated_at = datetime.utcnow()
+    elif action_type == "defer":
         for row in base_q.filter(
             WsAttentionQueueAction.action_type.in_(("defer", "verify"))
         ).all():

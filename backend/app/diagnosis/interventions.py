@@ -833,12 +833,19 @@ def apply_targets(db, ctx, note, inputs, anchor_changed=False):
             row.closed_at = None if item.status == 'open' else datetime.utcnow()
         row.status = item.status
         # B3 (#10): per-target result, classroom evidence & outcome_status (independent of close status)
+        evidence_updated = False
         if 'result_note' in item.model_fields_set:
             text = (item.result_note or '').strip()
-            row.result_note = text or None
+            new_note = text or None
+            if new_note != row.result_note and new_note is not None:
+                evidence_updated = True
+            row.result_note = new_note
         if 'classroom_evidence' in item.model_fields_set:
             text = (item.classroom_evidence or '').strip()
-            row.classroom_evidence = text or None
+            new_ev = text or None
+            if new_ev != row.classroom_evidence and new_ev is not None:
+                evidence_updated = True
+            row.classroom_evidence = new_ev
         if 'evidence_date' in item.model_fields_set:
             raw_date = (item.evidence_date or '').strip()
             if raw_date:
@@ -858,7 +865,7 @@ def apply_targets(db, ctx, note, inputs, anchor_changed=False):
                     details={'param': 'targets', 'metric': metric, 'outcome_status': item.outcome_status},
                 )
             row.outcome_status = item.outcome_status
-        if (row.classroom_evidence or row.result_note) and row.evidence_date is None:
+        if evidence_updated and 'evidence_date' not in item.model_fields_set and row.evidence_date is None:
             row.evidence_date = getattr(ctx, 'as_of', None) or today_in_timezone()
     for metric, row in existing.items():
         if metric not in seen and row.status == 'open':

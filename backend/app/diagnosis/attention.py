@@ -134,16 +134,69 @@ def _notes(db, ctx, ay):
     return result
 
 
-def attention_summary(db, ctx):
+def slice_teaching_exams_to_anchor(
+    exams,
+    *,
+    anchor_exam_key=None,
+    anchor_exam_name=None,
+    anchor_exam_date=None,
+):
+    """按唯一 exam_key（优先）、(exam_name, exam_date) 或唯一 exam_name 截断教学考试列表。
+
+    返回 ``(sliced_exams, matched_exam_or_None)``。同名不同场优先靠唯一 key 或日期区分。
+    """
+    if not (anchor_exam_key or anchor_exam_name):
+        return exams, None
+    idx = None
+    if anchor_exam_key:
+        idx = next((i for i, e in enumerate(exams) if e.get("key") == anchor_exam_key), None)
+    if idx is None and anchor_exam_name and anchor_exam_date:
+        target_date = str(anchor_exam_date)[:10]
+        matches = [
+            i
+            for i, e in enumerate(exams)
+            if e.get("exam_name") == anchor_exam_name
+            and e.get("date") is not None
+            and e["date"].isoformat() == target_date
+        ]
+        if len(matches) == 1:
+            idx = matches[0]
+    if idx is None and anchor_exam_name:
+        matches = [i for i, e in enumerate(exams) if e.get("exam_name") == anchor_exam_name]
+        if len(matches) == 1:
+            idx = matches[0]
+    if idx is None:
+        return [], None
+    return exams[: idx + 1], exams[idx]
+
+
+def attention_summary(
+    db,
+    ctx,
+    *,
+    anchor_exam_key=None,
+    anchor_exam_name=None,
+    anchor_exam_date=None,
+):
     settings = read_settings(db, ctx)
     ay = db.get(AcademicYear, ctx.academic_year_id)
     classes, exams = _catalog(db, ctx, ctx.subject)
     # Unknown dates remain explicit gaps. Future dated exams are not current evidence.
     exams = [e for e in exams if e["date"] is None or e["date"] <= ctx.as_of]
-    member_classes = {cid: set(q.members_at(db, "teaching", [cid], ctx.as_of)) for cid in classes}
+    effective_as_of = ctx.as_of
+    if anchor_exam_key or anchor_exam_name:
+        exams, matched_anchor = slice_teaching_exams_to_anchor(
+            exams,
+            anchor_exam_key=anchor_exam_key,
+            anchor_exam_name=anchor_exam_name,
+            anchor_exam_date=anchor_exam_date,
+        )
+        if matched_anchor is not None and matched_anchor.get("date") is not None:
+            effective_as_of = min(ctx.as_of, matched_anchor["date"])
+    member_classes = {cid: set(q.members_at(db, "teaching", [cid], effective_as_of)) for cid in classes}
     ids = list(ctx.member_person_ids)
     names, aliases = q.names_for(db, ids), q.aliases_for(db, ids, "teaching", ctx.academic_year_id)
-    end = min(ctx.as_of, ay.end_date)
+    end = min(effective_as_of, ay.end_date)
     start = max(ay.start_date, end - timedelta(days=29))
     warnings = {}
     if start <= end:

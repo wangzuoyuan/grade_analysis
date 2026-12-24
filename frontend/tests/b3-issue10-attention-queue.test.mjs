@@ -12,10 +12,12 @@ const mod = { exports: {} }
 vm.runInNewContext(compiled, { exports: mod.exports, module: mod })
 const {
   ATTENTION_QUEUE_BUCKETS,
+  buildTargetReviewPatch,
   filterAttentionQueueItems,
   formatOriginBadge,
   outcomeStatusLabel,
   reconcileQueueCounts,
+  selectDefaultTargetMetric,
 } = mod.exports
 
 test('B3 (#10): attention-queue helper filters buckets, distinguishes manual vs system, and reconciles counts', () => {
@@ -123,4 +125,89 @@ test('B3 (#10): fixed-anchor review defaults to exam_anchor, renders fixed two-e
   assert.match(focusResults, /data-testid="fixed-header-to"/)
   assert.match(focusResults, /已改善 · 固定起点保留/)
   assert.match(focusResults, /student\.recommended_action/)
+})
+
+test('PR #34 P1 #4: selectDefaultTargetMetric chooses only metrics present in current grade catalog', () => {
+  const grade2Physics = [{ value: 'subject_grade:物理', label: '物理等级分' }]
+  assert.equal(selectDefaultTargetMetric(grade2Physics, 'teaching', '物理'), 'subject_grade:物理')
+
+  const grade1Physics = [{ value: 'subject:物理', label: '物理（年级前百分位）' }]
+  assert.equal(selectDefaultTargetMetric(grade1Physics, 'teaching', '物理'), 'subject:物理')
+
+  const homeroomCatalog = [
+    { value: 'subject:数学', label: '数学' },
+    { value: 'total:主三门', label: '主三门总分名次' },
+  ]
+  assert.equal(selectDefaultTargetMetric(homeroomCatalog, 'homeroom'), 'total:主三门')
+  assert.equal(selectDefaultTargetMetric([], 'teaching', '物理'), null)
+})
+
+test('PR #34 P1 #5: buildTargetReviewPatch preserves untouched historical evidence_date and omits date when empty', () => {
+  const patch = buildTargetReviewPatch(
+    [
+      {
+        metric: 'total:主三门',
+        status: 'done',
+        outcome_status: 'classroom_observed',
+        result_note: '历史记录',
+        classroom_evidence: '11月课堂板演',
+        original: {
+          status: 'done',
+          outcome_status: 'classroom_observed',
+          result_note: '历史记录',
+          classroom_evidence: '11月课堂板演',
+          evidence_date: '2026-11-24',
+        },
+      },
+      {
+        metric: 'subject:数学',
+        status: 'open',
+        outcome_status: 'classroom_observed',
+        result_note: '今日补写数学结果',
+        classroom_evidence: '',
+        original: {
+          status: 'open',
+          outcome_status: '',
+          result_note: '',
+          classroom_evidence: '',
+          evidence_date: null,
+        },
+      },
+      {
+        metric: 'subject:英语',
+        status: 'open',
+        outcome_status: '',
+        result_note: '',
+        classroom_evidence: '',
+        original: {
+          status: 'open',
+          outcome_status: '',
+          result_note: '',
+          classroom_evidence: '',
+          evidence_date: null,
+        },
+      },
+    ],
+    '2026-12-24',
+  )
+
+  assert.equal(patch[0].metric, 'total:主三门')
+  assert.equal(patch[0].status, 'done')
+  assert.equal('evidence_date' in patch[0], false)
+
+  assert.equal(patch[1].metric, 'subject:数学')
+  assert.equal(patch[1].result_note, '今日补写数学结果')
+  assert.equal(patch[1].evidence_date, '2026-12-24')
+
+  assert.equal(patch[2].metric, 'subject:英语')
+  assert.equal('evidence_date' in patch[2], false)
+})
+
+test('PR #34 P2 #6: UnifiedAttentionQueue resolves default bound/visible classes and distinguishes roster errors from empty roster', () => {
+  const queueUi = readFileSync(new URL('../src/components/dashboard/UnifiedAttentionQueue.tsx', import.meta.url), 'utf8')
+
+  assert.match(queueUi, /fetchClasses\(ayId\)/)
+  assert.match(queueUi, /catalog\.homeroom\?\.class_id/)
+  assert.match(queueUi, /rosterError/)
+  assert.match(queueUi, /学生名册加载失败/)
 })
