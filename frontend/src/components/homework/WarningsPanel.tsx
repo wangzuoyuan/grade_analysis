@@ -17,6 +17,7 @@ import {
   homeworkWarnings,
   type HomeworkScopeQuery,
   type HomeworkWarningsResponse,
+  type HomeworkWindowStats,
   type PersonId,
   type WorkspaceMode,
 } from '@/lib/api-v1'
@@ -32,6 +33,25 @@ import {
 } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+
+/** C2/#15：近 N 天窗口统计小卡（次数/机会数/比例并列，按批口径；
+ * 无登记显示「无登记」，不当作全交）。 */
+function WindowStatsCard({ label, stats }: { label: string; stats?: HomeworkWindowStats | null }) {
+  return (
+    <div className="min-w-0 flex-1 rounded-md bg-slate-50 px-2.5 py-1.5" data-testid="window-stats">
+      <p className="text-[10px] font-medium uppercase tracking-wide text-slate-400">{label}</p>
+      {stats == null || !stats.registered ? (
+        <p className="mt-0.5 text-xs text-slate-500">窗口内无应交登记（不当作全交）</p>
+      ) : (
+        <p className="mt-0.5 text-xs tabular-nums text-slate-700">
+          缺交 {String(stats.missing_count)} / 机会 {String(stats.opportunities)} 批
+          {stats.missing_rate != null ? ` · ${(stats.missing_rate * 100).toFixed(0)}%` : ''}
+          {stats.last_record_date ? ` · 最近 ${stats.last_record_date.slice(5)}` : ''}
+        </p>
+      )}
+    </div>
+  )
+}
 
 export function WarningsPanel({
   mode,
@@ -283,6 +303,10 @@ export function WarningsPanel({
                         : '按天（不分作业种类）'
                     }）`}
                   </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <WindowStatsCard label="近 7 天" stats={s.recent_7d} />
+                    <WindowStatsCard label="近 30 天" stats={s.recent_30d} />
+                  </div>
                   {s.recent_missing.length > 0 ? (
                     <div className="mt-2">
                       <p className="text-[10px] font-medium uppercase tracking-wide text-slate-400">
@@ -308,6 +332,9 @@ export function WarningsPanel({
               ))}
             </ul>
           )}
+          {data?.window_note ? (
+            <p className="mt-3 text-[10px] leading-relaxed text-slate-400">{data.window_note}</p>
+          ) : null}
           <p className="mt-3 flex items-start gap-1.5 text-[10px] text-slate-400">
             <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
             连续缺交按天判定（同日多种作业缺只计 1 天）：班主任按学科、教学按天（不分作业种类）；

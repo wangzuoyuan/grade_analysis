@@ -20,6 +20,11 @@ export interface PersonalHomeworkPoint {
   raw_score: number | null; percentile: number | null; achievement: number | null
   window_start: string | null; window_end: string | null; homework: PersonalHomeworkWindow | null
   pair_reason: string | null; gain: number | null; submission_change: number | null
+  /** C2/#15：fixed 口径下理论窗口与上一场窗口重叠时为 true（实际窗口已从上一场次日截断）。 */
+  window_truncated?: boolean
+  window_start_untruncated?: string | null
+  /** 落在重叠区的批次日期（不会被重复计入两场提交率）。 */
+  overlap_dates?: string[]
 }
 export interface PersonalHomeworkStudent {
   person_id: number; name: string | null; alias: string | null; class_labels: string[]

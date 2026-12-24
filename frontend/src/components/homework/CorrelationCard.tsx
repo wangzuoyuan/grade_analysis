@@ -97,7 +97,7 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
         <table className="w-full min-w-[760px] text-left text-xs">
           <thead className="bg-sky-50 text-slate-600"><tr>{['考试 / 考前窗口', '成绩 / 进步', '提交率 / 分母', '评价 / 覆盖率', '配对说明'].map(h => <th key={h} className="whitespace-nowrap p-2 font-medium">{h}</th>)}</tr></thead>
           <tbody>{student.timeline.map(p => <tr key={p.exam_key} className="border-t border-slate-100 align-top text-slate-600">
-            <td className="p-2"><p className="font-medium">{p.exam_name}</p><p>{p.exam_date ?? '日期不完整'}</p><p className="mt-1 text-slate-400">{p.window_start && p.window_end ? `${p.window_start} ～ ${p.window_end}` : '没有有效考前窗口'}</p></td>
+            <td className="p-2"><p className="font-medium">{p.exam_name}</p><p>{p.exam_date ?? '日期不完整'}</p><p className="mt-1 text-slate-400">{p.window_start && p.window_end ? `${p.window_start} ～ ${p.window_end}` : '没有有效考前窗口'}</p>{p.window_truncated && <p className="mt-1 text-amber-700">理论窗口自 {p.window_start_untruncated} 起，与上一场重叠已截断{p.overlap_dates && p.overlap_dates.length > 0 ? `；重叠批次 ${p.overlap_dates.length} 批（${p.overlap_dates[0]} ～ ${p.overlap_dates[p.overlap_dates.length - 1]}）不计入本场` : ''}</p>}</td>
             <td className="p-2 tabular-nums"><p>{personalAchievement(p)}</p><p className="mt-1">进步 {signed(p.gain)}{p.gain == null ? '' : p.grade === 1 ? ' 百分点' : ' 分'}</p><p className="text-slate-400">原始分 {p.raw_score == null ? '—' : p.raw_score.toFixed(1)}（参考）</p></td>
             <td className="p-2 tabular-nums"><p>{percent(p.homework?.submission_rate)}</p><p>{p.homework ? `${p.homework.submitted}/${p.homework.eligible} 份 · ${p.homework.days} 天` : '无有效分母'}</p><p className="text-slate-400">较上次 {signed(p.submission_change, 100)} 百分点</p>{p.homework && (p.homework.excused + p.homework.ignored > 0) && <p>排除请假/忘带/出勤 {p.homework.excused + p.homework.ignored} 份</p>}{!!p.homework?.unknown_batches && <p className="text-amber-700">分母不明 {p.homework.unknown_batches} 批</p>}</td>
             <td className="p-2 tabular-nums"><p>负面 {p.homework?.negative ?? 0} / 有评价 {p.homework?.evaluated ?? 0}</p><p>覆盖 {percent(p.homework?.evaluation_coverage)}</p><p className="text-slate-400">负面率 {percent(p.homework?.negative_rate)}</p></td>
@@ -117,6 +117,7 @@ export function CorrelationCard({ mode, scopeQ, scopeSubject, generation, prefer
   const teaching = mode === 'teaching'
   const [subjectDraft, setSubjectDraft] = useState(scopeSubject || '物理')
   const [windowDays, setWindowDays] = useState<14 | 30>(14)
+  const [windowMode, setWindowMode] = useState<'fixed' | 'between_exams'>('fixed')
   const [grade, setGrade] = useState('')
   const [cutoff, setCutoff] = useState('parent')
   const [search, setSearch] = useState('')
@@ -125,13 +126,14 @@ export function CorrelationCard({ mode, scopeQ, scopeSubject, generation, prefer
   const [result, setResult] = useState<{ key: string; data: StudentHomeworkResponse } | null>(null)
   const [error, setError] = useState<{ key: string; message: string } | null>(null)
   const subject = teaching ? scopeSubject ?? '' : subjectDraft
-  const key = JSON.stringify([mode, scopeQ, generation, subject, windowDays, grade, cutoff === 'parent' ? preferredExamName : null, nonce])
+  const key = JSON.stringify([mode, scopeQ, generation, subject, windowDays, windowMode, grade, cutoff === 'parent' ? preferredExamName : null, nonce])
   useEffect(() => {
     let cancelled = false
     setResult(null)
     setError(null)
     if (!subject) return
     studentHomeworkAnalysis(mode, { ...scopeQ, subject: teaching ? undefined : subject, window_days: windowDays,
+      window_mode: windowMode,
       grade: grade ? Number(grade) : undefined,
       end_exam_name: cutoff === 'parent' ? preferredExamName ?? undefined : undefined,
     }).then(data => { if (!cancelled) setResult({ key, data }) })
@@ -149,14 +151,15 @@ export function CorrelationCard({ mode, scopeQ, scopeSubject, generation, prefer
       <CardDescription>查看同一个学生的多次考试：考前作业是否与成绩、进步同步变化。高一用年级百分位，高二、高三用等级分。</CardDescription>
     </CardHeader>
     <CardContent className="min-w-0 space-y-5">
-      <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_1fr_1.4fr_auto]">
+      <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_1fr_1fr_1.4fr_auto]">
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>分析学科</span>{teaching ? <Input value={subject || '未配置任教学科'} disabled className="h-9" /> : <select aria-label="分析学科" value={subjectDraft} onChange={e => setSubjectDraft(e.target.value)} className={selectClass}>{SUBJECTS.map(s => <option key={s}>{s}</option>)}</select>}</label>
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>年级与成绩口径</span><select aria-label="分析年级" value={grade} onChange={e => setGrade(e.target.value)} className={selectClass}><option value="">按各生年级</option><option value="1">高一 · 年级百分位</option><option value="2">高二 · 等级分</option><option value="3">高三 · 等级分</option></select></label>
+        <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>提交率窗口</span><select aria-label="提交率窗口模式" value={windowMode} onChange={e => setWindowMode(e.target.value as 'fixed' | 'between_exams')} className={selectClass}><option value="fixed">考前固定窗口</option><option value="between_exams">两次考试之间</option></select></label>
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>考前窗口上限</span><select aria-label="考前窗口上限" value={windowDays} onChange={e => setWindowDays(Number(e.target.value) as 14 | 30)} className={selectClass}><option value={14}>14天</option><option value={30}>30天</option></select></label>
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>考试范围（当前学年）</span><select aria-label="个人分析考试范围" value={cutoff} onChange={e => setCutoff(e.target.value)} className={selectClass}><option value="parent">截至上方所选考试</option><option value="all">当前学年全部考试</option></select></label>
         <Button variant="outline" disabled={!subject} onClick={() => setNonce(n => n + 1)}><RefreshCw className="mr-1 h-4 w-4" />重新分析</Button>
       </div>
-      <p className="text-xs leading-relaxed text-slate-500">一场考试算一次观察；不含考试当日与考后作业。与上一场考试次日截断，避免重复使用作业。1场看当场信息，2至3场看相邻变化；每窗至少3份有效作业、4场有效配对起显示探索性关联。四场不保证关系可靠，四场最多只有3组相邻进步。</p>
+      <p className="text-xs leading-relaxed text-slate-500">一场考试算一次观察；不含考试当日与考后作业。固定窗口为考前 14/30 天；「两次考试之间」为上一次考试次日至本次考试前（首场自学期开始），窗口不重复。窗口与上一场有重叠时自动截断并标注重叠批次。1场看当场信息，2至3场看相邻变化；每窗至少3份有效作业、4场有效配对起显示探索性关联。四场不保证关系可靠，四场最多只有3组相邻进步。</p>
       {!subject && <p className="text-sm text-amber-700">请先在设置中配置任教学科。</p>}
       {message && <div role="alert" className="flex items-start gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-700"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><span>{message}。可调整学科、年级或考试范围后重试。</span></div>}
       {subject && !data && !message && <div role="status" aria-label="正在分析个人记录"><Skeleton className="h-48 w-full" /></div>}

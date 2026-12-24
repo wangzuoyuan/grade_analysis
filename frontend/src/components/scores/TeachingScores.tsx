@@ -10,7 +10,8 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { AlertCircle, ArrowLeft, BarChart3, BookOpen, Download, FileQuestion, Filter, Users, X } from 'lucide-react'
+import Link from 'next/link'
+import { AlertCircle, ArrowLeft, ArrowRight, BarChart3, BookOpen, Download, FileQuestion, Filter, Users, X } from 'lucide-react'
 
 import {
   fetchTeachingScoreBands,
@@ -49,8 +50,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { CorrelationCard } from '@/components/homework/CorrelationCard'
-import { homeworkScopeQuery } from '@/components/homework/shared'
 import { ExamSelect } from './ExamSelect'
 import { ScoreYearPicker } from './ScoreYearPicker'
 import { TeachingStudentDetails } from './TeachingStudentDetails'
@@ -423,8 +422,6 @@ export function TeachingScores() {
     }
   }, [scopeSig])
 
-  // 相关性卡走作业域作用域（homeworkScopeQuery，不带 term_id），考试跟随页面顶部选择
-  const hwScopeQ = useMemo(() => homeworkScopeQuery(filter), [filter])
   const scopeSubject = scope?.subject ?? null
 
   // 考试清单：跟随工作台筛选/世代变化整体重置（仅考试列表自身状态；
@@ -1055,8 +1052,20 @@ export function TeachingScores() {
         </Card>
       )}
 
-      {/* 契约 p5 §7 相关性散点卡（r 不可计算态）；挂两域成绩分析页底部，考试跟随顶部选择 */}
-      <CorrelationCard mode="teaching" scopeQ={hwScopeQ} scopeSubject={scopeSubject} generation={generation} preferredExamName={selectedExam} />
+      {/* C2/#15：统计关联分析移入教研详情页按需展开；日常成绩页保留逐场明细直达入口。 */}
+      <Card>
+        <CardContent className="flex flex-col gap-2 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm text-slate-600">作业与成绩的统计关联分析（个人逐场配对、班级分层对照）已移入「教研 · 作业相关分析」，避免把统计共变当成教学措施效果；本页保留每场考试的逐场明细。</p>
+          <Link
+            href={`/teaching/research?tab=correlation${selectedExam ? `&exam=${encodeURIComponent(selectedExam)}` : ''}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-3 py-1.5 text-sm font-medium text-sky-700 hover:bg-sky-100"
+            data-testid="scores-research-entry"
+          >
+            前往作业相关分析
+            <ArrowRight className="h-4 w-4" />
+          </Link>
+        </CardContent>
+      </Card>
     </div>
   )
 }

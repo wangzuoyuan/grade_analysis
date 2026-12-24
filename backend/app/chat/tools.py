@@ -1449,12 +1449,13 @@ def homework_grade_correlation(
     total_type: str = "主三门",
     subject: Optional[str] = None,
 ) -> dict[str, Any]:
-    """班级「缺交 × 成绩」联动。
+    """班级「缺交 × 成绩」观察性对照。
 
-    - 不传 subject：X=学期总缺交次数，Y=该次考试总分学籍排名；并附带各科
-      「缺交拖成绩」皮尔逊相关排序（subject_correlation），可答"哪门课缺交最影响成绩"。
+    - 不传 subject：X=学期总缺交次数，Y=该次考试 total_type 学籍排名。
     - 传 subject（如"数学"）：X=该科缺交次数，Y=该科年级百分位（越小越靠前）。
-    exam_id 不填取最新考试。"""
+    exam_id 不填取最新考试。C2/#15：不输出各科「缺交拖成绩」的因果相关
+    排序（subject_correlation 已取消）——相关性只描述统计共变，不能解释
+    成教学措施效果，也不据此给作业布置剂量建议。"""
     from app.db.models import get_db
     from app.homework import service
 
@@ -1466,10 +1467,10 @@ def homework_grade_correlation(
         result = service.grade_correlation(
             db, class_num, exam_id, total_type, subject=subject
         )
-        if not subject:
-            result["subject_correlation"] = service.subject_correlation_ranking(
-                db, class_num, exam_id
-            )["rankings"]
+        result["limitations"] = (
+            "缺交与成绩同高同低只是统计共变：时间趋势、考试内容、辅导与记录偏差都可能影响，"
+            "不构成缺交导致成绩变化的因果结论，也不据此建议加减作业量。"
+        )
         return result
     finally:
         db.close()
@@ -2087,7 +2088,7 @@ TOOL_REGISTRY = [
     {
         "name": "homework_grade_correlation",
         "read_only": True,
-        "description": "把全班「缺交」和「成绩」放在一起，回答“作业缺交多的学生成绩是不是更差”“缺交和排名有没有关系”“哪门课缺交最影响成绩”“数学缺交多的学生数学成绩如何”。不传 subject 时返回每生 miss_count 和 xueji_rank，并附带 subject_correlation（各科缺交与成绩的皮尔逊相关排序，r 越大该科缺交越拖成绩）；传 subject（如“数学”）时返回该科缺交次数与该科年级百分位。exam_id 不填取最新考试。作业数据仅反映缺交，不代表完成质量。",
+        "description": "把全班「缺交」和「成绩」放在一起做观察性对照，回答“作业缺交多的学生成绩是不是更差”“缺交和排名有没有关系”“数学缺交多的学生数学成绩如何”。不传 subject 时返回每生 miss_count 和 xueji_rank；传 subject（如“数学”）时返回该科缺交次数与该科年级百分位。exam_id 不填取最新考试。相关性只是统计共变，不输出各科“缺交拖成绩”排序，不构成因果结论或作业布置剂量建议；作业数据仅反映缺交，不代表完成质量。",
         "input_schema": {
             "type": "object",
             "properties": {

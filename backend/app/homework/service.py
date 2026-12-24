@@ -463,25 +463,6 @@ def student_summary(db, student_id=None, name=None, class_num=None):
     }
 
 
-# 9 门学考学科（按学科相关性用，排除"全科"）
-ACADEMIC_SUBJECTS = ("语文", "数学", "英语", "物理", "化学", "生物", "政治", "历史", "地理")
-
-
-def _pearson(xs, ys):
-    """皮尔逊相关系数；样本<3 或任一方差为 0 返回 None。"""
-    n = len(xs)
-    if n < 3:
-        return None
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    if sxx == 0 or syy == 0:
-        return None
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    return round(sxy / (sxx ** 0.5 * syy ** 0.5), 4)
-
-
 def _latest_exam_id(db, grade=None):
     from app.db.models import Exam, TotalScore
     query = (
@@ -601,64 +582,6 @@ def grade_correlation(db, class_num, exam_id=None, total_type="主三门",
         "semester": {"start": start, "end": end},
         "rows": rows,
         "note": "miss_count 为学期内缺交次数；xueji_rank 越小越靠前。缺交多且排名靠后即落在「高缺交+低排名」象限，值得重点关注。作业数据仅反映缺交，不代表完成质量。",
-    }
-
-
-def subject_correlation_ranking(db, class_num, exam_id=None, start=None, end=None):
-    """各学科「缺交次数 × 该科年级百分位」皮尔逊相关排序。
-
-    r>0 表示该科缺交越多、百分位越大（成绩越差），即"缺交越拖成绩"。
-    仅纳入有该科百分位、非 excluded 的学生（缺交为 0 也计入）。按 r 降序。
-    """
-    from app.db.models import SubjectScore
-
-    if not start or not end:
-        sem = get_semester(db)
-        start, end = sem["semester_start"], sem["semester_end"]
-    active_grade = get_active_grade(db)
-    exam_id = _exam_id_for_active_grade(db, exam_id, active_grade)
-    roster_rows = db.query(ClassRoster).filter(
-        ClassRoster.class_num == class_num,
-        ClassRoster.grade == active_grade,
-    ).all()
-    roster_ids = {r.student_id for r in roster_rows}
-    excluded = {r.student_id for r in roster_rows if r.excluded == 1}
-
-    # 一次取全学期缺交，按 (科目, 学生) 计数；_base_miss_query 已按 active_grade 收口
-    miss_rows = _base_miss_query(
-        db, start, end, respect_excluded=True, class_num=class_num
-    ).all()
-    miss_by_subj_sid = defaultdict(lambda: defaultdict(int))
-    for rec, _ in miss_rows:
-        miss_by_subj_sid[normalize_subject(rec.subject)][rec.student_id] += 1
-
-    results = []
-    for subject in ACADEMIC_SUBJECTS:
-        score_rows = []
-        if exam_id is not None:
-            score_rows = db.query(SubjectScore).filter(
-                SubjectScore.exam_id == exam_id,
-                SubjectScore.subject == subject,
-                SubjectScore.student_id.in_(roster_ids),
-            ).all()
-        miss_map = miss_by_subj_sid.get(subject, {})
-        xs, ys = [], []
-        for s in score_rows:
-            if s.student_id not in roster_ids or s.student_id in excluded or s.grade_percentile is None:
-                continue
-            xs.append(miss_map.get(s.student_id, 0))
-            ys.append(s.grade_percentile)
-        r = _pearson(xs, ys)
-        results.append({"subject": subject, "r": r, "n": len(xs)})
-
-    # r 降序；None（样本不足）排末尾
-    results.sort(key=lambda x: (x["r"] is None, -(x["r"] or 0)))
-    return {
-        "class_num": class_num,
-        "exam_id": exam_id,
-        "semester": {"start": start, "end": end},
-        "rankings": results,
-        "note": "r 为皮尔逊相关系数，正值越大表示该科缺交越多、年级百分位越大（成绩越差），即缺交越拖该科成绩；n 为样本数，n<3 记 r=null。作业数据仅反映缺交，不代表完成质量。",
     }
 
 
