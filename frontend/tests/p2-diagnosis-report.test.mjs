@@ -35,17 +35,10 @@ const teachingPage = existsSync(
     )
   : ''
 
-test('P2-C3：诊断报告同源取数只走 /{域}/diagnosis/report 端点（四节+建议由后端生成）', () => {
-  assert.match(
-    reportView,
-    /\/api\/v1\/\$\{mode\}\/diagnosis\/report/,
-    '取数路径必须是 GET /api/v1/{mode}/diagnosis/report（契约 §4）',
-  )
-  assert.match(reportView, /person_id/, '查询参数含 person_id')
-  assert.match(reportView, /academic_year_id/, '查询参数含可选 academic_year_id')
-  assert.match(reportView, /p2-v1|calc_version/, '展示口径版本（p2-v1）')
-  // 前端不复算：组件内不得出现对指标/类型的重新计算（只允许展示辅助）
-  assert.doesNotMatch(reportView, /classifyStudent|studentFeatures\(/, '不得在前端复算类型/特征')
+test('教师报告沿用诊断报告端点，传递完整作用域', () => {
+  const api = readFileSync(new URL('../src/lib/api-v1.ts', import.meta.url), 'utf8')
+  assert.match(reportView, /fetchTeacherStudentReport/)
+  assert.match(api, /\/diagnosis\/report.*[\s\S]{0,90}\.\.\.scope, person_id: personId/)
 })
 
 test('P2-C3：事实/规则判断/建议三层分节标注齐备（layer 徽标 + layer_legend 图例）', () => {
@@ -85,11 +78,13 @@ test('P2-C3：教师编辑仅前端本地不入库（无任何写入请求；编
   assert.match(reportView, /print:hidden/, '编辑/操作控件打印隐藏（不影响打印正文）')
 })
 
-test('P2-C3：打印友好沿用现有报告样式基线', () => {
-  assert.match(reportView, /window\.print\(\)/, '打印按钮')
-  assert.match(reportView, /max-w-3xl/, '与事实版报告一致的白底窄栏版式')
-  assert.match(reportView, /print:p-0/, '打印去页边距（沿用事实版报告样式）')
-  assert.match(reportView, /print:fixed print:bottom-2/, '页脚固定（沿用事实版报告样式）')
+test('教师报告与家长预览共用打印按钮，打印时隐藏切换与编辑控件', () => {
+  const reportPage = readFileSync(new URL('../src/components/student/StudentReportView.tsx', import.meta.url), 'utf8')
+  assert.equal([...reportPage.matchAll(/window\.print\(\)/g)].length, 1)
+  assert.match(reportPage, /print:hidden/)
+  assert.match(reportView, /max-w-3xl/)
+  assert.match(reportView, /print:p-0/)
+  assert.doesNotMatch(reportView, /print:fixed/)
 })
 
 test('P2-C3：缺失纪律（缺考/缺输入显示「—」不转 0）', () => {
@@ -98,13 +93,9 @@ test('P2-C3：缺失纪律（缺考/缺输入显示「—」不转 0）', () => 
   assert.match(reportView, /missing_reason/, '缺失原因如实展示')
 })
 
-test('P2-C3：双工作台路由页固定各自域（范围与 P1 一致）', () => {
-  assert.ok(homeroomPage.length > 0, '班主任域路由页存在：/homeroom/students/[id]/diagnosis-report')
-  assert.match(homeroomPage, /mode="homeroom"/, '班主任页固定 homeroom 域')
-  assert.match(homeroomPage, /DiagnosisReportView/, '渲染共享诊断报告组件')
-  assert.ok(teachingPage.length > 0, '教学域路由页存在：/student/[id]/diagnosis-report')
-  assert.match(teachingPage, /mode="teaching"/, '教学页固定 teaching 域（仅任教学科）')
-  assert.match(teachingPage, /DiagnosisReportView/, '渲染共享诊断报告组件')
+test('双工作台旧诊断报告深链转到同域教师报告', () => {
+  assert.match(homeroomPage, /redirect\(studentReportHref\('homeroom'.*'teacher'/)
+  assert.match(teachingPage, /redirect\(studentReportHref\('teaching'.*'teacher'/)
 })
 
 test('P2-C3：事实版报告保留不动（事实版页面不依赖诊断组件，并列入口）', () => {

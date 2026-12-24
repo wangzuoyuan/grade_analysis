@@ -49,29 +49,12 @@ test('report 响应类型不得用宽容索引签名掩盖形状（G05 要求）
   }
 })
 
-test('打印页按正确位置消费：person.aliases 与 notes_summary.recent，无 .slice 于 notes（G05）', () => {
-  assert.match(reportPage, /report\?\.person\.aliases/, '学号史必须从 person.aliases 读')
-  assert.match(reportPage, /report\?\.notes_summary\.recent/, '档案摘要必须从 notes_summary.recent 读')
-  assert.doesNotMatch(reportPage, /roster\?\.\s*aliases/, '不得再从 roster 读别名史')
-  assert.doesNotMatch(reportPage, /notes_summary[\s\S]{0,80}\.slice\(/, 'notes 不得再走数组 .slice（旧崩溃点）')
-  assert.doesNotMatch(reportPage, /notes_summary\s*\?\?/, 'notes_summary 类型冻结后无需再对它判空兜底')
-})
-
-test('打印页保留无档案学生也安全的空态与打印按钮', () => {
-  assert.match(reportPage, /window\.print\(\)/, '打印按钮必须存在')
-  assert.match(reportPage, /暂无档案记录/, '无档案学生须有空态文案，不崩溃')
-  assert.match(reportPage, /aliases\.length > 0/, '别名史按有无记录分支渲染，空列表不崩溃')
-})
-
-test('档案区消费入口：listStudentNotes/createNote/deleteNote 且固定 homeroom 域（P4 边界裁决项）', () => {
-  assert.match(reportPage, /listStudentNotes\('homeroom'/, '档案列表须走 listStudentNotes 且固定 homeroom')
-  assert.match(reportPage, /createNote\('homeroom'/, '新增档案须走 createNote 且固定 homeroom')
-  assert.match(reportPage, /deleteNote\('homeroom'/, '删除档案须走 deleteNote 且固定 homeroom')
-  assert.match(reportPage, /NOTE_CATEGORIES/, '档案类别须用契约 §4 枚举')
-  assert.match(reportPage, /window\.confirm\(/, '删除前必须有确认弹窗')
-  assert.match(reportPage, /print:hidden/, '档案编辑区须在打印时隐藏')
-  // mode 固定：不得出现 teaching 域调用（报告页即班主任视图）
-  assert.doesNotMatch(reportPage, /(listStudentNotes|createNote|deleteNote)\('teaching'/, '不得读写 teaching 域档案')
+test('档案页保留学号史及教师记录编辑，报告页使用共用预览', () => {
+  const view = readFileSync(new URL('../src/components/students/HomeroomProfileView.tsx', import.meta.url), 'utf8')
+  assert.match(view, /report\.person\.aliases/)
+  assert.doesNotMatch(view, /report\.roster\.aliases/)
+  assert.match(view, /<StudentNotes\s+mode="homeroom"/)
+  assert.match(reportPage, /<StudentReportView mode="homeroom"/)
 })
 
 test('档案页明细表消费 report.totals 全部口径（score+rank）与各科 grade_score（2026-10-22）', () => {

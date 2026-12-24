@@ -349,7 +349,7 @@ export function HomeroomActionSummaryCard() {
                       className="flex flex-wrap items-baseline gap-x-2 gap-y-1 rounded-lg bg-amber-50 px-3 py-2 text-xs"
                     >
                       <Link
-                        href={`/homeroom/students/${encodeURIComponent(String(item.person_id))}/report`}
+                        href={`/homeroom/students/${encodeURIComponent(String(item.person_id))}`}
                         className="font-medium text-amber-900 underline-offset-2 hover:underline"
                       >
                         {item.name ?? `学生 ${item.person_id}`}
@@ -365,7 +365,7 @@ export function HomeroomActionSummaryCard() {
                         <span className="text-amber-800">暂无判定依据说明</span>
                       )}
                       <Link
-                        href={`/homeroom/students/${encodeURIComponent(String(item.person_id))}/report`}
+                        href={`/homeroom/students/${encodeURIComponent(String(item.person_id))}`}
                         className="ml-auto inline-flex items-center gap-0.5 whitespace-nowrap text-[11px] text-amber-700 underline-offset-2 hover:underline"
                       >
                         查看档案

@@ -25,23 +25,26 @@ HTTP：``GET /api/v1/{homeroom|teaching}/diagnosis/report?person_id=&academic_ye
 - 双工作台范围与 P1 一致：homeroom=本班全科+总分；teaching=仅任教学科，
   无总分行时总体类指标如实 not_computable，绝不跨域取数。档案摘录遵守
   N01 域隔离（只读本域）+ ``_human_notes_filter``（排除系统辅助行）。
-- 事实版报告（/homeroom/students/{id}/report、/student/{id}/report 的既有
-  数据端点与页面）保留不动；本模块只新增诊断版。
+- 家长预览有独立的允许公开字段，仅读本人的学习过程事实。
 
 ``exam_name`` 语义：仅重新锚定 ``subject_performance``（各科百分位与偏科）；
 学习状态（B1/B2 学年口径）与作业行为（7/30 天窗口，锚定 scope.as_of）不受
 影响。显式考试在该生可读事实中不存在 → 422 invalid_scope_param。
 """
 
-from typing import Dict, List, Optional, Tuple
+from datetime import timedelta
+from typing import Dict, List, Literal, Optional, Tuple
 
+from pydantic import BaseModel, ConfigDict
+
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.analysis import definitions as defs
 from app.analysis import validity as val
 from app.api import _queries as q
-from app.api.homework import DEFAULT_TOTAL_TYPE
-from app.core.errors import InvalidScopeParam
+from app.api.homework import DEFAULT_TOTAL_TYPE, _is_pure_missing, _person_events
+from app.core.errors import InvalidScopeParam, ResourceOutOfScope
 from app.db.workspace_models import WsStudentNote
 from app.diagnosis import thresholds as th
 from app.diagnosis import types as diagnosis_types
@@ -118,6 +121,7 @@ def student_report(
         "exam_key": anchor,
         "exam_name_source": anchor_source,
         "layer_legend": LAYER_LEGEND,
+        "evidence": _report_evidence(scope, exams, ordered, anchor),
         "learning_state": _learning_state(features, types),
         "subject_performance": _subject_performance(features, exams, ordered, anchor, teaching),
         "behavior": _behavior(features),
@@ -125,6 +129,136 @@ def student_report(
         "suggestions": _suggestions_section(features, types),
         "data_quality": features["data_quality"],
     }
+
+
+def _report_evidence(scope, exams, ordered, anchor) -> dict:
+    """引用可读事实，样本数是本人的有效记录数，不能用作年级排名分母。"""
+    citations = []
+    for key in reversed(ordered):
+        bucket = exams[key]
+        rows = []
+        for column, facts in (("subject", bucket["subjects"]), ("total_type", bucket["totals"])):
+            for label, fact in facts.items():
+                if not label:
+                    continue
+                value = val.evaluate_fact_validity(fact, **{column: label})
+                rows.append({
+                    "label": label,
+                    "kind": column,
+                    "score": value.score,
+                    "grade_score": value.grade_score,
+                    "source": fact.source,
+                })
+        citations.append({
+            "exam_key": key,
+            "exam_name": bucket["exam_name"],
+            "exam_date": bucket["display_date"],
+            "valid_rows": sum(row["score"] is not None for row in rows),
+            "total_rows": len(rows),
+            "rows": rows,
+        })
+    return {
+        "scope": {
+            "academic_year_id": scope.academic_year_id,
+            "term_id": getattr(scope, "term_id", None),
+            "subject": getattr(scope, "subject", None),
+        },
+        "exams": citations,
+        "check_questions": [
+            ("所选考次的原始分、等级分和缺考登记是否与原表一致？"
+             if anchor else "当前范围内是否已有成绩，所选学年、学期和班级是否正确？"),
+            "核对参照群体与分母，再解释变化。有没有缺失或口径不同的场次？",
+            "下次复查要用哪次考试、作业收交或课堂记录核对措施？",
+        ],
+    }
+
+
+class ParentScore(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject: str
+    score: float | None
+    grade_score: float | None
+    recorded: bool
+
+
+class ParentExam(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    date: str | None
+    subjects: list[ParentScore]
+
+
+class ParentHomework(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    days: int
+    recorded_batches: int
+    missing_batches: int
+
+
+class ParentReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    audience: Literal["parent"] = "parent"
+    name: str | None
+    as_of: str
+    exams: list[ParentExam]
+    homework: ParentHomework
+    suggestions: list[str]
+
+
+def parent_report(db: Session, scope, person_id: int) -> ParentReport:
+    """家长预览允许公开的个人事实和固定建议。教师诊断、档案及自由文本不参与装配。"""
+    require_report_member(scope, person_id)
+    exams = _group_exams(q.readable_facts(db, scope, member_ids=[person_id]), db)
+    public_exams = []
+    for key in reversed(_ordered_exam_names(exams)):
+        exam = exams[key]
+        subjects = []
+        for subject in defs.CANONICAL_SUBJECT_ORDER:
+            fact = exam["subjects"].get(subject)
+            if fact is not None:
+                score = val.evaluate_fact_validity(fact, subject=subject)
+                subjects.append(ParentScore(
+                    subject=subject, score=score.score, grade_score=score.grade_score,
+                    recorded=score.is_valid,
+                ))
+        if subjects:
+            public_exams.append(ParentExam(date=exam["display_date"], subjects=subjects))
+        if len(public_exams) == 3:
+            break
+
+    days = th.HOMEWORK_WINDOW_30D
+    start = scope.as_of - timedelta(days=days - 1)
+    events, _ = _person_events(
+        db, scope, person_id, academic_year_id=scope.academic_year_id, all_history=False
+    )
+    batches = [
+        submission for batch, submission in events
+        if batch.data_domain == scope.data_domain
+        and batch.class_ref_id in scope.class_ids
+        and batch.subject in defs.CANONICAL_SUBJECT_ORDER
+        and start <= batch.assigned_date <= scope.as_of
+    ]
+    missing = sum(_is_pure_missing(submission) for submission in batches)
+    suggestions = []
+    if any(row.recorded for exam in public_exams for row in exam.subjects):
+        suggestions.append("选一道近期做错的题，写出错因与订正步骤，一周后再做一次。")
+    if missing:
+        suggestions.append("和孩子一起核对近期作业，列出补交顺序并约定完成时间。")
+    return ParentReport(
+        name=q.names_for(db, [person_id]).get(person_id),
+        as_of=scope.as_of.isoformat(),
+        exams=public_exams,
+        homework=ParentHomework(days=days, recorded_batches=len(batches), missing_batches=missing),
+        suggestions=suggestions,
+    )
+
+
+def require_report_member(scope, person_id: int) -> None:
+    if person_id not in scope.member_person_ids:
+        raise ResourceOutOfScope("person not in current scope", details={"person_id": person_id})
 
 
 # ────────────────────────────── 锚定考试 ──────────────────────────────
@@ -344,17 +478,19 @@ def _teacher_observations(db: Session, scope, person_id: int) -> dict:
     """档案「观察/谈话」类摘录：N01 域隔离（只读本域）+ 排除系统辅助行。"""
     from app.api.students_mgmt import _human_notes_filter
 
-    rows = (
-        db.query(WsStudentNote)
-        .filter(
-            WsStudentNote.data_domain == scope.data_domain,
-            WsStudentNote.person_id == person_id,
-            WsStudentNote.category.in_(OBSERVATION_CATEGORIES),
-            _human_notes_filter(),
-        )
-        .order_by(WsStudentNote.date.desc(), WsStudentNote.id.desc())
-        .all()
+    query = db.query(WsStudentNote).filter(
+        WsStudentNote.data_domain == scope.data_domain,
+        WsStudentNote.person_id == person_id,
+        WsStudentNote.category.in_(OBSERVATION_CATEGORIES),
+        _human_notes_filter(),
     )
+    if scope.mode == "teaching" and scope.subject:
+        query = query.filter(or_(
+            WsStudentNote.subject_scope.is_(None),
+            WsStudentNote.subject_scope == "",
+            WsStudentNote.subject_scope == scope.subject,
+        ))
+    rows = query.order_by(WsStudentNote.date.desc(), WsStudentNote.id.desc()).all()
     items = [
         {
             "id": note.id,

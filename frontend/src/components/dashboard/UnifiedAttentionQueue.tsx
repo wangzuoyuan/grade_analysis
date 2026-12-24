@@ -1,5 +1,6 @@
 'use client'
 
+import { studentProfileHref } from '@/lib/student-profile'
 import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
@@ -90,20 +91,6 @@ const OUTCOME_OPTIONS: Array<{ value: TargetOutcomeStatus | ''; label: string }>
   { value: 'worsened', label: '仍有退步' },
   { value: 'pending', label: '继续观察' },
 ]
-
-function studentLink(mode: WorkspaceMode, personId: number, scopeQ: NoteScopeQuery): string {
-  if (mode === 'teaching') {
-    return `/student/${encodeURIComponent(String(personId))}?ws=teaching`
-  }
-  const params = new URLSearchParams({ person_id: String(personId) })
-  if (typeof scopeQ.academic_year_id === 'number') {
-    params.set('academic_year_id', String(scopeQ.academic_year_id))
-  }
-  if (typeof scopeQ.class_id === 'number') {
-    params.set('class_id', String(scopeQ.class_id))
-  }
-  return `/homeroom/profile?${params.toString()}`
-}
 
 function reviewPageHref(mode: WorkspaceMode, scopeQ: NoteScopeQuery): string {
   const params = new URLSearchParams()
@@ -706,7 +693,7 @@ export function UnifiedAttentionQueue({
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <Link
-                              href={studentLink(mode, item.person_id, stableScope)}
+                              href={studentProfileHref(mode, item.person_id, stableScope, queue?.anchor_exam?.exam_key)}
                               className="text-sm font-semibold text-slate-900 hover:text-brand-600 hover:underline"
                             >
                               {item.name ?? `学生 ${item.person_id}`}

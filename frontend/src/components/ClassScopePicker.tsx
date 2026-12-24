@@ -45,7 +45,7 @@ export function ClassScopePicker({ grade, className, compact }: Props) {
 
   return (
     <Select value={inList ? value : undefined} onValueChange={(v) => setCurrent(v === 'all' ? 'all' : Number(v))}>
-      <SelectTrigger className={cn(compact ? 'h-8 w-[150px] text-xs' : 'h-9 w-[170px] text-sm', className)}>
+      <SelectTrigger aria-label="教学班范围" className={cn(compact ? 'h-8 w-[150px] text-xs' : 'h-9 w-[170px] text-sm', className)}>
         <SelectValue placeholder={grade != null ? `${formatGradeLabel(grade)}·全部` : '班级范围'} />
       </SelectTrigger>
       <SelectContent>

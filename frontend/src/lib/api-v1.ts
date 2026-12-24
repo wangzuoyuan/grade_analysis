@@ -2110,11 +2110,13 @@ export function getStudentReport(
   personId: PersonId,
   academicYearId?: number,
   termId?: number,
+  classId?: number,
 ): Promise<StudentReportResponse> {
   return request<StudentReportResponse>(
     withQuery(`${API_V1_BASE}/homeroom/students/${encodeURIComponent(String(personId))}/report`, {
       academic_year_id: academicYearId,
       term_id: termId,
+      class_id: classId,
     }),
   )
 }
@@ -3822,4 +3824,48 @@ export function fetchGoalLineHistory(mode: WorkspaceMode, lineId: number, q: Goa
 /** POST /{mode}/diagnosis/goals/{personId}/follow-ups：把名单中的学生转为跟进。 */
 export function createGoalFollowUp(mode: WorkspaceMode, personId: number, q: GoalScopeQuery, body: { lineage_key: string; evidence_key: string; measures: string; review_date: string }): Promise<{ id: number; status: string; lineage_key: string }> {
   return request(withQuery(`/api/v1/${mode}/diagnosis/goals/${personId}/follow-ups`, { ...q }), { method: 'POST', body: JSON.stringify(body) })
+}
+
+export interface ParentStudentReport {
+  audience: 'parent'
+  name: string | null
+  as_of: string
+  exams: Array<{
+    date: string | null
+    subjects: Array<{ subject: string; score: number | null; grade_score: number | null; recorded: boolean }>
+  }>
+  homework: { days: number; recorded_batches: number; missing_batches: number }
+  suggestions: string[]
+}
+
+export function fetchParentStudentReport(
+  mode: WorkspaceMode, personId: number, scope: NoteScopeQuery, signal: AbortSignal,
+): Promise<ParentStudentReport> {
+  return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/parent-report`, {
+    ...scope, person_id: personId,
+  }), { signal, cache: 'no-store' })
+}
+
+export interface StudentProfileAttention {
+  anchor_exam: AttentionQueueResponse['anchor_exam']
+  sources: AttentionQueueSource[]
+  follow_up_summary: AttentionQueueItem['follow_up_summary'] | null
+  next_step: string | null
+  last_measure: { text: string; date: string } | null
+}
+
+export function fetchStudentProfileAttention(
+  mode: WorkspaceMode, personId: number, scope: NoteScopeQuery, signal: AbortSignal, examKey?: string,
+): Promise<StudentProfileAttention> {
+  return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/profile-attention`, {
+    ...scope, person_id: personId, exam_key: examKey,
+  }), { signal, cache: 'no-store' })
+}
+
+export function fetchTeacherStudentReport<T>(
+  mode: WorkspaceMode, personId: number, scope: NoteScopeQuery, examKey: string | null, signal: AbortSignal,
+): Promise<T> {
+  return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/report`, {
+    ...scope, person_id: personId, exam_name: examKey ?? undefined,
+  }), { signal, cache: 'no-store' })
 }

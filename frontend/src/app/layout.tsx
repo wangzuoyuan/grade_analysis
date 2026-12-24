@@ -1,9 +1,7 @@
 import type { Metadata, Viewport } from 'next'
 import './globals.css'
-import { ChatDrawer } from '../components'
 import AuthGate from '@/components/AuthGate'
 import { Shell } from '@/components/layout/Shell'
-import { ClassScopeProvider } from '@/lib/class-scope'
 import { WorkspaceProvider } from '@/lib/workspace'
 
 export const metadata: Metadata = {
@@ -24,10 +22,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className="bg-slate-50">
         <AuthGate>
           <WorkspaceProvider>
-            <ClassScopeProvider>
-              <Shell>{children}</Shell>
-              <ChatDrawer />
-            </ClassScopeProvider>
+            <Shell>{children}</Shell>
           </WorkspaceProvider>
         </AuthGate>
       </body>

@@ -26,6 +26,7 @@ import {
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import { ApiV1Error, fetchClasses, fetchScope, fetchSharedConfig, type ScopeQuery, type ScopeState, type WorkspaceMode } from './api-v1'
+import { isStudentReportPath } from './student-profile'
 import { hasAnyLinkDraft } from './link-draft'
 
 const STORAGE_PREFIX = 'workspace-scope:'
@@ -140,6 +141,7 @@ function WorkspaceProviderInner({ children }: { children: ReactNode }) {
   const searchParams = useSearchParams()
   const wsMode = modeFromSearch(searchParams.get('ws'))
   const pathMode = modeFromPathname(pathname)
+  const reportPage = isStudentReportPath(pathname)
 
   // 非工作台路由（/exam、/homework 等旧教学页面）沿用最近一次的工作台模式，默认教学
   const [lastMode, setLastMode] = useState<WorkspaceMode>('teaching')
@@ -272,7 +274,7 @@ function WorkspaceProviderInner({ children }: { children: ReactNode }) {
   // class_id，后端不回退默认班；解析结果不写回筛选记忆，避免与 setFilter
   // 的世代递增形成循环（用户显式选择后才持久化）。
   useEffect(() => {
-    if (!ready || pathMode == null) return
+    if (!ready || pathMode == null || reportPage) return
     const gen = generationRef.current
     let cancelled = false
     const stale = () => cancelled || gen !== generationRef.current
@@ -323,7 +325,7 @@ function WorkspaceProviderInner({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true
     }
-  }, [ready, pathMode, mode, filter, refreshNonce])
+  }, [ready, pathMode, mode, filter, refreshNonce, reportPage])
 
   const value = useMemo<WorkspaceContextValue>(
     () => ({

@@ -841,9 +841,9 @@ export function DiagnosisCard({
 /* 班主任首页事实分布卡                                                */
 /* ------------------------------------------------------------------ */
 
-/** A5 下钻/优先关注共用的学生事实版报告页链接（班主任域，带 /report 后缀）。 */
-function homeroomStudentReportHref(personId: number): string {
-  return `/homeroom/students/${personId}/report`
+/** A5 下钻与优先关注共用的班主任学生档案入口。 */
+function homeroomStudentProfileHref(personId: number): string {
+  return `/homeroom/students/${personId}`
 }
 
 function OverviewCardSkeleton() {
@@ -1052,7 +1052,7 @@ export function HomeroomDiagnosisOverviewCard() {
                           {members.map((pid) => (
                             <li key={pid}>
                               <Link
-                                href={homeroomStudentReportHref(pid)}
+                                href={homeroomStudentProfileHref(pid)}
                                 className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 hover:text-slate-900"
                               >
                                 {rosterStudentName(rosterNames, pid)}
@@ -1086,7 +1086,7 @@ export function HomeroomDiagnosisOverviewCard() {
                       className="flex flex-wrap items-baseline gap-x-2 rounded-lg bg-amber-50 px-3 py-2 text-xs"
                     >
                       <Link
-                        href={homeroomStudentReportHref(item.person_id)}
+                        href={homeroomStudentProfileHref(item.person_id)}
                         className="font-medium text-amber-900 underline-offset-2 hover:underline"
                       >
                         {rosterStudentName(rosterNames, item.person_id)}

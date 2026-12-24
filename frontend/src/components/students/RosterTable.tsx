@@ -433,11 +433,11 @@ export function RosterTable() {
                                     size="sm"
                                     className="h-7 px-2 text-xs"
                                     asChild
-                                    aria-label={`打印学生画像 ${s.name ?? ''}`}
+                                    aria-label={`报告与打印 ${s.name ?? ''}`}
                                   >
                                     <Link href={`/homeroom/students/${encodeURIComponent(key)}/report`}>
                                       <Printer className="h-3.5 w-3.5" aria-hidden="true" />
-                                      打印
+                                      报告
                                     </Link>
                                   </Button>
                                 </>

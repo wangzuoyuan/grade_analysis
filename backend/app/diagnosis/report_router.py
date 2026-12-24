@@ -16,16 +16,19 @@
 - 教师对建议的编辑只存在于前端本地（不入库），本路由无任何写入端点。
 """
 
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
 from app.api import current_teacher_id, domain_endpoint
 from app.api._queries import build_teaching_params, check_admin_class_exists
+from app.api.students_mgmt import _homeroom_ctx, _teaching_ctx
 from app.core.context import resolve_workspace_context
 from app.db.models import get_db
-from app.diagnosis.report import student_report
+from app.diagnosis.action import attention_queue
+from app.diagnosis.interventions import query_follow_ups
+from app.diagnosis.report import ParentReport, parent_report, require_report_member, student_report
 
 router = APIRouter(tags=["diagnosis-report"])
 
@@ -71,3 +74,79 @@ def teaching_diagnosis_report(
     )
     ctx = resolve_workspace_context(db, teacher_id, "teaching", params)
     return student_report(db, ctx, person_id, ctx.academic_year_id, exam_name)
+
+
+def _profile_report_context(
+    db: Session, mode: Literal["homeroom", "teaching"], academic_year_id: int | None,
+    term_id: int | None, class_id: int | None, teaching_class_id: int | None,
+    subject: str | None,
+):
+    if mode == "homeroom":
+        if class_id is not None:
+            check_admin_class_exists(db, class_id)
+        return _homeroom_ctx(db, academic_year_id, class_id, term_id)
+    return _teaching_ctx(db, academic_year_id, teaching_class_id, term_id, subject)
+
+
+@router.get("/{mode}/diagnosis/parent-report", response_model=ParentReport)
+@domain_endpoint
+def student_parent_report(
+    response: Response,
+    mode: Literal["homeroom", "teaching"],
+    person_id: int,
+    academic_year_id: int | None = None,
+    term_id: int | None = None,
+    class_id: int | None = None,
+    teaching_class_id: int | None = None,
+    subject: str | None = None,
+    db: Session = Depends(get_db),
+) -> ParentReport:
+    """沿用工作台权限的家长预览，只返回服务端允许公开的个人字段。"""
+    ctx = _profile_report_context(
+        db, mode, academic_year_id, term_id, class_id, teaching_class_id, subject
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return parent_report(db, ctx, person_id)
+
+
+@router.get("/{mode}/diagnosis/profile-attention")
+@domain_endpoint
+def student_profile_attention(
+    response: Response,
+    mode: Literal["homeroom", "teaching"],
+    person_id: int,
+    academic_year_id: int | None = None,
+    term_id: int | None = None,
+    class_id: int | None = None,
+    teaching_class_id: int | None = None,
+    subject: str | None = None,
+    exam_key: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """复用 B3 队列依据和复查口径，档案只取所选学生一行。"""
+    ctx = _profile_report_context(
+        db, mode, academic_year_id, term_id, class_id, teaching_class_id, subject
+    )
+    require_report_member(ctx, person_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    follow_ups = query_follow_ups(db, ctx)
+    queue = attention_queue(
+        db, ctx, ctx.academic_year_id, exam_key=exam_key, _unified_follow_ups=follow_ups
+    )
+    item = next((row for row in queue["items"] if row["person_id"] == person_id), None)
+    latest = max(
+        (row for row in follow_ups["records"]
+         if row["person_id"] == person_id and (row["measures"] or row["follow_up"])),
+        key=lambda row: (row["start_date"], row["id"]),
+        default=None,
+    )
+    return {
+        "anchor_exam": queue["anchor_exam"],
+        "sources": item["sources"] if item else [],
+        "follow_up_summary": item["follow_up_summary"] if item else None,
+        "next_step": item["next_step"] if item else None,
+        "last_measure": (
+            {"text": latest["measures"] or latest["follow_up"], "date": latest["start_date"]}
+            if latest else None
+        ),
+    }
