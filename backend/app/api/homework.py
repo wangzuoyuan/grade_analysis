@@ -9,8 +9,11 @@
 - §5 学期管理（ws_homework_semester）
 
 核心语义（契约 §0，违反即返工）：
-- subject（学科）与 homework_type（作业种类）分列；同日同科同种类多份
-  作业 = 多个 assignment（不同 batch_token），绝不合并。
+- #14（2026-12-24）起作业按**内容**录入（content，可空长文本）：同日同科
+  多份作业 = 多个 assignment（不同 batch_token，用批次 ID 区别），绝不合并；
+  作业种类（homework_type）废弃——请求里作 content 的兼容别名，历史批次的
+  旧分类仅在缺 content 时作历史说明（_effective_content 统一读取口径），
+  面向教师的种类选择、自动分类与按种类筛选统计一律取消。
 - 应交分母 = assignment.expected_members_json 确认时快照，不是当天人数；
   快照为空 → rate 为 null 且 rate_unavailable=true，绝不推断其余全交。
 - 采用例外登记：应交名单中没有缺交/请假记录的人默认已交；旧 unknown
@@ -155,6 +158,22 @@ def _non_empty(value: Optional[str], name: str) -> str:
             f"{name} must be a non-empty string", details={"param": name}
         )
     return text
+
+
+def _effective_content(a) -> str:
+    """批次内容统一读取口径（#14，2026-12-24）：新 content 字段优先；
+    缺 content 的历史批次回退旧 homework_type 列——旧分类仅在缺少内容时
+    作历史说明。返回 strip 后文本（可为空串 = 无内容批次）。响应里
+    homework_type 字段恒取本值（兼容旧客户端），筛选参数同样按它匹配。"""
+    return ((getattr(a, "content", None) or "") or (a.homework_type or "")).strip()
+
+
+def _content_of_request(req_content: Optional[str], legacy_type: Optional[str]) -> Optional[str]:
+    """请求内容解析：content 优先，homework_type 为废弃别名；都缺/全空白
+    → None（无内容批次合法，班主任侧常只登记收交）。"""
+    text = (req_content if req_content is not None else legacy_type) or ""
+    text = text.strip()
+    return text or None
 
 
 def _parse_expected_ids(raw: str) -> List[int]:
@@ -350,22 +369,25 @@ LineKey = Tuple[str, int, Optional[str]]
 def _day_conflict_pair(
     rows: Dict[Tuple[str, str], List[str]],
 ) -> Tuple[bool, bool]:
-    """一天内按（域, 作业种类）分组的状态表 → (是否有跨域冲突对,
+    """一天内按（域, 批次内容）分组的状态表 → (是否有跨域冲突对,
     是否有未被冲突对解释的真实缺交)。
 
-    2026-10-25 配对口径（同日两份作业的真实案例（匿名））：只有**同作业种类**跨域一侧 missing、
-    另一侧 submitted 才是两本账打架（同一份作业两边记岔了）；种类只在一侧
-    存在 = 同日两份不同作业，其缺交是真实缺交。_day_merged_statuses 与
-    _legacy_homeroom_streak 共用，单一实现。"""
+    #14（2026-12-24）起配对键 = **批次内容**（_effective_content，缺内容
+    与旧种类批次各自归一）：只有**同内容**跨域一侧 missing、另一侧
+    submitted 才是两本账打架（同一份作业两边记岔了）；内容不同 = 同日
+    两份不同作业，其缺交是真实缺交（原按作业种类配对，种类字段废弃后
+    语义平移到内容）。两侧都无内容也视为同一份作业候选（与 v1.2 域级
+    配对口径一致，冲突日仅提示人工核实、缺交不进计数）。_day_merged_statuses
+    与 _legacy_homeroom_streak 共用，单一实现。"""
     has_pair = False
     has_unexplained = False
-    for (domain, hw_type), sts in rows.items():
+    for (domain, content_key), sts in rows.items():
         if "missing" not in sts:
             continue
         counterpart = any(
             "submitted" in other_sts
-            for (other_domain, other_type), other_sts in rows.items()
-            if other_domain != domain and other_type == hw_type
+            for (other_domain, other_content), other_sts in rows.items()
+            if other_domain != domain and other_content == content_key
         )
         if counterpart:
             has_pair = True
@@ -381,8 +403,8 @@ def _day_merged_statuses(
     """把某条连缺线内该生的逐行状态按 assigned_date 合并成天状态序列
     （喂给 _streaks_of；跳过的天不出现 = 既不累加也不打断）。
 
-    rows_by_date 按（域, 作业种类）分组：{date: {(data_domain, homework_type):
-    [状态]}}，供跨域冲突判定——同种类一侧 missing + 另一侧 submitted → 全部
+    rows_by_date 按（域, 批次内容）分组：{date: {(data_domain, content_key):
+    [状态]}}，供跨域冲突判定——同内容一侧 missing + 另一侧 submitted → 全部
     缺交都被冲突对解释时该天记已交并列入 conflict_days；仍有未被解释的缺交
     （同日另一份作业真缺）→ 该天记 missing、不列冲突日。"""
     statuses: List[str] = []
@@ -396,9 +418,9 @@ def _day_merged_statuses(
             continue
         flat = [status for sts in rows.values() for status in sts]
         if "missing" in flat:
-            # 2026-10-25 起（域, 种类）配对：全部缺交都被同种类跨域已交解释
-            # → 两本账打架，按已交处理交给人工核实；仍有未被解释的缺交
-            # （同日另一份作业真缺）→ 按缺交如实计数
+            # 2026-10-25 起（域, 内容）配对（#14 前按种类）：全部缺交都被同
+            # 内容跨域已交解释 → 两本账打架，按已交处理交给人工核实；仍有
+            # 未被解释的缺交（同日另一份作业真缺）→ 按缺交如实计数
             has_pair, has_unexplained = _day_conflict_pair(rows)
             if has_unexplained:
                 statuses.append("missing")
@@ -421,7 +443,7 @@ def _streak_line_of(
     rows_by_date: Dict[date, Dict[Tuple[str, str], List[str]]] = {}
     for a, s in line_events:
         rows_by_date.setdefault(a.assigned_date, {}).setdefault(
-            (a.data_domain, (a.homework_type or "").strip()), []
+            (a.data_domain, _effective_content(a)), []
         ).append(_streak_status(s))
     day_is_legacy: Dict[date, List[bool]] = {}
     for a in line_axis:
@@ -446,7 +468,7 @@ def _legacy_homeroom_streak(
     own_by_date: Dict[date, Dict[Tuple[str, str], List[str]]] = {}
     for a, s in line_events:
         own_by_date.setdefault(a.assigned_date, {}).setdefault(
-            (a.data_domain, (a.homework_type or "").strip()), []
+            (a.data_domain, _effective_content(a)), []
         ).append(_streak_status(s))
     rows_by_date: Dict[date, List[HomeworkAssignment]] = {}
     for a in line_axis:
@@ -661,28 +683,19 @@ def _homework_share_links(db: Session, ctx: WorkspaceContext) -> List[HomeroomTe
     return links
 
 
-def _cross_side_same_day_batches(
+def _cross_side_batches_same_day(
     db: Session,
     ctx: WorkspaceContext,
     subject: str,
     assigned_date: date,
-    homework_type: str,
 ) -> List[Tuple[str, str, HomeworkAssignment]]:
-    """关联对侧班同日同学科**同作业种类**的 active 批次
-    → [(对侧班标签, 侧名, 批次)]。
+    """关联对侧班同日同学科的全部 active 批次 → [(对侧班标签, 侧名, 批次)]。
 
-    2026-10-24 两域单账本口径的录入阻断依据：同一学科当天已在
-    对侧（班主任行政班 / 教学走班）登过记，本侧再录就会形成两本账
-    （连缺分线各算、缺交互相投影）。2026-10-25 收紧（用户拍板：同日两份
-    作业的真实案例匿名化）：只有**同作业种类**才算同一份作业记重——同日
-    同学科不同种类
-    （如班主任侧《日常作业》+ 教学侧《周末卷订正》）是两份不同作业，
-    本来就该各记各的，放行不阻断。只按「link active + 共享作业 +
-    link.subject == 录入学科 + 对侧班 + 同日 + 同种类 + active」判定
-    存在性，不做 _event_time_mapping 逐批次门——录入阻断要的是「对侧已记
-    这笔作业」这一事实，与成员交集时点无关。种类比较取 strip 后精确相等。"""
+    2026-10-24 两域单账本口径的事实查询（#14 起阻断与提示都基于内容比较，
+    本函数只负责按「link active + 共享作业 + link.subject == 录入学科 +
+    对侧班 + 同日 + active」收集，不做 _event_time_mapping 逐批次门——
+    录入判定要的是「对侧已记这笔作业」这一事实，与成员交集时点无关）。"""
     other_domain = "teaching" if ctx.mode == "homeroom" else "homeroom"
-    wanted_type = (homework_type or "").strip()
     hits: List[Tuple[str, str, HomeworkAssignment]] = []
     for link in _homework_share_links(db, ctx):
         if link.subject != subject:
@@ -715,10 +728,71 @@ def _cross_side_same_day_batches(
             )
             .all()
         )
-        for a in rows:
-            if (a.homework_type or "").strip() == wanted_type:
-                hits.append((other_label, side, a))
+        hits.extend((other_label, side, a) for a in rows)
     return hits
+
+
+def _same_content_batches(
+    all_hits: Sequence[Tuple[str, str, HomeworkAssignment]],
+    content: Optional[str],
+) -> List[Tuple[str, str, HomeworkAssignment]]:
+    """从同日同学科批次里筛出**同内容**的（#14 起的"同一份作业"判定，
+    原按作业种类比较，种类字段废弃后语义平移到 _effective_content：strip
+    后精确相等，两侧都无内容也视为同一份候选）。"""
+    wanted = (content or "").strip()
+    return [
+        (label, side, a) for label, side, a in all_hits
+        if _effective_content(a) == wanted
+    ]
+
+
+def _cross_side_same_day_batches(
+    db: Session,
+    ctx: WorkspaceContext,
+    subject: str,
+    assigned_date: date,
+    content: Optional[str],
+) -> List[Tuple[str, str, HomeworkAssignment]]:
+    """关联对侧班同日同学科**同内容**的 active 批次
+    → [(对侧班标签, 侧名, 批次)]（录入阻断依据）。
+
+    2026-10-24 两域单账本口径的录入阻断依据：同一学科当天已在对侧
+    （班主任行政班 / 教学走班）登过**同一份作业**，本侧再录就会形成两本账
+    （连缺分线各算、缺交互相投影）。原以作业种类为"同一份作业"的判定键，
+    #14（2026-12-24）种类废弃后改按**批次内容**（_effective_content，
+    兼容历史种类值）——同内容 → 阻断；内容不同（含一侧无内容）= 两份不同
+    作业，放行（preview 另给 warnings 提示人工判断）。"""
+    return _same_content_batches(
+        _cross_side_batches_same_day(db, ctx, subject, assigned_date), content
+    )
+
+
+def _cross_side_same_day_notice(
+    db: Session,
+    ctx: WorkspaceContext,
+    subject: str,
+    assigned_date: date,
+    content: Optional[str],
+) -> Optional[str]:
+    """对侧同日同学科存在**内容不同**的批次 → preview warnings 提示文案
+    （不阻断：内容不同视为两份不同作业；是否同一份作业由教师自行判断，
+    到对侧批次编辑登记）。同内容批次由 _reject_cross_side_conflict 阻断，
+    不进入本提示。"""
+    all_hits = _cross_side_batches_same_day(db, ctx, subject, assigned_date)
+    same = _same_content_batches(all_hits, content)
+    others = [hit for hit in all_hits if hit not in same]
+    if not others:
+        return None
+    _, side, first = others[0]
+    names = "、".join(
+        f"《{_effective_content(a) or '无内容'}》" for _l, _s, a in others[:3]
+    )
+    suffix = "等" if len(others) > 3 else ""
+    return (
+        f"{side}关联班级当天同学科已有 {len(others)} 个不同内容的批次 {names}{suffix}："
+        "若与本次是同一份作业，请直接到对侧批次编辑登记（两侧共享同一批学生记录）；"
+        "确为新的一份作业可继续确认"
+    )
 
 
 def _reject_cross_side_conflict(
@@ -726,26 +800,29 @@ def _reject_cross_side_conflict(
     ctx: WorkspaceContext,
     subject: str,
     assigned_date: date,
-    homework_type: str,
+    content: Optional[str],
 ) -> None:
-    """录入阻断（2026-10-24 拍板、2026-10-25 收窄到同种类）：对侧同日同学科
-    **同作业种类**已有 active 批次 → 422；不同种类 = 两份不同作业，放行。
+    """录入阻断（2026-10-24 拍板；#14 起判定键从作业种类平移到批次内容）：
+    对侧同日同学科**同内容**已有 active 批次 → 422（同一份作业，应到对侧
+    编辑登记）；内容不同 = 两份不同作业，放行（warnings 另提示）。
 
     preview 被拒拿不到 token，confirm 自然无法提交；confirm 侧在漂移
     校验后再查一次，关掉「preview 后对侧才录」的 TTL 竞态。改既有批次
     （补例外/修订）不走本门。"""
     hits = _cross_side_same_day_batches(
-        db, ctx, subject, assigned_date, homework_type
+        db, ctx, subject, assigned_date, content
     )
     if not hits:
         return
     other_label, side, first = hits[0]
-    names = "、".join(f"《{a.homework_type}》" for _l, _s, a in hits[:3])
+    names = "、".join(
+        f"《{_effective_content(a) or '无内容'}》" for _l, _s, a in hits[:3]
+    )
     suffix = "等" if len(hits) > 3 else ""
     raise InvalidScopeParam(
-        f"{side}关联班级 {other_label} 当天已录同学科同种类批次 {names}{suffix}，"
+        f"{side}关联班级 {other_label} 当天已录同学科同内容批次 {names}{suffix}，"
         "应为同一份作业，请直接到对侧批次编辑登记（两侧共享同一批学生记录）；"
-        "如当天确有两份不同作业，请使用不同的作业种类区分后重录",
+        "如当天确有两份不同作业，请修改作业内容后重录",
         details={
             "param": "assigned_date",
             "conflict_subject": subject,
@@ -753,7 +830,8 @@ def _reject_cross_side_conflict(
             "conflict_batches": [
                 {
                     "assignment_id": a.id,
-                    "homework_type": a.homework_type,
+                    "homework_type": _effective_content(a),
+                    "content": a.content,
                     "assigned_date": a.assigned_date.isoformat(),
                     "side": s,
                     "class_label": l,
@@ -1348,7 +1426,14 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
             "mode must be 'homeroom' or 'teaching'", details={"param": "mode"}
         )
     subject = _non_empty(req.subject, "subject")
-    homework_type = _non_empty(req.homework_type, "homework_type")
+    # #14（2026-12-24）：content 为正式字段，homework_type 废弃为兼容别名；
+    # 都缺 → 无内容批次（合法，如班主任侧只登记收交）
+    content = _content_of_request(req.content, req.homework_type)
+    source = (req.source or "").strip() or "teacher"
+    if len(source) > 32:
+        raise InvalidScopeParam(
+            "source must be at most 32 characters", details={"param": "source"}
+        )
     assigned_date = _parse_date(req.assigned_date, "assigned_date", required=True)
     due_date = _parse_date(req.due_date, "due_date")
     spec = req.input
@@ -1375,10 +1460,10 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         ctx = resolve_workspace_context(db, teacher_id, "teaching", teach_params)
         roster = q.teaching_roster(db, [target_class], ctx.as_of)
 
-    # 2026-10-24 两域单账本：对侧关联班同日同学科**同种类**已有批次 → 422
-    # 阻断（2026-10-25 收窄，不同种类=两份作业放行），先于解析与快照写入
-    # （fail fast；改既有批次不走本门）。
-    _reject_cross_side_conflict(db, ctx, subject, assigned_date, homework_type)
+    # 2026-10-24 两域单账本：对侧关联班同日同学科**同内容**已有批次 → 422
+    # 阻断（#14 起判定键从作业种类平移到内容；不同内容=两份作业放行），
+    # 先于解析与快照写入（fail fast；改既有批次不走本门）。
+    _reject_cross_side_conflict(db, ctx, subject, assigned_date, content)
 
     # 三模式解析（先解析全批次再应用例外，行顺序不影响结果）
     resolved: List[Tuple[int, str, Optional[str]]] = []
@@ -1443,7 +1528,6 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
             HomeworkAssignment.class_ref_id == target_class,
             HomeworkAssignment.academic_year_id == ctx.academic_year_id,
             HomeworkAssignment.subject == subject,
-            HomeworkAssignment.homework_type == homework_type,
             HomeworkAssignment.assigned_date == assigned_date,
             HomeworkAssignment.status == "active",
         )
@@ -1452,9 +1536,13 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
     warnings: List[str] = []
     if existing:
         warnings.append(
-            f"同日同科同种类已有 {len(existing)} 个 active 批次：可编辑既有批次，"
-            "确认后将新建独立批次（同日多份作业不自动叠加）"
+            f"同日同科已有 {len(existing)} 个 active 批次（{'、'.join((_effective_content(a) or '无内容') for a in existing[:3])}）："
+            "可编辑既有批次，确认后将新建独立批次（同日多份作业靠批次 ID 区别，不自动叠加）"
         )
+    # 对侧同日同学科存在不同内容批次 → 提示教师自行判断（同内容已被上方阻断）
+    cross_notice = _cross_side_same_day_notice(db, ctx, subject, assigned_date, content)
+    if cross_notice:
+        warnings.append(cross_notice)
     if due_date is not None and due_date < assigned_date:
         warnings.append("due_date 早于 assigned_date，请核对")
 
@@ -1498,7 +1586,9 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         "academic_year_id": ctx.academic_year_id,
         "class_ref_id": target_class,
         "subject": subject,
-        "homework_type": homework_type,
+        # #14 起 snapshot 只存 content（homework_type 请求字段已并入其中）
+        "content": content,
+        "source": source,
         "assigned_date": assigned_date.isoformat(),
         "due_date": due_date.isoformat() if due_date else None,
         "expected_member_ids": expected_ids,
@@ -1527,7 +1617,9 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         expires_at=expires_at.isoformat(),
         assignment=HomeworkPreviewAssignment(
             subject=subject,
-            homework_type=homework_type,
+            # homework_type 兼容保留：值 = content（新批次）
+            homework_type=content or "",
+            content=content,
             assigned_date=assigned_date.isoformat(),
             due_date=due_date.isoformat() if due_date else None,
             expected_members=[
@@ -1671,15 +1763,15 @@ def homework_confirm(req: HomeworkConfirmRequest, db: Session = Depends(get_db))
             "preview scope changed", details={"drift": drift}
         )
 
-    # 2026-10-24 两域单账本：preview 之后对侧才录了同日同学科同种类批次 →
+    # 2026-10-24 两域单账本：preview 之后对侧才录了同日同学科同内容批次 →
     # 拒绝（关掉 preview TTL 竞态，零写入；口径同 _reject_cross_side_conflict，
-    # 2026-10-25 起不同种类放行）。
+    # #14 起判定键从作业种类平移到内容，不同内容放行）。
     _reject_cross_side_conflict(
         db,
         ctx,
         snapshot["subject"],
         date.fromisoformat(snapshot["assigned_date"]),
-        snapshot["homework_type"],
+        snapshot.get("content"),
     )
 
     # 单事务写入（任一步失败全量回滚，batch 保持 pending 可重试）
@@ -1689,7 +1781,12 @@ def homework_confirm(req: HomeworkConfirmRequest, db: Session = Depends(get_db))
             class_ref_id=snapshot["class_ref_id"],
             academic_year_id=snapshot["academic_year_id"],
             subject=snapshot["subject"],
-            homework_type=snapshot["homework_type"],
+            # #14 起 content 承载作业内容；homework_type 停止新写入（历史
+            # 批次旧分类保留原值，缺 content 时作历史说明）。snapshot 兜底
+            # 读旧键：升级窗口内 pending 的旧版预览 token 确认时内容不丢
+            homework_type=None,
+            content=snapshot.get("content") or snapshot.get("homework_type"),
+            source=snapshot.get("source") or "teacher",
             assigned_date=date.fromisoformat(snapshot["assigned_date"]),
             due_date=(
                 date.fromisoformat(snapshot["due_date"])
@@ -1799,7 +1896,9 @@ def homework_assignment_detail(
         data_domain=a.data_domain,
         academic_year_id=a.academic_year_id,
         subject=a.subject,
-        homework_type=a.homework_type,
+        # homework_type 兼容保留：值 = content 或旧种类（历史说明）
+        homework_type=_effective_content(a),
+        content=a.content,
         assigned_date=a.assigned_date.isoformat(),
         due_date=a.due_date.isoformat() if a.due_date else None,
         revision=a.revision,
@@ -1868,7 +1967,12 @@ def homework_assignment_patch(
         if req.assigned_date is not None
         else None
     )
-    has_type = req.homework_type is not None
+    # #14 起批次内容字段 = content；homework_type 为废弃别名（旧客户端）。
+    # 两者任一在场即修改内容；显式空串 = 清除内容（无内容批次合法）
+    has_type = req.content is not None or req.homework_type is not None
+    new_content = (
+        (req.content if req.content is not None else req.homework_type) or ""
+    ).strip() or None
     has_subject = req.subject is not None
     has_rows = req.rows is not None
     if (
@@ -1879,7 +1983,7 @@ def homework_assignment_patch(
         and not has_subject
     ):
         raise InvalidScopeParam(
-            "nothing to update: provide rows, due_date, assigned_date, homework_type, and/or subject",
+            "nothing to update: provide rows, due_date, assigned_date, content, and/or subject",
             details={"param": "rows"},
         )
 
@@ -1947,12 +2051,9 @@ def homework_assignment_patch(
     if assigned_date is not None:
         a.assigned_date = assigned_date
     if has_type:
-        new_type = (req.homework_type or "").strip()
-        if not new_type:
-            raise InvalidScopeParam(
-                "homework_type cannot be empty", details={"param": "homework_type"}
-            )
-        a.homework_type = new_type
+        # #14 起写 content（可清空为无内容批次）；homework_type 列不再回写，
+        # 历史种类值原样保留（读取口径 _effective_content 自动切换到 content）
+        a.content = new_content
     if has_subject:
         new_sub = (req.subject or "").strip()
         if not new_sub:
@@ -2110,7 +2211,9 @@ def _list_item_of(
         assignment_id=a.id,
         data_domain=a.data_domain,
         subject=a.subject,
-        homework_type=a.homework_type,
+        # homework_type 兼容保留：值 = content 或旧种类（历史说明）
+        homework_type=_effective_content(a),
+        content=a.content,
         assigned_date=a.assigned_date.isoformat(),
         due_date=a.due_date.isoformat() if a.due_date else None,
         revision=a.revision,
@@ -2162,13 +2265,15 @@ def homework_assignments_list(
     date_from = _parse_date(from_date, "from_date")
     date_to = _parse_date(to_date, "to_date")
     subject_f = (subject or "").strip() or None
+    # #14 起筛选参数 homework_type 按"批次内容"匹配（_effective_content：
+    # content 优先、历史种类回退），按种类筛选统计已取消
     type_f = (homework_type or "").strip() or None
 
     entries = []
     for a, mapping in _visible_assignments(db, ctx, active_only=True):
         if subject_f is not None and a.subject != subject_f:
             continue
-        if type_f is not None and a.homework_type != type_f:
+        if type_f is not None and _effective_content(a) != type_f:
             continue
         if date_from is not None and a.assigned_date < date_from:
             continue
@@ -2245,7 +2350,7 @@ def homework_dashboard(
             continue
         if subject_f is not None and a.subject != subject_f:
             continue
-        if type_f is not None and a.homework_type != type_f:
+        if type_f is not None and _effective_content(a) != type_f:
             continue
         visible.append((a, mapping))
     day_flags = _day_exception_flags(db, ctx, [a.assigned_date for a, _m in visible])
@@ -2584,7 +2689,8 @@ def homework_student(
                 batches=[
                     HomeworkConflictBatch(
                         assignment_id=a.id,
-                        homework_type=a.homework_type,
+                        homework_type=_effective_content(a),
+                        content=a.content,
                         data_domain=a.data_domain,
                         status=_effective_status(s),
                     )
@@ -2601,7 +2707,8 @@ def homework_student(
                 assignment_id=a.id,
                 assigned_date=a.assigned_date.isoformat(),
                 subject=a.subject,
-                homework_type=a.homework_type,
+                homework_type=_effective_content(a),
+                content=a.content,
                 status=_effective_status(s),
                 evaluation=s.evaluation,
                 data_domain=a.data_domain,
@@ -2680,7 +2787,7 @@ def homework_warnings(
             continue
         if subject_f is not None and a.subject != subject_f:
             continue
-        if type_f is not None and a.homework_type != type_f:
+        if type_f is not None and _effective_content(a) != type_f:
             continue
         projected_rows = _projected_submissions(db, a, mapping)
         row_by_reader = {rid: s for s, rid in projected_rows}
@@ -2893,7 +3000,8 @@ def homework_warnings(
                 assignment_id=a.id,
                 assigned_date=a.assigned_date.isoformat(),
                 subject=a.subject,
-                homework_type=a.homework_type,
+                homework_type=_effective_content(a),
+                content=a.content,
             )
             for a, _s in sorted(
                 missing_events,
@@ -3137,14 +3245,15 @@ def _submission_rates_by_person(
     homework_type: Optional[str],
 ) -> Tuple[Dict[int, float], int]:
     """X = 每人提交率：只计该人在应交快照内、未 excused 的批次；应交快照
-    为空（分母不可用）的批次整批剔除并计数（响应 caveats 注明）。"""
+    为空（分母不可用）的批次整批剔除并计数（响应 caveats 注明）。
+    #14 起 homework_type 参数按"批次内容"匹配（_effective_content）。"""
     contrib: Dict[int, List[int]] = {}
     excluded = 0
     batch_list = []
     for a, mapping in _visible_assignments(db, ctx, active_only=True):
         if a.subject != subject:
             continue
-        if homework_type is not None and a.homework_type != homework_type:
+        if homework_type is not None and _effective_content(a) != homework_type:
             continue
         batch_list.append((a, mapping))
     day_flags = _day_exception_flags(db, ctx, [a.assigned_date for a, _m in batch_list])

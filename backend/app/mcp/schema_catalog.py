@@ -44,7 +44,7 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "teaching_class_quality": "教学平台导入的官方教学班/行政班单科质量分析指标（metrics JSON）。",
     "workspace_class_average": "导入的官方全年级班级均分表（subject_averages / total_averages JSON；选科均分 0 表示无人选考）。",
     "workspace_rank_band": "导入的官方全年级名次段人数表（bands JSON 数组 [{label, lo, hi, count}]）。",
-    "homework_assignment": "作业布置批次表（subject 与 homework_type 分列；expected_members_json 为应交成员 ID 快照，migration: 历史批次需结合布置日班级名册还原）。",
+    "homework_assignment": "作业布置批次表（作业按 content 内容录入，可空；homework_type 为废弃种类列，仅历史批次有值、缺 content 时作历史说明；expected_members_json 为应交成员 ID 快照，migration: 历史批次需结合布置日班级名册还原）。",
     "homework_submission": "逐人作业例外/评价状态表（未登记缺交/请假且在应交名单内默认视为已交）。",
     "homework_stats_exclusion": "作业统计排除标记（仅影响看板聚合，原始提交记录仍完整保留）。",
     "ws_homework_semester": "作业与学情真实使用的学期配置表（含 is_current 与起止日期）。",

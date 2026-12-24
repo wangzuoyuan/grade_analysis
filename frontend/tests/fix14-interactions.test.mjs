@@ -75,7 +75,7 @@ test('14.2 考勤批次表体条件渲染 3 个单元格，行内编辑保持可
   // 非考勤分支：完整 3 列（出勤异常/作业内容/评价）保持原状
   assert.match(
     assignment,
-    /\)\s*:\s*\([\s\S]{0,200}?<>[\s\S]{0,2200}?displayHomeworkContent\(item\.homework_type\)[\s\S]{0,900}?<\/TableCell>\s*<\/>\s*\)\}/,
+    /\)\s*:\s*\([\s\S]{0,200}?<>[\s\S]{0,2200}?displayHomeworkContent\(batchContent\(item\)\)[\s\S]{0,900}?<\/TableCell>\s*<\/>\s*\)\}/,
     '非考勤批次应保持 出勤异常/作业内容/评价 三列不变',
   )
 })

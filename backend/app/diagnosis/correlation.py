@@ -427,6 +427,7 @@ def _window_rates(
         _adjusted_submission,
         _attendance_of,
         _day_exception_flags,
+        _effective_content,
         _effective_status,
         _forgot_of,
         _parse_expected_ids,
@@ -444,7 +445,8 @@ def _window_rates(
             continue  # 窗口不含考试当日与考后批次，也不含窗口前批次
         if homework_subject is not None and a.subject != homework_subject:
             continue
-        if homework_type is not None and a.homework_type != homework_type:
+        # #14 起按"批次内容"匹配（content 优先、历史种类回退）
+        if homework_type is not None and _effective_content(a) != homework_type:
             continue
         batch_list.append((a, mapping))
     # 按天映射（2026-10-26）：当天其他批次登记的请假/出勤异常修正行口径

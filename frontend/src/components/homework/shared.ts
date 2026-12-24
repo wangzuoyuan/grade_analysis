@@ -10,12 +10,6 @@
 import type { HomeworkScopeQuery, HomeworkStatus, WorkspaceMode } from '@/lib/api-v1'
 import type { WorkspaceFilter } from '@/lib/workspace'
 
-/**
- * 班主任工作台不采集作业种类（UI 不出现该概念），但后端契约仍要求非空：
- * 录入时统一代填此值。历史迁移批次（homework_type='legacy'）在班主任侧同样不展示。
- */
-export const HOMEROOM_HOMEWORK_TYPE = '日常作业'
-
 /** 把工作台筛选映射为作业端点的作用域查询参数（'all'/缺省不传，由后端按绑定解析）。 */
 export function homeworkScopeQuery(filter: WorkspaceFilter): HomeworkScopeQuery {
   const q: HomeworkScopeQuery = {}

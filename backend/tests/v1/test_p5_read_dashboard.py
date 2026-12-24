@@ -307,34 +307,43 @@ def test_dashboard_negative_count(client, v1_seed):
 
 
 def test_patch_assignment_metadata(client, v1_seed):
-    """PATCH 支持修改批次元信息（homework_type、assigned_date 等）。"""
+    """PATCH 支持修改批次元信息（content、assigned_date 等）。
+
+    #14（2026-12-24）起内容可清空（无内容批次合法）；homework_type 请求
+    字段为废弃别名，写入 content 列。"""
     p = _preview(client, v1_seed, assigned_date="2025-09-23", homework_type="没带")
     aid = _confirm(client, p.json()["token"]).json()["assignment_id"]
     params = {"mode": "homeroom", "class_id": v1_seed.h6_id}
 
-    # 1. 尝试清空 homework_type -> 422
-    err = client.patch(
+    # 1. 清空内容 -> 200（无内容批次合法；无旧种类回退时展示为空）
+    clear = client.patch(
         f"/api/v1/homework/assignments/{aid}",
         params=params,
         json={"revision": 1, "homework_type": "   "},
     )
-    assert err.status_code == 422
+    assert clear.status_code == 200, clear.text
+    detail_cleared = client.get(
+        f"/api/v1/homework/assignments/{aid}", params=params
+    ).json()
+    assert detail_cleared["content"] is None
+    assert detail_cleared["homework_type"] == ""
 
-    # 2. 正常修改 homework_type 与 assigned_date
+    # 2. 正常修改内容与 assigned_date（旧客户端 homework_type 别名仍生效）
     ok = client.patch(
         f"/api/v1/homework/assignments/{aid}",
         params=params,
         json={
-            "revision": 1,
+            "revision": 2,
             "homework_type": "日常作业",
             "assigned_date": "2025-09-24",
         },
     )
     assert ok.status_code == 200, ok.text
-    assert ok.json()["revision"] == 2
+    assert ok.json()["revision"] == 3
 
     # 3. 读取详情验证已生效
     detail = client.get(f"/api/v1/homework/assignments/{aid}", params=params).json()
+    assert detail["content"] == "日常作业"
     assert detail["homework_type"] == "日常作业"
     assert detail["assigned_date"] == "2025-09-24"
 
