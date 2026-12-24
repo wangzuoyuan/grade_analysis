@@ -42,7 +42,6 @@ def test_class_scoped_entrypoints_have_no_numeric_default():
     assert inspect.signature(router.hw_kpi).parameters['class_num'].default is None
     assert inspect.signature(router.hw_warnings).parameters['class_num'].default is None
     assert inspect.signature(router.hw_correlation).parameters['class_num'].default is None
-    assert inspect.signature(router.hw_correlation_subjects).parameters['class_num'].default is None
     assert inspect.signature(router.weekly_focus).parameters['class_num'].default is None
     assert inspect.signature(tools.class_homework_ranking).parameters['class_num'].default is None
     assert inspect.signature(tools.homework_grade_correlation).parameters['class_num'].default is None

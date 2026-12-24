@@ -78,6 +78,7 @@ from app.api.homework_schemas import (
     HomeworkStudentStreaks,
     HomeworkSubmissionBrief,
     HomeworkSubmissionOut,
+    HomeworkWindowStats,
     HomeworkWarningStudent,
     HomeworkAuxWarningStudent,
     HomeworkWarningsResponse,
@@ -2727,6 +2728,51 @@ def homework_student(
 # ────────────────────────────── §3 预警时间轴 ──────────────────────────────
 
 
+def _window_stats_of(
+    evs: List[Tuple[HomeworkAssignment, HomeworkSubmission]],
+    missing_events: List[Tuple[HomeworkAssignment, HomeworkSubmission]],
+    start: date,
+    end: date,
+    days: int,
+) -> HomeworkWindowStats:
+    """C2/#15：窗口 ``[start, end]``（含头含尾）内按批统计缺交。
+
+    - 机会数（分母）与提交率分母同一口径：应交且未豁免——请假、忘带、
+      出勤异常行不计入分子分母；冲突日批次按已交处理，仍计一次机会；
+    - 缺交数沿用冲突日剔除后的纯缺交行（与 missing_count 同口径）；
+    - 机会数为 0 = 窗口内无应交登记（无登记），缺交率返回 null，
+      绝不当作全交（空周不作全交）。"""
+    opportunities = 0
+    last_date: Optional[date] = None
+    for a, s in evs:
+        if not (start <= a.assigned_date <= end):
+            continue
+        if _effective_status(s) == "excused":
+            continue
+        if _attendance_of(s.evaluation) or _forgot_of(s.evaluation):
+            continue
+        opportunities += 1
+        if last_date is None or a.assigned_date > last_date:
+            last_date = a.assigned_date
+    missing_n = sum(1 for a, _s in missing_events if start <= a.assigned_date <= end)
+    return HomeworkWindowStats(
+        days=days,
+        missing_count=missing_n,
+        opportunities=opportunities,
+        missing_rate=round(missing_n / opportunities, 4) if opportunities else None,
+        last_record_date=last_date.isoformat() if last_date else None,
+        registered=opportunities > 0,
+    )
+
+
+WINDOW_NOTE = (
+    "近 7/30 天窗口以最新作业批次日期为基准回溯（含当日）；缺交按批计，"
+    "每份应交作业算一次机会；请假、忘带、出勤异常不计入缺交次数与机会数。"
+    "机会数为 0 表示窗口内没有应交批次登记（无登记），不当作全交；"
+    "缺交率 = 缺交批次 / 机会批次。次数与比例并列展示：次数增多时比例可能降低。"
+)
+
+
 @router.get("/homework/warnings", response_model=HomeworkWarningsResponse)
 @domain_endpoint
 def homework_warnings(
@@ -2755,6 +2801,10 @@ def homework_warnings(
     没有 expected_members 快照时，班主任线按旧版保留下来的班级级日期轴
     计算并返回 basis='legacy_events'；教学线按天轴统一处理（当天仅 legacy
     批次无法核实 → 跳过）。本端点不计算 submission_rate。
+
+    C2/#15：每个学生并列近 7/30 天缺交次数、机会数、缺交率与最近记录日期
+    （按批口径，窗口以最新批次日期为基准回溯；无登记与零缺交分开，
+    机会数为 0 的窗口不当作全交，见 WINDOW_NOTE 与 _window_stats_of）。
     """
     if min_missing < 1:
         raise InvalidScopeParam(
@@ -2995,6 +3045,16 @@ def homework_warnings(
             )
         if min_streak is not None and (current is None or current < min_streak):
             continue
+        # C2/#15：近 7/30 天次数、机会数、比例与最近记录日期并列（按批口径；
+        # 与全期 missing_count 同一套豁免与冲突日口径，见 _window_stats_of）。
+        recent_7d = _window_stats_of(
+            evs, missing_events,
+            anchor_date - timedelta(days=6), anchor_date, 7,
+        )
+        recent_30d = _window_stats_of(
+            evs, missing_events,
+            anchor_date - timedelta(days=29), anchor_date, 30,
+        )
         recent = [
             HomeworkRecentMissing(
                 assignment_id=a.id,
@@ -3020,6 +3080,8 @@ def homework_warnings(
                 # 教学改为按天单线后不再按作业种类标注维度
                 streak_homework_type=None,
                 recent_missing=recent,
+                recent_7d=recent_7d,
+                recent_30d=recent_30d,
                 conflicts=[
                     HomeworkConflictBrief(
                         date=day.isoformat(),
@@ -3044,6 +3106,7 @@ def homework_warnings(
         students=students,
         quality=quality,
         forgot=forgot,
+        window_note=WINDOW_NOTE,
     )
 
 

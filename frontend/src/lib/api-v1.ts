@@ -3196,6 +3196,19 @@ export interface HomeworkRecentMissing {
   content?: string | null
 }
 
+/** C2/#15：近 N 天窗口统计（按批口径；无登记与零缺交分开）。 */
+export interface HomeworkWindowStats {
+  days: number
+  missing_count: number
+  /** 应交且未豁免的批次数（分母）；0 = 窗口内无应交登记。 */
+  opportunities: number
+  /** 缺交率 = 缺交批次 / 机会批次；无登记（opportunities=0）时为 null。 */
+  missing_rate: number | null
+  /** 窗口内最近一次有应交批次的日期；无登记为 null。 */
+  last_record_date: string | null
+  registered: boolean
+}
+
 export interface HomeworkWarningStudent {
   person_id: PersonId
   name: string | null
@@ -3208,6 +3221,9 @@ export interface HomeworkWarningStudent {
   recent_missing: HomeworkRecentMissing[]
   /** 2026-10-24：两侧同日同学科登记打架的冲突日（已按已交处理）。 */
   conflicts?: { date: string; subject: string }[]
+  /** C2/#15：近 7/30 天次数、机会数、比例与最近记录日期（按批，与全期口径一致）。 */
+  recent_7d?: HomeworkWindowStats | null
+  recent_30d?: HomeworkWindowStats | null
 }
 
 export interface HomeworkAuxWarningStudent {
@@ -3227,6 +3243,8 @@ export interface HomeworkWarningsResponse {
   students: HomeworkWarningStudent[]
   quality: HomeworkAuxWarningStudent[]
   forgot: HomeworkAuxWarningStudent[]
+  /** C2/#15：窗口统计口径说明（按批、无登记与零缺交分开）。 */
+  window_note?: string
 }
 
 export interface HomeworkWarningDismissPayload {
@@ -3543,7 +3561,9 @@ export function homeworkCorrelation(
 export function studentHomeworkAnalysis(
   mode: WorkspaceMode,
   q: HomeworkScopeQuery & { subject?: string; window_days: 14 | 30; grade?: number;
-    person_id?: number; end_exam_name?: string; homework_type?: string },
+    person_id?: number; end_exam_name?: string; homework_type?: string;
+    /** C2/#15：fixed（默认，考前 N 天）| between_exams（上一次考试次日至本次考试前）。 */
+    window_mode?: 'fixed' | 'between_exams' },
 ): Promise<import('./student-homework').StudentHomeworkResponse> {
   return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/homework-students`, { ...q }))
 }

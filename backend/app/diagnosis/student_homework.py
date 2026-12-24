@@ -146,6 +146,17 @@ def _homework_events(db, ctx, subject, homework_type):
     return events
 
 
+def _counts_toward_denominator(row):
+    """该收交行是否计入提交率分母（窗口统计与重叠应交批次共用，单一实现）：
+    无行 = 应交快照内默认已交；显式请假、忘带与出勤异常行不计分子分母。"""
+    status = hw._effective_status(row) if row is not None else "submitted"
+    if status == "excused":
+        return False
+    if row is not None and (hw._attendance_of(row.evaluation) or hw._forgot_of(row.evaluation)):
+        return False
+    return True
+
+
 def _window(events, pid, start, end):
     counts = dict(submitted=0, missing=0, eligible=0, excused=0, ignored=0,
                   negative=0, evaluated=0, unknown_batches=0)
@@ -162,11 +173,11 @@ def _window(events, pid, start, end):
             continue
         row = rows.get(pid)
         status = hw._effective_status(row) if row is not None else "submitted"
-        if status == "excused":
-            counts["excused"] += 1
-            continue
-        if row is not None and (hw._attendance_of(row.evaluation) or hw._forgot_of(row.evaluation)):
-            counts["ignored"] += 1
+        if not _counts_toward_denominator(row):
+            if status == "excused":
+                counts["excused"] += 1
+            else:
+                counts["ignored"] += 1
             continue
         days.add(assigned)
         counts["eligible"] += 1
@@ -292,10 +303,41 @@ def _observation(exam, pid, events, previous_day, same_day):
         reason = "insufficient_homework"
     if reason is None and homework["unknown_batches"] > homework["eligible"]:
         reason = "denominator_unknown_over_half"
+    # C2/#15：fixed 口径下理论窗口 [考试日-N, 考试日) 与上一场窗口有交集时，
+    # 实际窗口已从上一场次日截断——如实标注截断与落在重叠区的有效应交批次
+    # （这些批次不会被重复计入两场提交率；按截断口径只计入上一场或不计入）。
+    # 批次按人按批统计（同日多批不合并），与 _window 共用 _counts_toward_denominator
+    # 的有效应交口径：请假、忘带与出勤异常行不计入；分母未知批次不进任何人的
+    # 分母，不算重叠应交。日期范围单独返回，避免把天数显示成批数。
+    # between_exams 区间口径天然不重叠，恒不标注。
+    untruncated_start = (window_day - timedelta(days=exam["window_days"])) if (
+        window_day and exam.get("window_mode") != "between_exams") else None
+    truncated = bool(
+        start is not None and untruncated_start is not None and start > untruncated_start)
+    overlap_batches = 0
+    overlap_first = overlap_last = None
+    if truncated and previous_day:
+        for assigned, known, expected, rows in events:
+            if not (untruncated_start <= assigned < previous_day):
+                continue
+            if not known or pid not in expected:
+                continue
+            if not _counts_toward_denominator(rows.get(pid)):
+                continue
+            overlap_batches += 1
+            if overlap_first is None or assigned < overlap_first:
+                overlap_first = assigned
+            if overlap_last is None or assigned > overlap_last:
+                overlap_last = assigned
     return dict(exam_key=exam["key"], exam_name=exam["exam_name"], exam_date=day.isoformat() if day else None,
         grade=grade, basis=basis, raw_score=raw, percentile=_rounded(percentile) if basis == "grade_percentile" else None,
         achievement=_rounded(value), window_start=start.isoformat() if start else None,
         window_end=(day - timedelta(days=1)).isoformat() if day and start is not None and start < day else None,
+        window_truncated=truncated,
+        window_start_untruncated=untruncated_start.isoformat() if truncated else None,
+        overlap_batches=overlap_batches,
+        overlap_first_date=overlap_first.isoformat() if truncated and overlap_first else None,
+        overlap_last_date=overlap_last.isoformat() if truncated and overlap_last else None,
         homework=homework, pair_reason=reason, gain=None, submission_change=None)
 
 
@@ -338,6 +380,12 @@ def _summarize(pid, name, alias, labels, timeline, uncertain_order=False):
     caveats = []
     if unordered:
         caveats.append("部分考试日期不完整，无法确认相邻顺序，暂不计算较上次进步。")
+    truncated_points = [p for p in timeline if p.get("window_truncated")]
+    if truncated_points:
+        caveats.append(
+            f"{len(truncated_points)} 场考试的考前窗口与上一场有重叠，已从上一场考试次日截断，"
+            "重叠批次不会重复计入两场提交率。"
+        )
     if len(level) < 10:
         caveats.append("有效考试较少，结果仅供初步观察；4场是展示策略，不代表稳定关系或统计显著。")
     if level and max(x for x, _ in level) - min(x for x, _ in level) < .1:
@@ -433,7 +481,8 @@ def student_homework_analysis(db, scope, subject=None, window_days=14,
     window_note = ("不含考试当日与考后作业；提交率统计区间为上一次考试次日至本次考试前，"
                    "首场考试自本学期开始（学期取作业学期设置）。"
                    if window_mode == "between_exams" else
-                   "不含考试当日与考后作业，窗口不重复使用上一场考前作业。")
+                   "不含考试当日与考后作业，窗口不重复使用上一场考前作业；"
+                   "窗口与上一场重叠时从上一场次日截断并在明细标注重叠批次。")
     return dict(calc_version="student-homework-v2", mode=ctx.mode, academic_year_id=ctx.academic_year_id,
                 subject=subject, window_days=window_days, window_mode=window_mode, end_exam_name=end_exam_name,
                 minimum_exams=MIN_EXAMS, minimum_homework=MIN_HOMEWORK, students=students,

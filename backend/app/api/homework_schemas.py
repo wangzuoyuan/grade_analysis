@@ -286,6 +286,24 @@ class HomeworkRecentMissing(BaseModel):
     content: Optional[str] = None
 
 
+class HomeworkWindowStats(BaseModel):
+    """近 N 天窗口统计（C2/#15：次数与率并列，机会数即分母）。
+
+    - 缺交按批计（每份应交作业一次机会），缺交率 = 缺交批次 / 机会批次；
+    - 机会数只含应交且未豁免（请假、忘带、出勤异常不计分子分母）的批次；
+    - 无登记（opportunities=0）与零缺交（opportunities>0 且缺交=0）分开：
+      无登记时 missing_rate 为 null，绝不当作全交；
+    - last_record_date 为窗口内该生最近一次有批次登记的日期（无登记为 null）。
+    """
+
+    days: int
+    missing_count: int
+    opportunities: int
+    missing_rate: Optional[float] = None
+    last_record_date: Optional[str] = None
+    registered: bool = False
+
+
 class HomeworkWarningStudent(BaseModel):
     person_id: int
     name: Optional[str] = None
@@ -297,6 +315,10 @@ class HomeworkWarningStudent(BaseModel):
     recent_missing: List[HomeworkRecentMissing]
     # 2026-10-24：冲突日（一侧缺交另一侧已交）已按已交处理，此处单列
     conflicts: List[HomeworkConflictBrief] = Field(default_factory=list)
+    # C2/#15：近 7/30 天次数、机会数、比例与最近记录日期并列（按批口径；
+    # 次数增多可能率在降低，两者都展示防止只看次数误读）。
+    recent_7d: Optional[HomeworkWindowStats] = None
+    recent_30d: Optional[HomeworkWindowStats] = None
 
 
 class HomeworkAuxWarningStudent(BaseModel):
@@ -315,6 +337,9 @@ class HomeworkWarningsResponse(BaseModel):
     students: List[HomeworkWarningStudent]
     quality: List[HomeworkAuxWarningStudent] = Field(default_factory=list)
     forgot: List[HomeworkAuxWarningStudent] = Field(default_factory=list)
+    # C2/#15：窗口统计口径说明（窗口按批计、以最新批次日期为基准、
+    # 无登记与零缺交分开、空周不作全交）。
+    window_note: str = ""
 
 
 class HomeworkWarningDismissRequest(BaseModel):
