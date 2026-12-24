@@ -560,3 +560,73 @@ export function buildMultiExamMatrix(params: {
 
   return rows
 }
+
+export interface HomeroomSubjectTrendChart {
+  rows: Array<Record<string, string | number | null>>
+  segmentKeysBySubject: Record<string, string[]>
+}
+
+/**
+ * 班主任学科走势按可比键分段建图（图A1 年级前% / 图A2 等级分共用）：
+ * 与矩阵保持同一可比键（含学年与年级），跨年级时拆分为不同 segmentKey，
+ * 保留两个有效数据点但物理断开连线（connectNulls=false 无法断开两个相邻非空值）。
+ */
+export function buildHomeroomSubjectTrendChart(
+  selectedExams: ReadonlyArray<{
+    exam_key: string
+    exam_label: string
+    grade?: number | null
+    subjects: Record<string, { percentile?: number | null; grade_score?: number | null } | undefined>
+  }>,
+  subjects: ReadonlyArray<string>,
+  unit: 'percent_rank' | 'grade_score',
+  options?: { academicYearId?: number | null },
+): HomeroomSubjectTrendChart {
+  const rows: Array<Record<string, string | number | null>> = selectedExams.map((row) => ({
+    exam_key: row.exam_key,
+    exam_name: row.exam_label,
+  }))
+  const segmentKeysBySubject: Record<string, string[]> = {}
+  const metric: ComparableMetricKind = unit === 'grade_score' ? 'grade_score' : 'grade_percentile'
+
+  for (const sub of subjects) {
+    let segIdx = 0
+    let prevKey: string | null = null
+    const usedSegs = new Set<string>()
+
+    selectedExams.forEach((exam, idx) => {
+      const cell = exam.subjects[sub]
+      const val = unit === 'grade_score' ? cell?.grade_score ?? null : cell?.percentile ?? null
+      const key = buildComparableKey({
+        academicYearId: options?.academicYearId ?? null,
+        grade: exam.grade ?? null,
+        subject: sub,
+        referenceGroup: `school_grade:${exam.grade ?? 'unknown'}`,
+        metric,
+        unit,
+      })
+      if (val != null) {
+        if (prevKey != null && prevKey !== key) {
+          segIdx += 1
+        }
+        const segKey = `__sub__${sub}__seg_${segIdx}`
+        rows[idx][segKey] = val
+        usedSegs.add(segKey)
+        prevKey = key
+      }
+    })
+
+    const segKeys = Array.from(usedSegs)
+    if (segKeys.length === 0) {
+      segKeys.push(`__sub__${sub}__seg_0`)
+    }
+    for (const segKey of segKeys) {
+      for (const row of rows) {
+        if (!(segKey in row)) row[segKey] = null
+      }
+    }
+    segmentKeysBySubject[sub] = segKeys
+  }
+
+  return { rows, segmentKeysBySubject }
+}

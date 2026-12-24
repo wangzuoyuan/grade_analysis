@@ -522,10 +522,15 @@ export default function StudentPage() {
     }
     return comparisonState.selectedExams.map<TeachingArchiveExamInput>((exam) => {
       const existing = byExamAndSubject.get(exam.exam_key)
-      if (existing) return existing
+      if (existing) {
+        return {
+          ...existing,
+          examName: exam.exam_label,
+        }
+      }
       return {
         examKey: exam.exam_key,
-        examName: exam.exam_name,
+        examName: exam.exam_label,
         examDate: exam.exam_date,
         academicYearId,
         grade: exam.grade ?? inferredGrade,

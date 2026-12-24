@@ -495,6 +495,120 @@ test('Codex 审核回归 P2 #4：矩阵相邻变化比较键纳入每场年级�
   assert.match(totalDelta.reason, /年级变化/)
 })
 
+test('复审回归 P2 #1：任课趋势图保留同名不同日考试的 disambiguated exam_label（如 周测 (09-01) / 周测 (09-02)）', () => {
+  const cmpMod = loadTsModule('lib/comparable-series.ts')
+  const rawExams = cmpMod.disambiguateExamLabels([
+    { exam_key: 'event:1', exam_name: '周测', exam_date: '2026-09-01' },
+    { exam_key: 'event:2', exam_name: '周测', exam_date: '2026-09-02' },
+  ])
+  assert.deepEqual(
+    rawExams.map((e) => e.exam_label),
+    ['周测 (09-01)', '周测 (09-02)'],
+  )
+
+  const option = cmpMod.buildTeachingStudentMetricOptions(
+    rawExams.map((e, idx) => ({
+      examKey: e.exam_key,
+      examName: e.exam_label,
+      examDate: e.exam_date,
+      academicYearId: 1,
+      grade: 2,
+      subject: '物理',
+      score: 80 + idx * 5,
+      gradeScore: 55 + idx * 3,
+      gradeLabel: idx === 0 ? 'C+' : 'B-',
+      gradePercentile: null,
+      xuejiRank: null,
+      rank: null,
+      rankDenominator: null,
+      rankRule: null,
+      populationKey: null,
+      applicableClassIds: null,
+      populationLabel: null,
+      classLabel: null,
+      sourceDomain: 'teaching',
+    })),
+    { grade: 2, subject: '物理' },
+  )[0]
+
+  const series = cmpMod.buildTeachingStudentSeries(
+    rawExams.map((e, idx) => ({
+      examKey: e.exam_key,
+      examName: e.exam_label,
+      examDate: e.exam_date,
+      academicYearId: 1,
+      grade: 2,
+      subject: '物理',
+      score: 80 + idx * 5,
+      gradeScore: 55 + idx * 3,
+      gradeLabel: idx === 0 ? 'C+' : 'B-',
+      gradePercentile: null,
+      xuejiRank: null,
+      rank: null,
+      rankDenominator: null,
+      rankRule: null,
+      populationKey: null,
+      applicableClassIds: null,
+      populationLabel: null,
+      classLabel: null,
+      sourceDomain: 'teaching',
+    })),
+    option,
+    { academicYearId: 1, grade: 2, subject: '物理', referenceGroup: 'teaching_class:1', populationLabel: '当前教学班' },
+  )
+  assert.deepEqual(
+    series.chartRows.map((r) => r.exam),
+    ['周测 (09-01)', '周测 (09-02)'],
+    'chartRows.exam 必须携带带日期的去重标签，横轴与悬停可区分同名不同日考试',
+  )
+
+  const teachingPage = readFileSync(path.join(srcRoot, 'app/student/[id]/page.tsx'), 'utf8')
+  assert.match(teachingPage, /examName: exam\.exam_label/, '任课趋势输入须映射到 exam.exam_label')
+})
+
+test('复审回归 P2 #2：班主任图A1/图A2 按可比键分段，跨年级保留两个有效点但不跨段连线', () => {
+  const crossGrade = [
+    {
+      exam_key: 'g1',
+      exam_label: '高一期末',
+      grade: 1,
+      subjects: {
+        数学: { percentile: 20, grade_score: null },
+        物理: { percentile: null, grade_score: 55 },
+      },
+    },
+    {
+      exam_key: 'g2',
+      exam_label: '高二摸底',
+      grade: 2,
+      subjects: {
+        数学: { percentile: 40, grade_score: null },
+        物理: { percentile: null, grade_score: 61 },
+      },
+    },
+  ]
+
+  const pctChart = multiExam.buildHomeroomSubjectTrendChart(crossGrade, ['数学'], 'percent_rank', { academicYearId: 1 })
+  assert.equal(pctChart.segmentKeysBySubject['数学'].length, 2, '跨年级年级前%必须拆为 2 段，物理断线')
+  const [pctSeg0, pctSeg1] = pctChart.segmentKeysBySubject['数学']
+  assert.equal(pctChart.rows[0][pctSeg0], 20)
+  assert.equal(pctChart.rows[0][pctSeg1], null)
+  assert.equal(pctChart.rows[1][pctSeg0], null)
+  assert.equal(pctChart.rows[1][pctSeg1], 40)
+
+  const gradeChart = multiExam.buildHomeroomSubjectTrendChart(crossGrade, ['物理'], 'grade_score', { academicYearId: 1 })
+  assert.equal(gradeChart.segmentKeysBySubject['物理'].length, 2, '跨年级等级分必须拆为 2 段，物理断线')
+  const [gSeg0, gSeg1] = gradeChart.segmentKeysBySubject['物理']
+  assert.equal(gradeChart.rows[0][gSeg0], 55)
+  assert.equal(gradeChart.rows[0][gSeg1], null)
+  assert.equal(gradeChart.rows[1][gSeg0], null)
+  assert.equal(gradeChart.rows[1][gSeg1], 61)
+
+  const homeroomView = readFileSync(path.join(srcRoot, 'components/students/HomeroomProfileView.tsx'), 'utf8')
+  assert.match(homeroomView, /buildHomeroomSubjectTrendChart\(selectedExamMatrix, percentileSubjects, 'percent_rank'/)
+  assert.match(homeroomView, /buildHomeroomSubjectTrendChart\(selectedExamMatrix, gradeSubjects, 'grade_score'/)
+})
+
 test('审核回归 P1：叠加雷达悬停按当前轴列出全部可见考次与突出标记，切换突出或隐藏第一场后读数仍准确对应', () => {
   const rows = [
     {

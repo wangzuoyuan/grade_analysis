@@ -105,6 +105,7 @@ import {
   useMultiExamComparisonState,
 } from '@/components/students/MultiExamComparisonView'
 import {
+  buildHomeroomSubjectTrendChart,
   syncHiddenSubjectsOnFocusChange,
   type MultiExamRecord,
   type TermWindow,
@@ -653,26 +654,22 @@ export function HomeroomProfileView() {
     [allSubjects, gradeSubjects],
   )
 
-  // 图A1 数据：键=学科名，值=年级前%（0–100，越小越靠前；缺考 null 断线不补连）
-  const percentileTrendRows = useMemo(
+  // 图A1 数据：按可比键（含年级）分段建图，跨年级保留两点但物理断线
+  const percentileTrendChart = useMemo(
     () =>
-      selectedExamMatrix.map((row) => {
-        const item: Record<string, string | number | null> = { exam_key: row.exam_key, exam_name: row.exam_label }
-        for (const sub of percentileSubjects) item[sub] = row.subjects[sub]?.percentile ?? null
-        return item
+      buildHomeroomSubjectTrendChart(selectedExamMatrix, percentileSubjects, 'percent_rank', {
+        academicYearId: effectiveAcademicYearId,
       }),
-    [selectedExamMatrix, percentileSubjects],
+    [selectedExamMatrix, percentileSubjects, effectiveAcademicYearId],
   )
 
-  // 图A2 数据：键=加三学科名，值=等级分（40–70）
-  const gradeTrendRows = useMemo(
+  // 图A2 数据：加三等级分（40–70），按可比键（含年级）分段建图，跨年级保留两点但物理断线
+  const gradeTrendChart = useMemo(
     () =>
-      selectedExamMatrix.map((row) => {
-        const item: Record<string, string | number | null> = { exam_key: row.exam_key, exam_name: row.exam_label }
-        for (const sub of gradeSubjects) item[sub] = row.subjects[sub]?.grade_score ?? null
-        return item
+      buildHomeroomSubjectTrendChart(selectedExamMatrix, gradeSubjects, 'grade_score', {
+        academicYearId: effectiveAcademicYearId,
       }),
-    [selectedExamMatrix, gradeSubjects],
+    [selectedExamMatrix, gradeSubjects, effectiveAcademicYearId],
   )
 
   // 图B 数据：按 rank_column 分段建图（学籍排名 ↔ 年级排名切换时物理断线并说明；+3 无名次不参与）
@@ -1170,7 +1167,7 @@ export function HomeroomProfileView() {
                     ) : (
                       <div className="h-48 w-full">
                         <ResponsiveContainer width="100%" height="100%">
-                          <LineChart data={percentileTrendRows} margin={{ top: 10, right: 20, left: 0, bottom: 12 }}>
+                          <LineChart data={percentileTrendChart.rows} margin={{ top: 10, right: 20, left: 0, bottom: 12 }}>
                             <RXAxis
                               dataKey="exam_name"
                               tick={{ fontSize: 11, fill: '#64748b' }}
@@ -1194,17 +1191,20 @@ export function HomeroomProfileView() {
                               labelFormatter={(label) => `考试：${label}`}
                             />
                             {visiblePercentileSubjects.map((sub) => (
-                              <Line
-                                key={sub}
-                                type="monotone"
-                                dataKey={sub}
-                                name={sub}
-                                stroke={trendLineColor(allSubjects, sub)}
-                                strokeWidth={comparisonState.focusedSubject === sub ? 3 : 2}
-                                dot={{ r: comparisonState.focusedSubject === sub ? 4 : 3 }}
-                                connectNulls={false}
-                                isAnimationActive={false}
-                              />
+                              (percentileTrendChart.segmentKeysBySubject[sub] ?? []).map((segKey, segIdx) => (
+                                <Line
+                                  key={segKey}
+                                  type="monotone"
+                                  dataKey={segKey}
+                                  name={sub}
+                                  legendType={segIdx === 0 ? 'line' : 'none'}
+                                  stroke={trendLineColor(allSubjects, sub)}
+                                  strokeWidth={comparisonState.focusedSubject === sub ? 3 : 2}
+                                  dot={{ r: comparisonState.focusedSubject === sub ? 4 : 3 }}
+                                  connectNulls={false}
+                                  isAnimationActive={false}
+                                />
+                              ))
                             ))}
                           </LineChart>
                         </ResponsiveContainer>
@@ -1250,7 +1250,7 @@ export function HomeroomProfileView() {
                     ) : (
                       <div className="h-48 w-full">
                         <ResponsiveContainer width="100%" height="100%">
-                          <LineChart data={gradeTrendRows} margin={{ top: 10, right: 20, left: 0, bottom: 12 }}>
+                          <LineChart data={gradeTrendChart.rows} margin={{ top: 10, right: 20, left: 0, bottom: 12 }}>
                             <RXAxis
                               dataKey="exam_name"
                               tick={{ fontSize: 11, fill: '#64748b' }}
@@ -1268,17 +1268,20 @@ export function HomeroomProfileView() {
                               labelFormatter={(label) => `考试：${label}`}
                             />
                             {visibleGradeSubjects.map((sub) => (
-                              <Line
-                                key={sub}
-                                type="monotone"
-                                dataKey={sub}
-                                name={sub}
-                                stroke={trendLineColor(allSubjects, sub)}
-                                strokeWidth={comparisonState.focusedSubject === sub ? 3 : 2}
-                                dot={{ r: comparisonState.focusedSubject === sub ? 4 : 3 }}
-                                connectNulls={false}
-                                isAnimationActive={false}
-                              />
+                              (gradeTrendChart.segmentKeysBySubject[sub] ?? []).map((segKey, segIdx) => (
+                                <Line
+                                  key={segKey}
+                                  type="monotone"
+                                  dataKey={segKey}
+                                  name={sub}
+                                  legendType={segIdx === 0 ? 'line' : 'none'}
+                                  stroke={trendLineColor(allSubjects, sub)}
+                                  strokeWidth={comparisonState.focusedSubject === sub ? 3 : 2}
+                                  dot={{ r: comparisonState.focusedSubject === sub ? 4 : 3 }}
+                                  connectNulls={false}
+                                  isAnimationActive={false}
+                                />
+                              ))
                             ))}
                           </LineChart>
                         </ResponsiveContainer>
