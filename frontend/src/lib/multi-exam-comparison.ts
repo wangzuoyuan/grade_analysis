@@ -12,11 +12,13 @@
 import {
   CANONICAL_SUBJECT_ORDER,
   RANKLESS_TOTAL_TYPES,
+  buildComparableKey,
   compareComparableValues,
   formatCleanNumber,
   gradeLabelOf,
   totalTypeDisplayLabel,
   type ComparableDelta,
+  type ComparableMetricKind,
   type StorageLike,
 } from './comparable-series'
 
@@ -398,7 +400,8 @@ export function buildMultiExamMatrix(params: {
 
       let adjacentDelta: ComparableDelta | null = null
       if (idx > 0) {
-        const prevCell = selectedExams[idx - 1].subjects[subject]
+        const prevExam = selectedExams[idx - 1]
+        const prevCell = prevExam.subjects[subject]
         const prevVal =
           primaryUnit === 'grade_score'
             ? prevCell?.grade_score ?? null
@@ -411,9 +414,37 @@ export function buildMultiExamMatrix(params: {
             : primaryUnit === 'percent_rank'
               ? cell?.percentile ?? null
               : cell?.score ?? null
+        const metricKind: ComparableMetricKind =
+          primaryUnit === 'grade_score'
+            ? 'grade_score'
+            : primaryUnit === 'percent_rank'
+              ? 'grade_percentile'
+              : 'raw_score'
+        const prevKey = buildComparableKey({
+          academicYearId,
+          grade: prevExam.grade ?? null,
+          subject,
+          referenceGroup:
+            mode === 'homeroom'
+              ? `school_grade:${prevExam.grade ?? 'unknown'}`
+              : `teaching_grade:${prevExam.grade ?? 'unknown'}`,
+          metric: metricKind,
+          unit: primaryUnit,
+        })
+        const currKey = buildComparableKey({
+          academicYearId,
+          grade: exam.grade ?? null,
+          subject,
+          referenceGroup:
+            mode === 'homeroom'
+              ? `school_grade:${exam.grade ?? 'unknown'}`
+              : `teaching_grade:${exam.grade ?? 'unknown'}`,
+          metric: metricKind,
+          unit: primaryUnit,
+        })
         adjacentDelta = compareComparableValues(
-          { value: prevVal, comparableKey: `${subject}:${primaryUnit}` },
-          { value: currVal, comparableKey: `${subject}:${primaryUnit}` },
+          { value: prevVal, comparableKey: prevKey },
+          { value: currVal, comparableKey: currKey },
           primaryUnit,
         )
       }
@@ -474,10 +505,27 @@ export function buildMultiExamMatrix(params: {
 
       let adjacentDelta: ComparableDelta | null = null
       if (idx > 0) {
-        const prevCell = selectedExams[idx - 1].totals[totalType]
+        const prevExam = selectedExams[idx - 1]
+        const prevCell = prevExam.totals[totalType]
+        const prevKey = buildComparableKey({
+          academicYearId,
+          grade: prevExam.grade ?? null,
+          totalType,
+          referenceGroup: `school_grade:${prevExam.grade ?? 'unknown'}`,
+          metric: 'raw_score',
+          unit: 'raw_score',
+        })
+        const currKey = buildComparableKey({
+          academicYearId,
+          grade: exam.grade ?? null,
+          totalType,
+          referenceGroup: `school_grade:${exam.grade ?? 'unknown'}`,
+          metric: 'raw_score',
+          unit: 'raw_score',
+        })
         adjacentDelta = compareComparableValues(
-          { value: prevCell?.score ?? null, comparableKey: `total:${totalType}:raw_score` },
-          { value: cell?.score ?? null, comparableKey: `total:${totalType}:raw_score` },
+          { value: prevCell?.score ?? null, comparableKey: prevKey },
+          { value: cell?.score ?? null, comparableKey: currKey },
           'raw_score',
         )
       }

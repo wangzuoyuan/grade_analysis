@@ -290,7 +290,7 @@ test('档案页历次成绩雷达卡在走势卡上方 + 走势图按 前%/等�
   const trendIdx = profileView.indexOf('历次走势')
   assert.ok(radarIdx > 0 && trendIdx > 0 && radarIdx < trendIdx, '雷达卡在走势卡之前')
   assert.match(profileView, /<RadarIcon className="h-4 w-4" \/>\s*历次成绩雷达/, '雷达卡标题')
-  assert.match(profileView, /<StudentScoreRadar rows=\{radarRows\} \/>/, '雷达组件接线（数据来自 examMatrix）')
+  assert.match(profileView, /<StudentScoreRadar\s+rows=\{radarRows\}/, '雷达组件接线（数据来自 examMatrix）')
   // 图A 按标准分图：语数英/全科=年级前%（0-100 反转、刻度前X%）、加三=等级分（40-70）
   assert.match(profileView, /图A1 · 各科年级前%走势/, '图A1 标题')
   assert.match(profileView, /图A2 · 加三等级分走势/, '图A2 标题（标准不同分图）')
@@ -326,7 +326,7 @@ test('档案页历次成绩雷达卡在走势卡上方 + 走势图按 前%/等�
 
 test('档案页历次明细表：总分组列 + 校名次小字 + 选修等级分小字 + 口径脚注（2026-10-22）', () => {
   assert.match(profileView, /totalTypeLabel\(t\)/, '总分列头走口径映射')
-  assert.match(profileView, /import \{ StudentScoreRadar, totalTypeLabel, type RadarExamRow \} from '@\/components\/students\/StudentScoreRadar'/, '口径映射与雷达组件同源导入')
+  assert.match(profileView, /import \{[\s\S]*?StudentScoreRadar,[\s\S]*?totalTypeLabel,[\s\S]*?type RadarExamRow,?[\s\S]*?\} from '@\/components\/students\/StudentScoreRadar'/, '口径映射与雷达组件同源导入')
   for (const [k, label] of [
     ['+3', '+3总分（等级和）'],
     ['主三门', '三门总分'],

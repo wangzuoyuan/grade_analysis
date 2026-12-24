@@ -510,13 +510,50 @@ export default function StudentPage() {
   })
 
   const selectedScoreTrend = useMemo(() => {
-    const keySet = new Set(comparisonState.selectedExamKeys)
-    const filtered = scoreTrend.filter((p) => keySet.has(p.examKey))
-    if (teachingSubjects.length > 1 && comparisonState.focusedSubject) {
-      return filtered.filter((p) => p.subject === comparisonState.focusedSubject)
+    const targetSubject =
+      teachingSubjects.length > 1 && comparisonState.focusedSubject
+        ? comparisonState.focusedSubject
+        : subject
+    const byExamAndSubject = new Map<string, TeachingArchiveExamInput>()
+    for (const p of scoreTrend) {
+      if (!targetSubject || p.subject === targetSubject) {
+        byExamAndSubject.set(p.examKey, p)
+      }
     }
-    return filtered
-  }, [scoreTrend, comparisonState.selectedExamKeys, comparisonState.focusedSubject, teachingSubjects.length])
+    return comparisonState.selectedExams.map<TeachingArchiveExamInput>((exam) => {
+      const existing = byExamAndSubject.get(exam.exam_key)
+      if (existing) return existing
+      return {
+        examKey: exam.exam_key,
+        examName: exam.exam_name,
+        examDate: exam.exam_date,
+        academicYearId,
+        grade: exam.grade ?? inferredGrade,
+        subject: targetSubject ?? subject ?? '',
+        score: null,
+        gradeScore: null,
+        gradeLabel: null,
+        gradePercentile: null,
+        xuejiRank: null,
+        rank: null,
+        rankDenominator: null,
+        rankRule: null,
+        populationKey: null,
+        applicableClassIds: null,
+        populationLabel: null,
+        classLabel: null,
+        sourceDomain: 'teaching',
+      }
+    })
+  }, [
+    scoreTrend,
+    comparisonState.selectedExams,
+    comparisonState.focusedSubject,
+    teachingSubjects.length,
+    subject,
+    academicYearId,
+    inferredGrade,
+  ])
 
   // A2：KPI 卡片、趋势折线与明细变化严格共用同一条可比序列，绝不混用等级分与原始分、绝不跨缺口算变化
   const metricSeries = useMemo(() => {

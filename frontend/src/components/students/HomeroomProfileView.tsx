@@ -94,7 +94,12 @@ import {
 } from '@/components/ui/table'
 import HomeworkCard from '@/components/HomeworkCard'
 import StudentHomeworkSubjectsCard from '@/components/students/StudentHomeworkSubjectsCard'
-import { StudentScoreRadar, totalTypeLabel, type RadarExamRow } from '@/components/students/StudentScoreRadar'
+import {
+  resolveRadarSubjectStandards,
+  StudentScoreRadar,
+  totalTypeLabel,
+  type RadarExamRow,
+} from '@/components/students/StudentScoreRadar'
 import {
   MultiExamComparisonView,
   useMultiExamComparisonState,
@@ -683,6 +688,25 @@ export function HomeroomProfileView() {
     [selectedExamMatrix, rankTotalTypes, report?.metadata?.scope?.academic_year_id, scopeQ.academic_year_id],
   )
 
+  // 雷达学科轴口径基于完整 examMatrix 计算，避免筛选子集时从等级分跳变为前百分比
+  const allRadarStandards = useMemo(
+    () =>
+      resolveRadarSubjectStandards(
+        examMatrix.map((row) => ({
+          exam_key: row.exam_key,
+          exam_name: row.exam_label,
+          exam_date: row.exam_date,
+          subjects: Object.fromEntries(
+            Object.entries(row.subjects).map(([s, c]) => [s, { percentile: c.percentile, grade_score: c.grade_score }]),
+          ),
+          totals: Object.fromEntries(
+            Object.entries(row.totals).map(([t, c]) => [t, { percentile: c.percentile, rank: c.rank }]),
+          ),
+        })),
+      ),
+    [examMatrix],
+  )
+
   // 雷达数据行（组装见 StudentScoreRadar 的 RadarExamRow 契约，键用稳定 exam_key）
   const radarRows = useMemo<RadarExamRow[]>(
     () =>
@@ -1046,7 +1070,7 @@ export function HomeroomProfileView() {
               activeTerm={activeTerm}
               onSelectTerm={handleSelectTerm}
               state={syncedComparisonState}
-              renderRadarSlot={() => (
+              renderRadarSlot={(ctx) => (
                 <Card>
                   <CardHeader>
                     <CardTitle className="flex items-center gap-2 text-base">
@@ -1058,7 +1082,16 @@ export function HomeroomProfileView() {
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
-                    <StudentScoreRadar rows={radarRows} />
+                    <StudentScoreRadar
+                      rows={radarRows}
+                      subjectStandards={allRadarStandards}
+                      displayMode={ctx.radarMode}
+                      onDisplayModeChange={ctx.setRadarMode}
+                      highlightedExamKey={ctx.highlightedExamKey}
+                      onHighlightExamChange={ctx.setHighlightedExamKey}
+                      focusedAxis={ctx.focusedSubject}
+                      onAxisSelect={(axisKey) => ctx.setFocusedSubject(axisKey)}
+                    />
                   </CardContent>
                 </Card>
               )}

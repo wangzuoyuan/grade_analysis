@@ -157,6 +157,23 @@ function subjectStandard(rowCells: Array<RadarSubjectCell | undefined>): AxisSta
   return rowCells.some((c) => c?.grade_score != null) ? 'grade' : 'percentile'
 }
 
+/** 从完整考试集合预计算各学科轴口径，避免筛选子集时轴单位跳变。 */
+export function resolveRadarSubjectStandards(
+  allRows: ReadonlyArray<RadarExamRow>,
+): Record<string, 'grade' | 'percentile'> {
+  const subjects = new Set<string>()
+  for (const row of allRows) {
+    for (const sub of Object.keys(row.subjects)) subjects.add(sub)
+  }
+  const out: Record<string, 'grade' | 'percentile'> = {}
+  for (const sub of subjects) {
+    out[sub] = allRows.some((r) => r.subjects[sub]?.grade_score != null)
+      ? 'grade'
+      : 'percentile'
+  }
+  return out
+}
+
 /** 悬浮原值文案（不造数：缺前%/等级分/名次一律「—」或缺失原因）。 */
 export function axisRawLabel(axis: AxisDef, row: RadarExamRow): string {
   if (axis.standard === 'total') {
@@ -354,6 +371,7 @@ export function StudentScoreRadar({
   onHighlightExamChange,
   focusedAxis,
   onAxisSelect,
+  subjectStandards,
 }: {
   rows: RadarExamRow[]
   className?: string
@@ -369,6 +387,8 @@ export function StudentScoreRadar({
   focusedAxis?: string | null
   /** 点击读数区某学科时通知外部联动时间线。 */
   onAxisSelect?: (axisKey: string) => void
+  /** 由完整考试集合预计算的学科轴标准；筛选子集时保持轴单位不跳变。 */
+  subjectStandards?: Record<string, 'grade' | 'percentile'>
 }) {
   const [hiddenExams, setHiddenExams] = useState<Set<string>>(() => new Set())
   const [internalDisplayMode, setInternalDisplayMode] = useState<RadarDisplayMode>('overlay')
@@ -405,7 +425,8 @@ export function StudentScoreRadar({
       ),
     ).sort((a, b) => a.localeCompare(b, 'zh'))
     const subjectAxes: AxisDef[] = [...present, ...extras].map((sub) => {
-      const standard = subjectStandard(rows.map((r) => r.subjects[sub]))
+      const standard =
+        subjectStandards?.[sub] ?? subjectStandard(rows.map((r) => r.subjects[sub]))
       const probe: AxisDef = { key: sub, standard, hasValue: true }
       return { key: sub, standard, hasValue: rows.some((r) => radarValue(probe, r) != null) }
     })
@@ -441,7 +462,7 @@ export function StudentScoreRadar({
       radarGroups = [{ caption: null, axes: allAxes }]
     }
     return { axes: allAxes, totalLabels: totalAxes.map((a) => a.key), groups: radarGroups }
-  }, [rows])
+  }, [rows, subjectStandards])
 
   const toggleExam = (key: string) => {
     setHiddenExams((current) => {

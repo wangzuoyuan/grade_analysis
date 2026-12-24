@@ -60,6 +60,7 @@ import {
 } from '@/lib/multi-exam-comparison'
 import { formatCleanNumber, gradeLabelOf, type ComparableDelta } from '@/lib/comparable-series'
 import {
+  resolveRadarSubjectStandards,
   StudentScoreRadar,
   type RadarExamRow,
 } from '@/components/students/StudentScoreRadar'
@@ -614,6 +615,10 @@ export function MultiExamComparisonView({
     [mode, ctx.allExamsChronological, ctx.selectedExams, subjects, totalTypes, academicYearId],
   )
 
+  const allRadarStandards = useMemo(
+    () => resolveRadarSubjectStandards(toRadarExamRows(exams)),
+    [exams],
+  )
   const radarRows = useMemo(() => toRadarExamRows(ctx.selectedExams), [ctx.selectedExams])
   const fullRangeLabel = allRangePresetLabel(activeTerm)
 
@@ -902,6 +907,7 @@ export function MultiExamComparisonView({
           <CardContent>
             <StudentScoreRadar
               rows={radarRows}
+              subjectStandards={allRadarStandards}
               displayMode={ctx.radarMode}
               onDisplayModeChange={ctx.setRadarMode}
               highlightedExamKey={ctx.highlightedExamKey}

@@ -412,6 +412,89 @@ test('双视角接线契约：HomeroomProfileView 与 student/[id] 均接入独�
   assert.match(teachingPage, /listTerms\(academicYearId\)/)
 })
 
+test('Codex 审核回归 P2 #1：班主任自定义雷达插槽透传共享对比状态（聚焦/模式/突出/回调）', () => {
+  const homeroomView = readFileSync(path.join(srcRoot, 'components/students/HomeroomProfileView.tsx'), 'utf8')
+  assert.match(
+    homeroomView,
+    /renderRadarSlot=\{\(ctx\) => \([\s\S]*?<StudentScoreRadar[\s\S]*?subjectStandards=\{allRadarStandards\}[\s\S]*?displayMode=\{ctx\.radarMode\}[\s\S]*?onDisplayModeChange=\{ctx\.setRadarMode\}[\s\S]*?highlightedExamKey=\{ctx\.highlightedExamKey\}[\s\S]*?onHighlightExamChange=\{ctx\.setHighlightedExamKey\}[\s\S]*?focusedAxis=\{ctx\.focusedSubject\}[\s\S]*?onAxisSelect=\{\(axisKey\) => ctx\.setFocusedSubject\(axisKey\)\}/,
+    '班主任雷达插槽必须透传共享对比状态及稳定口径',
+  )
+})
+
+test('Codex 审核回归 P2 #2：任课多科趋势为缺失考次保留占位点，不跨未录入考次连线', () => {
+  const teachingPage = readFileSync(path.join(srcRoot, 'app/student/[id]/page.tsx'), 'utf8')
+  assert.match(teachingPage, /comparisonState\.selectedExams\.map<TeachingArchiveExamInput>/)
+  assert.match(teachingPage, /score: null,\s*gradeScore: null,\s*gradeLabel: null,\s*gradePercentile: null/)
+})
+
+test('Codex 审核回归 P2 #3：筛选考试子集时雷达轴单位按完整考试集合锁定不跳变', () => {
+  const allRows = [
+    {
+      exam_key: 'e1',
+      exam_name: '10月考',
+      exam_date: '2026-10-15',
+      subjects: { 物理: { percentile: 20, grade_score: null } },
+      totals: {},
+    },
+    {
+      exam_key: 'e2',
+      exam_name: '期中考',
+      exam_date: '2026-11-15',
+      subjects: { 物理: { percentile: null, grade_score: 55 } },
+      totals: {},
+    },
+  ]
+  const standards = radarMod.resolveRadarSubjectStandards(allRows)
+  assert.equal(standards['物理'], 'grade')
+
+  // 即使只选中 e1（只有 percentile 无 grade_score），传入完整集合口径后物理仍保持等级分轴且缺失，不跳变为前 20%
+  const subsetHtml = renderToStaticMarkup(
+    React.createElement(radarMod.StudentScoreRadar, {
+      rows: [allRows[0]],
+      subjectStandards: standards,
+    }),
+  )
+  assert.doesNotMatch(subsetHtml, /前 20%/, '不得在取消勾选含等级分的考试后把轴单位跳变为年级前%')
+  assert.match(subsetHtml, /暂无可画雷达的成绩数据/)
+})
+
+test('Codex 审核回归 P2 #4：矩阵相邻变化比较键纳入每场年级，跨年级拒算进退', () => {
+  const crossGradeExams = [
+    {
+      exam_key: 'g2-1',
+      exam_name: '高二期末',
+      exam_label: '高二期末',
+      exam_date: '2026-06-28',
+      grade: 2,
+      subjects: { 语文: { present: true, score: 80, grade_score: null, percentile: 30 } },
+      totals: { 主三门: { present: true, score: 240, rank: 100, percentile: 30 } },
+    },
+    {
+      exam_key: 'g3-1',
+      exam_name: '高三摸底',
+      exam_label: '高三摸底',
+      exam_date: '2026-09-05',
+      grade: 3,
+      subjects: { 语文: { present: true, score: 88, grade_score: null, percentile: 20 } },
+      totals: { 主三门: { present: true, score: 260, rank: 80, percentile: 20 } },
+    },
+  ]
+  const rows = multiExam.buildMultiExamMatrix({
+    mode: 'homeroom',
+    allExams: crossGradeExams,
+    selectedExams: crossGradeExams,
+    subjects: ['语文'],
+    totalTypes: ['主三门'],
+    academicYearId: 2026,
+  })
+  const yuwenDelta = rows.find((r) => r.subject === '语文').cells[1].adjacentDelta
+  const totalDelta = rows.find((r) => r.totalType === '主三门').cells[1].adjacentDelta
+  assert.equal(yuwenDelta.comparable, false, '跨年级学科行必须拒算相邻变化')
+  assert.match(yuwenDelta.reason, /年级变化/)
+  assert.equal(totalDelta.comparable, false, '跨年级总分行必须拒算相邻变化')
+  assert.match(totalDelta.reason, /年级变化/)
+})
+
 test('审核回归 P1：叠加雷达悬停按当前轴列出全部可见考次与突出标记，切换突出或隐藏第一场后读数仍准确对应', () => {
   const rows = [
     {
