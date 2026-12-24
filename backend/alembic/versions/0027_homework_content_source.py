@@ -19,7 +19,9 @@ import sqlalchemy as sa  # noqa: F401（与迁移链其他文件保持一致的�
 from alembic import op
 
 revision = "0027"
-down_revision = "0024"
+# 0025 = #38（B6 预警反馈，已合入 main）；0026 = #41（AI 模型连接，未合）。
+# 合并前始终串到最新 main head：若 0026 先于本 PR 合入，此处将再次串联。
+down_revision = "0025"
 branch_labels = None
 depends_on = None
 
