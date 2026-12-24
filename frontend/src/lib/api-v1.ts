@@ -1630,9 +1630,24 @@ export interface AcademicYear {
   end_date: string
 }
 
+export interface SharedTermItem {
+  id: number
+  academic_year_id: number
+  name: string
+  start_date: string
+  end_date: string
+}
+
 /** GET /api/v1/shared/academic-years */
 export function listAcademicYears(): Promise<{ years: AcademicYear[] }> {
   return request<{ years: AcademicYear[] }>(`${API_V1_BASE}/shared/academic-years`)
+}
+
+/** GET /api/v1/shared/terms?academic_year_id= */
+export function listTerms(academicYearId: number): Promise<{ terms: SharedTermItem[] }> {
+  return request<{ terms: SharedTermItem[] }>(
+    withQuery(`${API_V1_BASE}/shared/terms`, { academic_year_id: academicYearId }),
+  )
 }
 
 /** POST /api/v1/shared/academic-years 的请求体：重名 422；建年后不自动建班。 */
@@ -1982,10 +1997,12 @@ export interface StudentReportResponse {
 export function getStudentReport(
   personId: PersonId,
   academicYearId?: number,
+  termId?: number,
 ): Promise<StudentReportResponse> {
   return request<StudentReportResponse>(
     withQuery(`${API_V1_BASE}/homeroom/students/${encodeURIComponent(String(personId))}/report`, {
       academic_year_id: academicYearId,
+      term_id: termId,
     }),
   )
 }

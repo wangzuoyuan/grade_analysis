@@ -16,7 +16,7 @@
  * - 排名注明实际列（原始分）、参照群体、有效分母与同分规则（1、2、2、4）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import {
@@ -38,8 +38,10 @@ import {
 } from 'lucide-react'
 
 import {
+  homeworkSemesters,
   fetchStudent,
   fetchTeachingStudents,
+  listTerms,
   type StudentProfile,
   type TeachingStudentsResponse,
 } from '@/lib/api-v1'
@@ -48,6 +50,7 @@ import {
   buildTeachingStudentMetricOptions,
   buildTeachingStudentRankSeries,
   buildTeachingStudentSeries,
+  disambiguateExamLabels,
   formatMetricValue,
   formatRankProvenance,
   gradeLabelOf,
@@ -60,6 +63,15 @@ import {
   type ComparableMetricOption,
   type TeachingArchiveExamInput,
 } from '@/lib/comparable-series'
+import {
+  MultiExamComparisonView,
+  useMultiExamComparisonState,
+} from '@/components/students/MultiExamComparisonView'
+import {
+  orderSubjectsCanonically,
+  type MultiExamRecord,
+  type TermWindow,
+} from '@/lib/multi-exam-comparison'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -182,12 +194,14 @@ export default function StudentPage() {
   const params = useParams<{ id: string }>()
   const rawId = Array.isArray(params?.id) ? params?.id[0] : params?.id
   const personId = rawId != null && /^\d+$/.test(rawId) ? Number(rawId) : null
-  const { filter, generation, mode } = useWorkspace()
+  const { filter, setFilter, generation, mode } = useWorkspace()
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
   const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
+  const [terms, setTerms] = useState<TermWindow[]>([])
+  const [localTermId, setLocalTermId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -261,6 +275,83 @@ export default function StudentPage() {
   const academicYearId =
     profile?.metadata?.scope?.academic_year_id ??
     (typeof scopeQ.academic_year_id === 'number' ? scopeQ.academic_year_id : null)
+
+  // 加载当前学年学期目录（优先 /shared/terms；若为空则回退 /homework/semesters 非假期条目）
+  useEffect(() => {
+    if (academicYearId == null) {
+      setTerms([])
+      return
+    }
+    let cancelled = false
+    listTerms(academicYearId)
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.terms && res.terms.length > 0) {
+          setTerms(
+            res.terms.map((t) => ({
+              id: t.id,
+              name: t.name,
+              start_date: t.start_date,
+              end_date: t.end_date,
+              is_shared_term: true,
+            })),
+          )
+          return
+        }
+        try {
+          const hw = await homeworkSemesters(academicYearId)
+          if (cancelled) return
+          setTerms(
+            (hw.semesters ?? [])
+              .filter((s) => !/暑假|寒假|假期/.test(s.name))
+              .map((s, idx) => ({
+                id: s.id != null ? `hw:${s.id}` : `hw-auto:${idx}`,
+                name: s.name,
+                start_date: s.start_date,
+                end_date: s.end_date,
+                is_shared_term: false,
+              })),
+          )
+        } catch {
+          if (!cancelled) setTerms([])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTerms([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [academicYearId])
+
+  const activeTerm = useMemo<TermWindow | null>(() => {
+    if (scopeQ.term_id != null) {
+      const matched = terms.find((t) => t.is_shared_term && Number(t.id) === scopeQ.term_id)
+      if (matched) return matched
+    }
+    if (localTermId != null) {
+      return terms.find((t) => String(t.id) === localTermId) ?? null
+    }
+    return null
+  }, [terms, scopeQ.term_id, localTermId])
+
+  const handleSelectTerm = useCallback(
+    (term: TermWindow | null) => {
+      if (term == null) {
+        setLocalTermId(null)
+        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+        return
+      }
+      if (term.is_shared_term && typeof term.id === 'number') {
+        setLocalTermId(null)
+        setFilter({ term_id: term.id })
+      } else {
+        setLocalTermId(String(term.id))
+        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+      }
+    },
+    [filter.term_id, setFilter],
+  )
   const teachingClassId =
     typeof scopeQ.teaching_class_id === 'number'
       ? scopeQ.teaching_class_id
@@ -365,6 +456,110 @@ export default function StudentPage() {
     saveRememberedMetric(scopePreferenceKey, metricId)
   }
 
+  const teachingSubjects = useMemo(
+    () => orderSubjectsCanonically(scoreTrend.map((p) => p.subject)),
+    [scoreTrend],
+  )
+
+  const multiExamRecords = useMemo<MultiExamRecord[]>(() => {
+    const byExam = new Map<string, Omit<MultiExamRecord, 'exam_label'>>()
+    for (const p of scoreTrend) {
+      let rec = byExam.get(p.examKey)
+      if (!rec) {
+        rec = {
+          exam_key: p.examKey,
+          exam_name: p.examName,
+          exam_date: p.examDate,
+          grade: p.grade,
+          subjects: {},
+          totals: {},
+        }
+        byExam.set(p.examKey, rec)
+      }
+      const pct =
+        p.gradePercentile != null
+          ? Math.round((p.gradePercentile > 1 ? p.gradePercentile : p.gradePercentile * 100) * 100) / 100
+          : null
+      rec.subjects[p.subject] = {
+        present: true,
+        score: p.score,
+        grade_score: p.gradeScore,
+        grade_label: p.gradeLabel,
+        percentile: pct,
+        rank: p.rank,
+        rank_denominator: p.rankDenominator,
+      }
+    }
+    const list = Array.from(byExam.values())
+    list.sort(
+      (a, b) =>
+        (a.exam_date ?? '').localeCompare(b.exam_date ?? '') ||
+        a.exam_name.localeCompare(b.exam_name) ||
+        a.exam_key.localeCompare(b.exam_key),
+    )
+    return disambiguateExamLabels(list)
+  }, [scoreTrend])
+
+  const comparisonState = useMultiExamComparisonState({
+    mode: 'teaching',
+    personId: personId ?? 'none',
+    academicYearId,
+    activeTerm,
+    exams: multiExamRecords,
+    subjects: teachingSubjects,
+  })
+
+  const selectedScoreTrend = useMemo(() => {
+    const targetSubject =
+      teachingSubjects.length > 1 && comparisonState.focusedSubject
+        ? comparisonState.focusedSubject
+        : subject
+    const byExamAndSubject = new Map<string, TeachingArchiveExamInput>()
+    for (const p of scoreTrend) {
+      if (!targetSubject || p.subject === targetSubject) {
+        byExamAndSubject.set(p.examKey, p)
+      }
+    }
+    return comparisonState.selectedExams.map<TeachingArchiveExamInput>((exam) => {
+      const existing = byExamAndSubject.get(exam.exam_key)
+      if (existing) {
+        return {
+          ...existing,
+          examName: exam.exam_label,
+        }
+      }
+      return {
+        examKey: exam.exam_key,
+        examName: exam.exam_label,
+        examDate: exam.exam_date,
+        academicYearId,
+        grade: exam.grade ?? inferredGrade,
+        subject: targetSubject ?? subject ?? '',
+        score: null,
+        gradeScore: null,
+        gradeLabel: null,
+        gradePercentile: null,
+        xuejiRank: null,
+        rank: null,
+        rankDenominator: null,
+        rankRule: null,
+        populationKey: null,
+        applicableClassIds: null,
+        populationLabel: null,
+        classLabel: null,
+        sourceDomain: 'teaching',
+      }
+    })
+  }, [
+    scoreTrend,
+    comparisonState.selectedExams,
+    comparisonState.focusedSubject,
+    teachingSubjects.length,
+    subject,
+    academicYearId,
+    inferredGrade,
+  ])
+
   // A2：KPI 卡片、趋势折线与明细变化严格共用同一条可比序列，绝不混用等级分与原始分、绝不跨缺口算变化
   const metricSeries = useMemo(() => {
     if (!activeMetricOption) return null
@@ -376,6 +571,32 @@ export default function StudentPage() {
       populationLabel,
     })
   }, [scoreTrend, activeMetricOption, academicYearId, inferredGrade, subject, referenceGroup, populationLabel])
+
+  // B1 (#8)：单科趋势图与多场矩阵/雷达严格共享同一考试选择（时间有序）
+  const selectedMetricSeries = useMemo(() => {
+    if (!activeMetricOption) return null
+    const trendSubject =
+      teachingSubjects.length > 1 && comparisonState.focusedSubject
+        ? comparisonState.focusedSubject
+        : subject
+    return buildTeachingStudentSeries(selectedScoreTrend, activeMetricOption, {
+      academicYearId,
+      grade: inferredGrade,
+      subject: trendSubject,
+      referenceGroup,
+      populationLabel,
+    })
+  }, [
+    selectedScoreTrend,
+    activeMetricOption,
+    academicYearId,
+    inferredGrade,
+    subject,
+    teachingSubjects.length,
+    comparisonState.focusedSubject,
+    referenceGroup,
+    populationLabel,
+  ])
 
   const rankSeries = useMemo(
     () =>
@@ -447,7 +668,7 @@ export default function StudentPage() {
   const latestRankPoint = rankSeries.latestPoint
   const latestRankDelta = rankSeries.latestAdjacentDelta
   const latestRankMeta = latestRankPoint?.meta.rankMeta ?? null
-  const hasTrendData = (metricSeries?.validCount ?? 0) > 0
+  const hasTrendData = ((selectedMetricSeries ?? metricSeries)?.validCount ?? 0) > 0
   const isPercentileAxis = activeMetricOption?.unit === 'percent_rank'
   const showGradeColumn = inferredGrade !== 1 || scoreTrend.some((p) => p.gradeScore != null)
   const showPercentileColumn =
@@ -586,122 +807,156 @@ export default function StudentPage() {
         <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />
       )}
 
-      {/* 单科趋势图（按可比标识锁定指标，支持显式切换并记忆，缺指标/换口径断线） */}
-      <Card>
-        <CardHeader className="space-y-2">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                <span>{subject ? `${subject}` : '单科'}成绩趋势</span>
-                {activeMetricOption && (
-                  <Badge variant="secondary" className="text-xs font-normal">
-                    {activeMetricOption.label}
-                  </Badge>
-                )}
-              </CardTitle>
-              {activeMetricOption && (
-                <CardDescription className="mt-1 text-xs">
-                  {activeMetricOption.description}
-                </CardDescription>
-              )}
-            </div>
-            {metricOptions.length > 1 && (
-              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择单科趋势指标">
-                {metricOptions.map((opt) => {
-                  const active = activeMetricOption?.id === opt.id
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => handleSelectMetric(opt.id)}
-                      className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                        active
-                          ? 'border-brand-500 bg-brand-50 font-medium text-brand-700'
-                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                      }`}
-                    >
-                      {opt.shortLabel}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {hasTrendData && metricSeries && activeMetricOption ? (
-            <>
-              <ResponsiveContainer width="100%" height={280}>
-                <LineChart data={metricSeries.chartRows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
-                  <RXAxis dataKey="exam" tick={{ fontSize: 11 }} />
-                  {isPercentileAxis ? (
-                    <RYAxis domain={[0, 100]} reversed ticks={[0, 25, 50, 75, 100]} interval={0} tickFormatter={(v: number) => `${v}%`} tick={{ fontSize: 11 }} width={50} />
+      {/* B1 (#8) 联动多场考试矩阵、雷达图与单科趋势（任课视角共享同一考试选择） */}
+      {(multiExamRecords.length > 0 || activeTerm != null) && personId != null ? (
+        <MultiExamComparisonView
+          mode="teaching"
+          personId={personId}
+          academicYearId={academicYearId}
+          exams={multiExamRecords}
+          subjects={teachingSubjects}
+          terms={terms}
+          activeTerm={activeTerm}
+          onSelectTerm={handleSelectTerm}
+          state={comparisonState}
+          renderTrendSlot={() => {
+            const activeSeries = selectedMetricSeries ?? metricSeries
+            const activeSubjectLabel =
+              teachingSubjects.length > 1 && comparisonState.focusedSubject
+                ? comparisonState.focusedSubject
+                : subject
+            return (
+              <Card>
+                <CardHeader className="space-y-2">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+                        <span>{activeSubjectLabel ? `${activeSubjectLabel}` : '单科'}成绩趋势</span>
+                        {activeMetricOption && (
+                          <Badge variant="secondary" className="text-xs font-normal">
+                            {activeMetricOption.label}
+                          </Badge>
+                        )}
+                        <Badge variant="outline" className="text-xs font-normal text-slate-500">
+                          同步 {comparisonState.selectedExams.length} 场
+                        </Badge>
+                      </CardTitle>
+                      {activeMetricOption && (
+                        <CardDescription className="mt-1 text-xs">
+                          {activeMetricOption.description}
+                        </CardDescription>
+                      )}
+                    </div>
+                    {metricOptions.length > 1 && (
+                      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择单科趋势指标">
+                        {metricOptions.map((opt) => {
+                          const active = activeMetricOption?.id === opt.id
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => handleSelectMetric(opt.id)}
+                              className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                                active
+                                  ? 'border-brand-500 bg-brand-50 font-medium text-brand-700'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                              }`}
+                            >
+                              {opt.shortLabel}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {hasTrendData && activeSeries && activeMetricOption ? (
+                    <>
+                      <ResponsiveContainer width="100%" height={280}>
+                        <LineChart data={activeSeries.chartRows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
+                          <RXAxis dataKey="exam" tick={{ fontSize: 11 }} />
+                          {isPercentileAxis ? (
+                            <RYAxis domain={[0, 100]} reversed ticks={[0, 25, 50, 75, 100]} interval={0} tickFormatter={(v: number) => `${v}%`} tick={{ fontSize: 11 }} width={50} />
+                          ) : (
+                            <RYAxis
+                              domain={activeMetricOption.yAxisDomain}
+                              reversed={activeMetricOption.yAxisReversed}
+                              ticks={activeMetricOption.yAxisTicks}
+                              tick={{ fontSize: 11 }}
+                              width={50}
+                            />
+                          )}
+                          <RTooltip
+                            contentStyle={{ fontSize: 12 }}
+                            labelFormatter={(label) => String(label)}
+                            formatter={(value) => {
+                              const num = typeof value === 'number' ? value : Number(value)
+                              if (!Number.isFinite(num)) return [DASH, activeMetricOption.label]
+                              return [formatMetricValue(num, activeMetricOption.unit), activeMetricOption.label]
+                            }}
+                          />
+                          {activeSeries.segmentKeys.map((segKey) => (
+                            <Line
+                              key={segKey}
+                              type="monotone"
+                              dataKey={segKey}
+                              name={activeMetricOption.label}
+                              connectNulls={false}
+                              stroke="#1f7fd6"
+                              strokeWidth={2}
+                              dot={{ r: 3.5 }}
+                              isAnimationActive={false}
+                            />
+                          ))}
+                        </LineChart>
+                      </ResponsiveContainer>
+
+                      {activeSeries.breakNotices.length > 0 && (
+                        <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
+                          <p className="font-medium">
+                            缺指标 / 换口径断线说明（共 {activeSeries.breakNotices.length} 处，绝不跨缺口计算相邻变化）：
+                          </p>
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
+                            {activeSeries.breakNotices.map((notice, idx) => (
+                              <li key={`${notice.examName}-${idx}`}>
+                                · {notice.examName}：{notice.reason}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <p className="text-xs text-slate-400">
+                        {activeMetricOption.description} 切换指标后系统会按当前学段与学科范围自动记忆。
+                      </p>
+                    </>
                   ) : (
-                    <RYAxis
-                      domain={activeMetricOption.yAxisDomain}
-                      reversed={activeMetricOption.yAxisReversed}
-                      ticks={activeMetricOption.yAxisTicks}
-                      tick={{ fontSize: 11 }}
-                      width={50}
+                    <EmptyState
+                      title={`暂无「${activeMetricOption?.label ?? '该指标'}」趋势数据`}
+                      hint={
+                        metricOptions.length > 1
+                          ? '当前所选指标在所选考试中均为空，可切换上方其他独立指标或扩大考试范围查看（不同指标绝不混连）。'
+                          : '当前所选考试记录缺少该指标，请在成绩导入时上传对应列。'
+                      }
                     />
                   )}
-                  <RTooltip
-                    contentStyle={{ fontSize: 12 }}
-                    labelFormatter={(label) => String(label)}
-                    formatter={(value) => {
-                      const num = typeof value === 'number' ? value : Number(value)
-                      if (!Number.isFinite(num)) return [DASH, activeMetricOption.label]
-                      return [formatMetricValue(num, activeMetricOption.unit), activeMetricOption.label]
-                    }}
-                  />
-                  {metricSeries.segmentKeys.map((segKey) => (
-                    <Line
-                      key={segKey}
-                      type="monotone"
-                      dataKey={segKey}
-                      name={activeMetricOption.label}
-                      connectNulls={false}
-                      stroke="#1f7fd6"
-                      strokeWidth={2}
-                      dot={{ r: 3.5 }}
-                      isAnimationActive={false}
-                    />
-                  ))}
-                </LineChart>
-              </ResponsiveContainer>
-
-              {metricSeries.breakNotices.length > 0 && (
-                <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
-                  <p className="font-medium">
-                    缺指标 / 换口径断线说明（共 {metricSeries.breakNotices.length} 处，绝不跨缺口计算相邻变化）：
-                  </p>
-                  <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
-                    {metricSeries.breakNotices.map((notice, idx) => (
-                      <li key={`${notice.examName}-${idx}`}>
-                        · {notice.examName}：{notice.reason}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              <p className="text-xs text-slate-400">
-                {activeMetricOption.description} 切换指标后系统会按当前学段与学科范围自动记忆。
-              </p>
-            </>
-          ) : (
-            <EmptyState
-              title={`暂无「${activeMetricOption?.label ?? '该指标'}」趋势数据`}
-              hint={
-                metricOptions.length > 1
-                  ? '当前所选指标在已导入考试中均为空，可切换上方其他独立指标查看（不同指标绝不混连）。'
-                  : '当前考试记录缺少该指标，请在成绩导入时上传对应列。'
-              }
-            />
-          )}
-        </CardContent>
-      </Card>
+                </CardContent>
+              </Card>
+            )
+          }}
+        />
+      ) : (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{subject ? `${subject}` : '单科'}成绩趋势</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <EmptyState title="暂无考试记录" hint="导入该生考试成绩后即可查看多场矩阵、雷达与单科趋势。" />
+          </CardContent>
+        </Card>
+      )}
 
       {/* 历次考试明细（与趋势共用同一可比序列，展示严格相邻变化与排名口径） */}
       <Card>
