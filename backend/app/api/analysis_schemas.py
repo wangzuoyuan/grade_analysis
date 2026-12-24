@@ -207,6 +207,11 @@ class FocusBandConfig(BaseModel):
     subject_weakness_diff: float
     progress_rank_threshold: int
     volatility_rank_threshold: int
+    # A5 / #7：波动须有方向反转（两段各 ≥ volatility_min_swing）；稳定优秀
+    # 至少 stable_min_points 场；严重偏科需同科连续 imbalance_min_consecutive 场
+    volatility_min_swing: int = 50
+    stable_min_points: int = 3
+    imbalance_min_consecutive: int = 2
 
 
 class HomeroomFocusStudent(BaseModel):
@@ -221,6 +226,11 @@ class HomeroomFocusStudent(BaseModel):
     rank_change: Optional[int] = None
     rank_range: Optional[int] = None
     exam_count: int = 1
+    # A5 / #7 审核修复：进退步与极差比较前先锁定同一排名列（学籍排名 / 年级排名
+    # 参照群体不同，不跨列相减）。rank_column 是实际取值列；锁定的不是该生默认
+    # 优先列、或有场次因只有另一列名次未参与时，rank_note 给出说明
+    rank_column: Optional[str] = None
+    rank_note: Optional[str] = None
 
 
 class HomeroomFocusResponse(BaseModel):
@@ -228,6 +238,8 @@ class HomeroomFocusResponse(BaseModel):
     exam_name: str
     total_type: str = "主三门"
     basis: str = "school_rank_and_grade_percentile"
+    # A5 / #7：判定规则版本（供回看与反馈）
+    rules_version: Optional[str] = None
     config: FocusBandConfig
     students: List[HomeroomFocusStudent] = Field(default_factory=list)
     coverage: Optional[ScoreCoverage] = None

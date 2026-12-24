@@ -1,6 +1,9 @@
 # 阈值配置（与metric-definitions.md保持同步）
 PROGRESS_RANK_THRESHOLD = 80
 VOLATILITY_RANK_THRESHOLD = 120
+# 判「波动」的幅度证据（A5 / #7）：极差只描述跨度；名次序列出现方向反转
+# 且相邻两段各达到该名次变化，才判波动风险。单调改善/下滑不再误报波动。
+VOLATILITY_MIN_SWING_RANK = 50
 SUBJECT_PCT_THRESHOLD = 0.10
 
 # 名次段定义（基于学籍排名）——以下为出厂默认值，运行时以数据库 AnalysisConfig 为准

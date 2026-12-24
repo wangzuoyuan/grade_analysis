@@ -1,7 +1,7 @@
 from collections import Counter
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
-from typing import Optional
+from typing import Dict, List, Optional
 
 router = APIRouter(tags=["analysis"])
 
@@ -666,7 +666,24 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
 
     all_totals = query.all()
 
+    # 本场各科成绩一次读齐（姓名、班级与同场偏科判定都用它），不逐生查库
+    from app.analysis.legacy_evidence import iter_student_chunks, load_weakness_history
+
+    subjects_by_student: Dict[str, List[SubjectScore]] = {}
+    for chunk in iter_student_chunks([t.student_id for t in all_totals]):
+        for s in (
+            db.query(SubjectScore)
+            .filter(
+                SubjectScore.exam_id == exam_id,
+                SubjectScore.student_id.in_(chunk),
+            )
+            .order_by(SubjectScore.id)
+        ):
+            subjects_by_student.setdefault(s.student_id, []).append(s)
+
     focus_list = []
+    candidates: Dict[str, List[str]] = {}
+    pending = []
 
     for t in all_totals:
         student_id = t.student_id
@@ -676,11 +693,8 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
             continue
         rank = tfv.year_rank
 
-        # 获取该生各科成绩用于偏科检测
-        subject_scores = db.query(SubjectScore).filter(
-            SubjectScore.exam_id == exam_id,
-            SubjectScore.student_id == student_id
-        ).all()
+        # 该生各科成绩用于偏科检测
+        subject_scores = subjects_by_student.get(student_id, [])
 
         # 获取姓名
         name = student_id
@@ -706,15 +720,22 @@ async def get_focus_list(exam_id: int, class_num: Optional[int] = None):
             valid_subj_pcts,
             tfv.grade_percentile,
         )
-        issues.extend(f"严重偏科({subject})" for subject in weak_subjects)
+        # A5 / #7：相对弱科需同科多场可比——单场只有本场差距，不判「严重偏科」
+        if weak_subjects:
+            candidates[student_id] = weak_subjects
+        pending.append((student_id, name, class_num_value, rank, tfv.score, issues, weak_subjects))
 
+    # 历史证据一次批量读齐，再在内存里判定各候选学科是否连续偏科
+    history = load_weakness_history(db, exam_id, candidates)
+    for student_id, name, class_num_value, rank, score, issues, weak_subjects in pending:
+        issues.extend(f"严重偏科({subject})" for subject in history.confirmed(student_id, weak_subjects))
         if issues:
             focus_list.append({
                 "student_id": student_id,
                 "name": name,
                 "class_num": class_num_value,
                 "xueji_rank": rank,
-                "total_score": tfv.score,
+                "total_score": score,
                 "issues": issues,
             })
 
@@ -1447,7 +1468,11 @@ async def compare_classes(exam_id: Optional[int] = None):
 async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
     """单科薄弱名单 - Step 5"""
     from app.db.models import SessionLocal, SubjectScore, TotalScore
-    from app.analysis.definitions import evaluate_fact_validity, subject_weakness_subjects
+    from app.analysis.definitions import (
+        evaluate_fact_validity,
+        pct_point_diff,
+        subject_weakness_subjects,
+    )
 
     db = SessionLocal()
 
@@ -1510,7 +1535,8 @@ async def subject_weakness(exam_id: int, class_num: Optional[int] = None):
                     "subject": s.subject,
                     "raw_score": sfv.score,
                     "grade_percentile": sfv.grade_percentile,
-                    "diff": round(sfv.grade_percentile - main_pct, 3),
+                    # 本场差距（百分点定点值）：这是事实层，不是「严重偏科」判定
+                    "diff": pct_point_diff(sfv.grade_percentile, main_pct),
                 })
 
     weakness_list.sort(key=lambda x: x["grade_percentile"])

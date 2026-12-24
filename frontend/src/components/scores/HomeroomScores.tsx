@@ -2548,6 +2548,7 @@ export function HomeroomScores() {
                       <CardDescription>
                         主三门名次标注明显进退步、波动、临界段、薄弱段与稳定优秀（名次按学籍代码取列：学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名）；单科年级百分位较主三门落后 20 个百分点时标注严重偏科。
                         {focus ? ` 当前明显进退步阈值 ${String(focus.config.progress_rank_threshold)} 名，波动阈值 ${String(focus.config.volatility_rank_threshold)} 名；临界段 ${String(focus.config.critical_min)}–${String(focus.config.critical_max)} 名，薄弱段从 ${String(focus.config.weak_min)} 名起。` : ''}
+                        {focus ? ` 波动须名次先退后进或先进后退（相邻各变 ≥${String(focus.config.volatility_min_swing ?? 50)} 名），只朝一个方向变化不算波动；稳定优秀须最近一场在高分段、近 ${String(focus.config.stable_min_points ?? 3)} 场名次极差小于波动阈值；严重偏科须同科连续 ${String(focus.config.imbalance_min_consecutive ?? 2)} 场均达到该差距（中间缺考或未导入即中断）。` : ''}
                       </CardDescription>
                       {focusCoverageText ? (
                         <p className="text-xs text-slate-500">{focusCoverageText}</p>
@@ -2611,6 +2612,7 @@ export function HomeroomScores() {
                                           : `较前次${student.rank_change >= 0 ? '前进' : '后退'} ${String(Math.abs(student.rank_change))} 名`}
                                         {student.rank_change != null && student.rank_range != null ? '；' : ''}
                                         {student.rank_range == null ? '' : `近 ${String(student.exam_count)} 次排名极差 ${String(student.rank_range)} 名`}
+                                        {student.rank_note ? `（${student.rank_note}）` : ''}
                                       </p>
                                     ) : null}
                                   </TableCell>

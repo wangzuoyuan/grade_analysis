@@ -92,8 +92,22 @@ test('P2-C2：数据缺失态如实显示（不伪造、不估算）', () => {
   assert.match(card, /行动摘要暂不可用（数据缺失）/, '请求失败缺失态')
   assert.match(card, /不做估算填充/, '缺失态不填充承诺')
   assert.match(card, /当前范围暂无学生，无法生成行动摘要/, '范围无学生空态')
-  assert.match(card, /当前无综合风险\/持续下滑\/临界下滑\/作业风险学生/, '优先关注为空空态')
+  assert.match(card, /当前无成绩下滑或作业缺交的学生/, '优先关注为空空态（A5 / #7：按事实口径描述）')
   assert.match(card, /不构成因果或提分保证/, '免责措辞（红线：不表述为因果/保证）')
+})
+
+test('A5 / #7：优先关注按事实选人并列展示，不再按类型排优先级', () => {
+  // 综合风险型、类型优先级排序随 #7 取消：理由=事实句逐条并列，排序由后端给出
+  // （负向断言针对去注释源码，不误伤说明文档里的口径引用）
+  assert.doesNotMatch(cardCode, /综合风险/, '不得再出现「综合风险」类型表述')
+  assert.doesNotMatch(cardCode, /排序：综合风险/, '不得再声明类型优先级排序')
+  assert.match(card, /优先关注＝有成绩下滑或作业缺交事实的学生/, '入选口径=下降事实 + 作业事实')
+  assert.match(card, /不按类型排优先级/, '排序说明与后端一致（事实条数优先）')
+  assert.match(card, /item\.reasons\.length > 0/, '理由逐条并列，无理由时如实说明')
+  assert.match(card, /暂无判定依据说明/, '无理由兜底如实说明')
+  assert.match(card, /fact_codes\?: string\[\]/, '优先关注条目携带事实码（与理由同序）')
+  assert.match(card, /rules_version\?: string/, '响应携带事实规则版本')
+  assert.match(card, /thresholds\?: Record<string, unknown>/, '响应携带规则阈值快照')
 })
 
 test('P2-C2：homeroom 首页装配行动卡且置顶（优先关注列表在页首）', () => {

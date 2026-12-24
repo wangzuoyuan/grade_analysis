@@ -70,6 +70,14 @@ def test_selects_reasons_not_low_score_and_deduplicates(client, attention_world,
     a=next(s for s in d["students"] if s["person_id"]==w.pids[0])
     assert a["priority"]==10 and set(a["categories"])=={"learning","homework"}
     assert {s["code"] for s in a["signals"]}=={"continuous_decline","missing"}
+    # A5 / #7：定点比较后文案与 severity 须还原到原值单位（92→86→80 累计 12，门槛 3）
+    learning = next(s for s in a["signals"] if s["code"]=="continuous_decline")
+    unit = "个百分点" if grade == 1 else "个等级分"
+    threshold = d["settings"]["percentile_drop"] if grade == 1 else d["settings"]["grade_score_drop"]
+    assert learning["detail"] == f"连续两次下降，三场累计下降12{unit}"
+    assert learning["severity"] == pytest.approx(12 / threshold)
+    assert learning["rules_version"] == "facts-v1" and learning["source"] == "score_fact"
+    assert learning["threshold"] == threshold and learning["evidence_count"] == 3
     assert w.pids[1] not in [s["person_id"] for s in d["students"]]  # stable low, no goal
     assert next(g for g in d["gaps"] if g["person_id"]==w.pids[2])["reason"] in ("grade_score_missing","percentile_missing")
     assert a["timeline"][-1]["basis"]==("grade_percentile" if grade==1 else "grade_score")

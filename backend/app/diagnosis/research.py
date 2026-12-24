@@ -114,6 +114,8 @@ EXCLUDE_MISSING_EXAM = "missing_exam"      # 缺考或指标字段缺失（有�
 EXCLUDE_NO_DATA = "no_data"                # 两场均无可读事实
 EXCLUDE_TRANSFERRED_OUT = "transferred_out"  # 已离班（建档时在班、查询时点已不在当期名册）
 
+# 11 个历史类型名：A5 / #7 起只作队列筛选的兼容口径（含综合风险型），
+# 成员按事实引擎的 legacy_types 判定，顺序只决定队列清单的排列。
 _B2_TYPE_ORDER = (
     "持续进步型",
     "短期下滑型",
@@ -350,9 +352,10 @@ def cohort_list(db: Session, ctx: WorkspaceContext, academic_year_id: int) -> di
             features = row.get("features")
             if not isinstance(features, dict):
                 continue  # 无 features 的行不编造（缺失纪律）
-            main_type = classify_student(features).get("main_type")
-            if main_type:
-                members_by_type.setdefault(main_type, []).append(row.get("person_id"))
+            # A5 / #7：按历史类型兼容口径选人（任一历史类型命中即入选），
+            # 不再依赖已取消的「唯一主类型」
+            for type_name in classify_student(features).get("legacy_types") or []:
+                members_by_type.setdefault(type_name, []).append(row.get("person_id"))
         for type_name in _B2_TYPE_ORDER:
             pids = sorted(members_by_type.get(type_name, []))
             if not pids:
@@ -429,17 +432,17 @@ def _members_of(db: Session, ctx: WorkspaceContext, parsed: dict, academic_year_
         return in_scope, transferred, {}
 
     # 类型队列：B1 class_features（考试锚点重算）+ B2 classify_student
-    # （与 types 端点同管道），成员 = 主类型命中者；日期不可解析时
-    # class_features 回退当前时点（basis 如实标注）
+    # （与 types 端点同管道），成员 = 历史类型兼容口径命中者（A5 / #7）；
+    # 日期不可解析时 class_features 回退当前时点（basis 如实标注）
     cls = class_features(db, ctx, academic_year_id, anchor_exam=parsed["exam_name"])
     members: List[int] = []
     for row in cls.get("students") or []:
         features = row.get("features")
         if not isinstance(features, dict):
             continue
-        if row.get("person_id") in member_set and classify_student(features).get(
-            "main_type"
-        ) == parsed["type_name"]:
+        if row.get("person_id") in member_set and parsed["type_name"] in (
+            classify_student(features).get("legacy_types") or []
+        ):
             members.append(row["person_id"])
     return sorted(members), [], {"anchor": cls.get("anchor") or {}}
 
@@ -629,6 +632,8 @@ def outcome_aggregate(
         "rules_version_detail": {
             "features": th.CALC_VERSION,
             "types": th.CALC_VERSION,
+            # A5 / #7：事实规则版本（类型选人已改为历史类型兼容口径）
+            "facts": th.RULES_VERSION,
             "changes": CHANGES_CALC_VERSION,
             "review": REVIEW_CALC_VERSION,
             "research": CALC_VERSION,

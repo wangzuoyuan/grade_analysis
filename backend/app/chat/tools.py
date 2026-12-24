@@ -673,38 +673,58 @@ def focus_list(exam_id: int, category: Optional[str] = None) -> list[dict[str, A
         TotalScore.exam_id == exam_id,
         TotalScore.total_type == "主三门",
     ).all()
-    rows = []
+    # 本场各科成绩一次读齐（姓名与同场偏科判定都用它），不逐生查库
+    from app.analysis.legacy_evidence import iter_student_chunks, load_weakness_history
+
+    subjects_by_student: dict[str, list[SubjectScore]] = {}
+    for chunk in iter_student_chunks([t.student_id for t in totals]):
+        for s in (
+            db.query(SubjectScore)
+            .filter(
+                SubjectScore.exam_id == exam_id,
+                SubjectScore.student_id.in_(chunk),
+            )
+            .order_by(SubjectScore.id)
+        ):
+            subjects_by_student.setdefault(s.student_id, []).append(s)
+
+    pending = []
+    candidates: dict[str, list[str]] = {}
     for total in totals:
         # 共享口径：学籍名次优先、其次年级名次；皆缺 → None（绝不冒充最弱名次）
         rank = resolve_year_rank(total.xueji_rank, total.grade_rank)
-        subjects = db.query(SubjectScore).filter(
-            SubjectScore.exam_id == exam_id,
-            SubjectScore.student_id == total.student_id,
-        ).all()
+        subjects = subjects_by_student.get(total.student_id, [])
         # 展示名兜底到学号时剥前缀；student_id 字段保持原值供回传查询
         name = next((s.name for s in subjects if s.name), display_sid(total.student_id))
         # 临界段/薄弱段（用户自定义阈值；名次不可得 → 不落段）
         issues = band_issues(rank, band_cfg)
-        # 严重偏科（共享口径：单科百分位 − 主三门百分位 ≥ 0.20，任一侧缺失不判）
-        issues.extend(
-            f"严重偏科({subject})"
-            for subject in subject_weakness_subjects(
-                [(s.subject, s.grade_percentile) for s in subjects],
-                total.grade_percentile,
-            )
+        # 严重偏科（共享口径：单科百分位 − 主三门百分位 ≥ 0.20，任一侧缺失不判）；
+        # A5 / #7：需同科多场可比——单场只有本场差距，不判「严重偏科」
+        weak_subjects = subject_weakness_subjects(
+            [(s.subject, s.grade_percentile) for s in subjects],
+            total.grade_percentile,
         )
+        if weak_subjects:
+            candidates[total.student_id] = weak_subjects
+        pending.append((total.student_id, name, rank, issues, weak_subjects))
+
+    # 历史证据一次批量读齐，再在内存里判定各候选学科是否连续偏科
+    history = load_weakness_history(db, exam_id, candidates)
+    rows = []
+    for student_id, name, rank, issues, weak_subjects in pending:
+        issues.extend(f"严重偏科({subject})" for subject in history.confirmed(student_id, weak_subjects))
         if category:
             issues = [issue for issue in issues if category in issue]
         if issues:
-            rows.append({"student_id": total.student_id, "name": name, "xueji_rank": rank, "issues": issues})
+            rows.append({"student_id": student_id, "name": name, "xueji_rank": rank, "issues": issues})
     db.close()
     # 按名次排序（名次不可得的排最后）
     return sorted(rows, key=lambda row: (row["xueji_rank"] is None, row["xueji_rank"] or 0))[:50]
 
 
 def subject_weakness(class_num: int, exam_id: int) -> list[dict[str, Any]]:
-    """本班单科薄弱清单。"""
-    from app.analysis.config import SUBJECT_WEAKNESS_PCT_DIFF
+    """本班单科薄弱清单（本场差距，事实层）。"""
+    from app.analysis.definitions import pct_point_diff, subject_weakness_subjects
     from app.db.models import SubjectScore, TotalScore
     from app.db.models import get_db
 
@@ -721,20 +741,19 @@ def subject_weakness(class_num: int, exam_id: int) -> list[dict[str, Any]]:
     rows = []
     for subject in subjects:
         base = main_pct.get(subject.student_id)
-        if base is None or subject.grade_percentile is None:
+        # 同场偏科判定复用共享口径（百分点定点比较：70/50、60/40、50/30 恰差 20 判定一致）
+        if not subject_weakness_subjects([(subject.subject, subject.grade_percentile)], base):
             continue
-        diff = subject.grade_percentile - base
-        if diff >= SUBJECT_WEAKNESS_PCT_DIFF:
-            rows.append(
-                {
-                    "student_id": subject.student_id,
-                    "name": subject.name,
-                    "subject": subject.subject,
-                    "raw_score": subject.raw_score,
-                    "grade_percentile": subject.grade_percentile,
-                    "diff": round(diff, 3),
-                }
-            )
+        rows.append(
+            {
+                "student_id": subject.student_id,
+                "name": subject.name,
+                "subject": subject.subject,
+                "raw_score": subject.raw_score,
+                "grade_percentile": subject.grade_percentile,
+                "diff": pct_point_diff(subject.grade_percentile, base),
+            }
+        )
     db.close()
     return sorted(rows, key=lambda row: row["grade_percentile"])[:50]
 

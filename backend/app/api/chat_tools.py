@@ -2154,8 +2154,7 @@ def _tool_get_diagnosis_summary(db, snapshot: dict, args: dict) -> dict:
     try:
         from app.diagnosis.features import class_features, student_features
         from app.diagnosis.types import classify_student
-    except ImportError:
-        # 待接线点：P1-B1/B2 合并后此分支自然失效（import 成立即走下方
+    except ImportError:        # 待接线点：P1-B1/B2 合并后此分支自然失效（import 成立即走下方
         # 真实数据路径），主控接线时无需改动本工具。
         return {
             "error": "not_available",
@@ -2188,12 +2187,16 @@ def _tool_get_diagnosis_summary(db, snapshot: dict, args: dict) -> dict:
             )
     if person_id is not None:
         features = student_features(db, scope, person_id, year_id)
+        types = classify_student(features)
         return {
             "summary_kind": "student",
             "academic_year_id": year_id,
             "calc_version": "p1-v1",
+            # A5 / #7：事实规则版本（types.facts 是判定输出；main_type /
+            # secondary_tags 仅为旧客户端兼容投影）
+            "rules_version": types.get("rules_version"),
             "features": features,
-            "types": classify_student(features),
+            "types": types,
         }
     cls = class_features(db, scope, year_id)
     # class_features 每生列表键名契约注释未冻结（§2 仅写「每生 features 的
@@ -2204,24 +2207,29 @@ def _tool_get_diagnosis_summary(db, snapshot: dict, args: dict) -> dict:
         or (cls.get("features") if isinstance(cls, dict) else None)
         or []
     )
+    types_by_person = [
+        {
+            "person_id": (row or {}).get("person_id"),
+            # B1 class_features 的行为 {person_id, name, features} 包装；
+            # 裸 features dict（无 features 键）按原样传入。
+            "types": classify_student(
+                (row or {}).get("features")
+                if isinstance((row or {}).get("features"), dict)
+                else (row or {})
+            ),
+        }
+        for row in rows
+    ]
     return {
         "summary_kind": "class",
         "academic_year_id": year_id,
         "calc_version": "p1-v1",
+        "rules_version": next(
+            (row["types"].get("rules_version") for row in types_by_person if row["types"].get("rules_version")),
+            None,
+        ),
         "class_features": cls,
-        "types_by_person": [
-            {
-                "person_id": (row or {}).get("person_id"),
-                # B1 class_features 的行为 {person_id, name, features} 包装；
-                # 裸 features dict（无 features 键）按原样传入。
-                "types": classify_student(
-                    (row or {}).get("features")
-                    if isinstance((row or {}).get("features"), dict)
-                    else (row or {})
-                ),
-            }
-            for row in rows
-        ],
+        "types_by_person": types_by_person,
     }
 
 
