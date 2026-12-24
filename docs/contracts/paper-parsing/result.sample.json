@@ -1,0 +1,100 @@
+{
+  "schema_version": "1.0",
+  "task_id": "demo-paper-v1",
+  "answer_layout": "embedded",
+  "answer_regions": [
+    "文件1 第2页 下半部第1题答案表"
+  ],
+  "paper_max": 11,
+  "paper_max_ref": "文件1 第1页 卷首共11分",
+  "items": [
+    {
+      "item_id": "T1",
+      "source_label": "1",
+      "question_path": "第1题",
+      "question_ref": "文件1 第1页 1",
+      "match": "matched",
+      "kind": "单选",
+      "max_points": 3,
+      "points_source": "paper",
+      "points_ref": "文件1 第1页 第1题",
+      "points_evidence": "第1题（3分）",
+      "reference_answer": "B",
+      "answer_ref": "文件1 第2页 下半部答案表第1题",
+      "primary_topic": "平抛运动",
+      "topic_id": null,
+      "secondary_topics": [],
+      "skill": "分解初速度",
+      "evidence": "小球水平抛出",
+      "compare_when": "同考点且设问和难度相近",
+      "scoring_mode": "regular",
+      "status": "candidate",
+      "issues": []
+    },
+    {
+      "item_id": "T2",
+      "source_label": "2-1",
+      "question_path": "第2题(1)",
+      "question_ref": "文件1 第1页 2-1",
+      "match": "matched",
+      "kind": "计算",
+      "max_points": null,
+      "points_source": null,
+      "points_ref": null,
+      "points_evidence": null,
+      "reference_answer": null,
+      "answer_ref": null,
+      "primary_topic": "动量守恒定律",
+      "topic_id": null,
+      "secondary_topics": [],
+      "skill": "选取研究系统",
+      "evidence": "两车碰撞后粘连",
+      "compare_when": "同考点且设问和难度相近",
+      "scoring_mode": "regular",
+      "status": "review",
+      "issues": [
+        "只注明第2题合计8分，小问分值未知"
+      ]
+    },
+    {
+      "item_id": "T3",
+      "source_label": "2-2",
+      "question_path": "第2题(2)",
+      "question_ref": "文件1 第1页 2-2",
+      "match": "matched",
+      "kind": "计算",
+      "max_points": null,
+      "points_source": null,
+      "points_ref": null,
+      "points_evidence": null,
+      "reference_answer": null,
+      "answer_ref": null,
+      "primary_topic": "机械能守恒定律",
+      "topic_id": null,
+      "secondary_topics": [],
+      "skill": "确定运动过程",
+      "evidence": "碰后沿光滑斜面上滑",
+      "compare_when": "同考点且设问和难度相近",
+      "scoring_mode": "regular",
+      "status": "review",
+      "issues": [
+        "只注明第2题合计8分，小问分值未知"
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "label": "第2题",
+      "item_ids": [
+        "T2",
+        "T3"
+      ],
+      "max_points": 8,
+      "points_ref": "文件1 第1页 第2题（共8分）"
+    }
+  ],
+  "unmatched_questions": [],
+  "warnings": [
+    "第2题按整题核对，两小问不拆分。"
+  ]
+}
