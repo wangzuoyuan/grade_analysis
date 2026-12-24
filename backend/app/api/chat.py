@@ -71,7 +71,7 @@ from app.api.chat_tools import (
     scope_public_view,
     tools_for_domain,
 )
-from app.chat.config import get_chat_config
+from app.chat.config import resolve_model_config
 from app.chat.tools import (
     create_async_anthropic_client,
     create_async_openai_client,
@@ -164,10 +164,6 @@ async def _model_call_with_pings(factory, box: Dict[str, Any]):
             await asyncio.sleep(0.4 * (attempt + 1))
     box["error"] = last_exc
     return
-
-
-def _key_name_of(config) -> str:
-    return "OPENAI_API_KEY" if config.provider == "openai" else "ANTHROPIC_API_KEY"
 
 
 def build_system_prompt(snapshot: dict, time_anchor: Optional[dict] = None) -> str:
@@ -366,14 +362,14 @@ def create_chat_session(req: ChatSessionCreateRequest, db: Session = Depends(get
         teaching_class_id=req.teaching_class_id,
         subject=req.subject,
     )
-    config = get_chat_config()
-    if not config.is_configured:
-        # 契约 §3：无 key 409 workspace_not_configured，detail 引导配置，
-        # 绝不创建半开会话
+    config = resolve_model_config("chat", db)
+    if config is None:
+        # 契约 §3：无可用模型（无绑定连接且环境无 key）409 workspace_not_configured，
+        # detail 引导配置，绝不创建半开会话
         raise WorkspaceNotConfigured(
-            f"AI 助手尚未配置模型 Key：请在 backend/.env 设置 {_key_name_of(config)}"
-            "（按 CHAT_PROVIDER 对应变量）后重试",
-            details={"provider": config.provider, "env": _key_name_of(config)},
+            "AI 助手尚未配置模型：请在设置页「AI 模型连接」新增连接并分配给对话助手，"
+            "或在 backend/.env 配置 CHAT_PROVIDER 与对应 Key（环境配置作为对话用途回退）",
+            details={"purpose": "chat"},
         )
     session = ChatSession(
         type="chat", scope_json=dump_scope_snapshot(snapshot), status="open"
@@ -518,21 +514,23 @@ async def _stream_session_reply(session_id: int, snapshot: dict, content: str):
     """SSE 生成器：无 key/模型不可用 → 流内首帧错误事件并终止（会话保持）；
     工具执行用独立 SessionLocal（请求级依赖在流式响应期间不保证存活）。
     Q03：模型请求 = 服务端历史（最近 20 条）+ 本次输入；流正常完成后
-    本轮 user/assistant 落 ChatMessage（刷新恢复/多轮指代追问的依据）。"""
-    config = get_chat_config()
-    if not config.is_configured:
-        yield sse(
-            {
-                "type": "error",
-                "code": "key_not_configured",
-                "message": "模型 Key 未配置或已失效，请配置后重试（会话仍保留）",
-            }
-        )
-        yield sse({"type": "done"})
-        return
-    tools = tools_for_domain(snapshot["data_domain"])
+    本轮 user/assistant 落 ChatMessage（刷新恢复/多轮指代追问的依据）。
+    C3 #16：模型连接在流开始时按对话用途一次性解析（绑定连接优先、环境
+    配置回退），整轮流固定用同一连接——绝不中途静默换用其他连接/协议。"""
     db = SessionLocal()
     try:
+        config = resolve_model_config("chat", db)
+        if config is None:
+            yield sse(
+                {
+                    "type": "error",
+                    "code": "key_not_configured",
+                    "message": "模型未配置或已失效，请在设置页配置 AI 模型连接后重试（会话仍保留）",
+                }
+            )
+            yield sse({"type": "done"})
+            return
+        tools = tools_for_domain(snapshot["data_domain"])
         # 时间锚点：db 现查当前学年/学期名后传入系统提示（失败降级 None，
         # 不阻断作答）；锚点只在流内现查，绝不写进快照
         system = build_system_prompt(snapshot, _time_anchor_of(db, snapshot))

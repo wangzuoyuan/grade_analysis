@@ -7,6 +7,16 @@ DEFAULT_MODEL = "claude-sonnet-4-6"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 PLACEHOLDER_API_KEYS = {"", "your_api_key_here"}
 
+# C3 / #16：模型用途目录。chat 之外的用途供后续单使用（paper_parse→D5 #21、
+# homework_link→E3 #26、report）。homework_link 默认关闭 = 绑定表无生效行。
+AI_PURPOSES = ("chat", "paper_parse", "homework_link", "report")
+AI_PURPOSE_LABELS = {
+    "chat": "对话助手",
+    "paper_parse": "试卷解析",
+    "homework_link": "作业关联",
+    "report": "学情报告",
+}
+
 # 配置值常从网页/文档复制粘贴：连字符变体（不间断连字符等）归一成普通减号，
 # 零宽字符直接删除——否则模型名对不上（智谱 1211 模型不存在）、base_url 打不中路由
 _CHAR_NORMALIZE = str.maketrans(
@@ -108,3 +118,50 @@ def get_chat_config(env_file: Path | None = None) -> ChatConfig:
         model=_read_setting("ANTHROPIC_MODEL", file_values, DEFAULT_MODEL) or DEFAULT_MODEL,
         max_tokens=_read_max_tokens(file_values),
     )
+
+
+def _config_of_connection(row) -> ChatConfig | None:
+    """连接行 → ChatConfig（停用/无密钥视为不可用，返回 None）。"""
+    if row is None or not row.enabled:
+        return None
+    config = ChatConfig(
+        provider=row.provider,
+        api_key=row.api_key or "",
+        base_url=row.base_url or "",
+        model=row.model,
+        # 旧行为兼容：Anthropic 接口 max_tokens 必填，缺省沿用大数默认
+        max_tokens=row.max_tokens if (row.max_tokens or 0) > 0 else 16384,
+    )
+    return config if config.is_configured else None
+
+
+def resolve_model_config(purpose: str = "chat", db=None) -> ChatConfig | None:
+    """按用途统一选取模型（C3 / #16）：绑定且启用的连接优先；绑定缺失/停用/
+    无密钥时 chat 用途回退环境配置读取（get_chat_config 旧行为不变——旧配置
+    原样启动能聊天），其余用途视为未配置返回 None。
+
+    绝不做跨连接静默回退：解析不出结果就返回 None/报错，绝不把材料转发给
+    另一个连接或另一家协议。db 为 None 时仅走环境配置（与旧行为等价）。"""
+    if purpose not in AI_PURPOSES:
+        raise ValueError(f"unknown ai purpose: {purpose}")
+    if db is not None:
+        try:
+            from app.db.workspace_models import WsAiPurposeBinding
+
+            binding = db.get(WsAiPurposeBinding, purpose)
+            if binding is not None and binding.connection_id is not None:
+                from app.db.workspace_models import WsAiModelConnection
+
+                config = _config_of_connection(
+                    db.get(WsAiModelConnection, binding.connection_id)
+                )
+                if config is not None:
+                    return config
+        except Exception:
+            # 表未建（旧库未升级到此版本）等结构性缺失：按未配置处理，
+            # chat 继续走环境回退，绝不让设置功能炸掉聊天主链路
+            pass
+    if purpose == "chat":
+        env_config = get_chat_config()
+        return env_config if env_config.is_configured else None
+    return None
