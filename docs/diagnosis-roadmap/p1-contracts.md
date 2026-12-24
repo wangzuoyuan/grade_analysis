@@ -218,10 +218,10 @@ def class_change_decomposition(db, scope, from_exam, to_exam) -> dict
 ### 10.2 判定口径（取代 §3 的 11 条规则）
 
 1. **百分比定点**：百分位的比较与相减一律先 `definitions.percentile_fixed`（0–1 口径 4 位小数 = 0.01 个百分点）。相对弱科 = 单科年级百分位 − 主三门年级百分位 ≥ `SUBJECT_WEAKNESS_PCT_DIFF`（20 个百分点：20.00 判、19.99 不判），两侧须同为年级百分位（等级分不与百分比相减），且同科连续 ≥ `IMBALANCE_MIN_CONSECUTIVE` 场；单场只展示本场差距。跨度事实直接复用 B1 的 `stability.span_pct_point`（百分点定点值），不再把 0–1 的跨度换算后二次定点。
-2. **相邻有效比较 ≠ 连续考试**：`trend.streak` = 相邻有效比较连击（语义不变）；`trend.consecutive_streak` = 连续考试连击（两次有效成绩之间隔着缺考/未导入/名次不可得的考试即断开，`adjacent_changes[].consecutive/gap_exams` 逐次标注）。只有 `consecutive_streak.count ≥ 2` 才写「连续 N 场进步/下降」，且事实句、`evidence.ranks` 与 `evidence.comparisons` **只取连续后缀**（500→缺考→400→300→200 的连续进步只写 400→300→200；`evidence.streak_adjacent_valid` 仍如实记相邻有效比较连击 3）；跨缺考的连击写「相邻 N 次有效比较…其中 M 次之间隔着该生无有效名次的考试（缺考、未导入或名次不可得），不构成连续场次」。
-3. **名次比较锁定同一排名列**：`resolve_year_rank` 逐场选列（学籍=1 或未采集：学籍排名优先、缺则年级排名；学籍非 1 只认年级排名），逐场解析的值直接相减会跨参照群体（学籍排名 310 对年级排名 440，进步被写成下降）。名次序列（趋势、极差、波动）进入比较窗口**之前**先由 `definitions.lock_rank_column` 锁定一列：锁定列必须是最近一个有效点上可用的列（最近一场一定在序列里）；候选列中取窗口内有效点最多的一列；并列按 `year_rank_columns` 的优先序。窗口内所有点只取这一列，方向、连续性、首末差与事实证据都基于同一份序列。`trend.rank_column` / `rank_column_label`（`xueji_rank` 学籍排名、`grade_rank` 年级排名，与学籍档案趋势的取值列标识一致）、`rank_column_switched`（锁定的不是该生默认优先列）、`rank_column_excluded`（只有另一列名次而未进序列的考试）；`adjacent_changes[].rank_column`、`last_change.rank_column` 同标；位置是单场事实不相减，`current_level.main3.rank_column / rank_column_label` 标明本场取自哪一列。`evidence_counts.rank_column_note` 是给界面的一句话说明：有场次因只有另一列名次未参与时点名是哪几场，否则只在偏离默认优先列时说明按哪一列比较。
+2. **相邻有效比较 ≠ 连续考试**：`trend.streak` = 相邻有效比较连击（语义不变）；`trend.consecutive_streak` = 连续考试连击（两次有效成绩之间隔着缺考/未导入/名次不可得的考试即断开，`adjacent_changes[].consecutive/gap_exams` 逐次标注）。只有 `consecutive_streak.count ≥ 2` 才写「连续 N 场进步/下降」，且事实句、`evidence.ranks` 与 `evidence.comparisons` **只取连续后缀**（500→缺考→400→300→200 的连续进步只写 400→300→200；`evidence.streak_adjacent_valid` 仍如实记相邻有效比较连击 3）；跨缺考的连击写「相邻 N 次有效比较…其中 M 次之间隔着该生无有效名次的考试（缺考、未导入或名次不可得），不构成连续场次」。「恢复」事实（由降转升）的正文与证据同取前一次下降 + 最近一次进步两段，`spans_gap` 据此计算（第三轮审核 P2）。
+3. **名次比较锁定同一排名列**：`resolve_year_rank` 逐场选列（学籍=1 或未采集：学籍排名优先、缺则年级排名；学籍非 1 只认年级排名），逐场解析的值直接相减会跨参照群体（学籍排名 310 对年级排名 440，进步被写成下降）。名次序列（趋势、极差、波动）进入比较窗口**之前**先由 `definitions.lock_rank_column` 锁定一列：锁定列必须是最近一个有效点上可用的列（最近一场一定在序列里）；候选列中取窗口内有效点最多的一列；并列按 `year_rank_columns` 的优先序。**所有入口共用同一选列窗口**（`EVIDENCE_WINDOW_N`）：诊断趋势、`data_quality` 备注与 v1 重点关注名单都按「最近 5 个有效点」选列（第三轮审核 P1：按全年选列会在两列点数不同时选出另一列，同一学生同一场在两处方向相反）；极差、波动、稳定优秀与有效考试数覆盖全年时，在锁定列上按 `sequence` 单独扩展历史。窗口内所有点只取这一列，方向、连续性、首末差与事实证据都基于同一份序列。`trend.rank_column` / `rank_column_label`（`xueji_rank` 学籍排名、`grade_rank` 年级排名，与学籍档案趋势的取值列标识一致）、`rank_column_switched`（锁定的不是该生默认优先列）、`rank_column_excluded`（只有另一列名次而未进序列的考试）；`adjacent_changes[].rank_column`、`last_change.rank_column` 同标；位置是单场事实不相减，`current_level.main3.rank_column / rank_column_label` 标明本场取自哪一列。`evidence_counts.rank_column_note` 是给界面的一句话说明：有场次因只有另一列名次未参与时点名是哪几场，否则只在偏离默认优先列时说明按哪一列比较。
 4. **极差只描述跨度**：`stability.span_pct_point` 仅描述跨度；判「波动」须极差达阈值且出现方向反转（`reversal_count ≥ VOLATILITY_MIN_REVERSALS`，相邻两段各 ≥ `VOLATILITY_MIN_SWING_PCT`）。单调序列（如 340→260→180）只判进步、不判波动；无反转的大跨度输出 `stability.label = "单向变化"`。
-5. **位置与方向分列**：高分段/临界段/薄弱段是位置事实，本场有名次即输出（单场第 50 → 只显示本场位置，不判稳定/严重偏科）；进步/下降是变化事实，另列。
+5. **位置与方向分列**：高分段/临界段/薄弱段是位置事实，本场有名次即输出（单场第 50 → 只显示本场位置，不判稳定/严重偏科）；进步/下降是变化事实，另列。位置事实正文按本场实际取值列描述（`主三门学籍排名第 X 名` / `主三门年级排名第 X 名`），旧数据没有列标识时写 `主三门名次第 X 名`，与 `evidence.rank_column` 一致（第三轮审核 P2）。
 6. **作业事实**不依赖考试数：`missing_30d ≥ HOMEWORK_RISK_30D`、`current_streak_days ≥ HOMEWORK_RISK_STREAK_DAYS` 各成一条，与其他事实并列。
 7. **不再自动升级**：取消综合风险型升级、类型优先级排序与唯一主类型；仅凭极差、单次结果或重复事实不升级。
 
@@ -259,3 +259,11 @@ STABILITY_LABEL_UNIDIRECTIONAL = "单向变化"
 5. **旧关注名单批量读取**：两个旧库按场入口的查询次数固定为 7 次（段位配置、本场总分、本场各科、历史证据 4 次）。
 
 回归用例：`backend/tests/v1/test_a5_issue7_facts.py`（正反向切换、两列齐全、跨列排除、跨度 0.5 / 1 / 1.01、连续后缀、重叠段位）、`test_p0_a1_definitions.py` 与 `test_chat_tools_union.py`（查询次数不随人数增长）。
+
+### 10.7 审核修复（PR #32 第三轮，2026-12-24）
+
+1. **选列窗口统一**（10.2 第 3 条）：趋势、`data_quality` 备注与 v1 重点关注名单共用同一有窗口的选列结果；`lock_rank_column` 返回 `sequence`（锁定列全年序列）供极差/场数扩展。
+2. **位置事实正文带取值列**（10.2 第 5 条）。
+3. **恢复事实证据两段**（10.2 第 2 条）。
+
+回归用例：`test_rank_column_window_consistent_across_interfaces`（六场、两列反向的跨接口一致）、`test_rank_column_locked_when_xueji_rank_missing_earlier`（位置正文 + 证据列）、`test_recovery_evidence_keeps_the_gap_before_the_turn`（100→缺考→300→180）。

@@ -287,7 +287,7 @@ export const DIAGNOSIS_INSUFFICIENT_TYPES_FIXTURE: DiagnosisTypes = {
       code: 'position_critical',
       kind: 'position',
       label: '临界段',
-      detail: '最近一场（2025期中）主三门年级名次第 450 名，位于临界段（第 431–480 名）',
+      detail: '最近一场（2025期中）主三门名次第 450 名，位于临界段（第 431–480 名）',
       direction: null,
       metric: 'total:主三门',
       event: '2025期中',

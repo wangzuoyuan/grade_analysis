@@ -324,7 +324,11 @@ def _position_facts(current_level: dict, person_id) -> List[dict]:
     event = current_level.get("exam_key") or current_level.get("exam_name")
     exam_name = current_level.get("exam_name") or event
     band_config = current_level.get("band_thresholds") or {}
-    where = f"最近一场（{exam_name}）主三门年级名次第 {rank} 名" if exam_name else f"最近一场主三门年级名次第 {rank} 名"
+    # 本场位置的取值列如实写进正文（第三轮审核 P2）：学籍排名与年级排名参照
+    # 群体不同，写成「年级名次」会误导；旧数据没有列标识时写「主三门名次」
+    column_label = main3.get("rank_column_label")
+    rank_word = f"主三门{column_label}" if column_label else "主三门名次"
+    where = f"最近一场（{exam_name}）{rank_word}第 {rank} 名" if exam_name else f"最近一场{rank_word}第 {rank} 名"
 
     def span(low: str, high: str) -> Optional[str]:
         if band_config.get(low) is None or band_config.get(high) is None:
@@ -376,10 +380,11 @@ def _gap_note(comparisons: Sequence[dict]) -> str:
 
 def _rank_column_note(trend: dict) -> str:
     """趋势取值列的说明（A5 / #7 审核修复）：比较锁定的不是该生默认优先列、
-    或有场次因只有另一列名次而未参与时，写明比较用的是哪一列。"""
+    或有场次因只有另一列名次而未参与时，写明比较用的是哪一列（label 本身
+    以「排名」结尾，不再重复）。"""
     if not trend.get("rank_column_switched") and not trend.get("rank_column_excluded"):
         return ""
-    return f"，按{trend.get('rank_column_label') or '同一'}排名列比较"
+    return f"，按{trend.get('rank_column_label') or '同一'}列比较"
 
 
 def _rank_column_evidence(trend: dict) -> dict:
@@ -478,10 +483,13 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
             previous = comparisons[-2] if len(comparisons) >= 2 else None
             if kind == DIRECTION_PROGRESS and previous is not None and previous.get("direction") == DIRECTION_DECLINE:
                 code, label = FACT_RECOVERY, "恢复"
+                # 恢复 = 前一次下降 + 最近一次进步两段：正文与证据都取两段，
+                # spans_gap 据此计算（前一段跨缺考不消失，第三轮审核 P2）
+                run = comparisons[-2:]
                 drop = previous["to_rank"] - previous["from_rank"]  # 名次数值变大 = 下降幅度
                 detail = (
                     f"由降转升：上一次下降 {drop} 名后，最近一次进步 {step} 名"
-                    f"（{_rank_path(comparisons[-2:])}）" + column_note
+                    f"（{_rank_path(run)}）" + _gap_note(run) + column_note
                 )
             else:
                 code = FACT_SHORT_TERM_DECLINE if kind == DIRECTION_DECLINE else FACT_PROGRESS

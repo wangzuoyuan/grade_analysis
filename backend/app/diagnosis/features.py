@@ -1356,8 +1356,11 @@ def _data_quality_notes(
         1 for name in ordered if exams[name]["totals"].get(DEFAULT_TOTAL_TYPE) is not None
     )
     # A5 / #7 审核修复：趋势先锁定同一排名列再比较；只有另一列名次的场次
-    # 不进序列，原因如实写进备注
-    locked = defs.lock_rank_column(_rank_history(exams, ordered, xueji), xueji)
+    # 不进序列，原因如实写进备注。锁列窗口与趋势同一（最近 5 个有效点）——
+    # 备注与趋势同源，不得各选各的列（第三轮审核 P1）
+    locked = defs.lock_rank_column(
+        _rank_history(exams, ordered, xueji), xueji, window_n=th.EVIDENCE_WINDOW_N
+    )
     if main3_row_exams > locked["usable_points"]:
         notes.append("部分考试主三门名次缺失（缺考或未导入），未计入趋势名次序列")
     if locked["excluded"]:

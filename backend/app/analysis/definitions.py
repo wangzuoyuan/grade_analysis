@@ -306,12 +306,13 @@ def lock_rank_column(
     2. 候选列中取窗口内有效点最多的一列（同样可比时保留更多证据）；
     3. 并列时按 ``year_rank_columns`` 的优先序（学籍=1 或未采集：学籍排名）。
 
-    返回 ``{"column", "label", "points", "excluded", "total_points", "usable_points"}``：
-    ``points`` 是锁定列的 ``(考试键, 名次)`` 序列（``window_n`` 给定时只保留最近
-    ``window_n`` 个点，``total_points`` 是锁定列全年有效点数）；``excluded``
-    列出有另一列名次、但锁定列缺失而未进序列的考试 ``(考试键, 该场可用的
-    另一列)``；``usable_points`` 是任一可用列有名次的总场数。无可比点时
-    ``column`` 为 None。"""
+    返回 ``{"column", "label", "points", "sequence", "excluded", "total_points",
+    "usable_points"}``：``points`` 是锁定列的 ``(考试键, 名次)`` 序列（``window_n``
+    给定时只保留最近 ``window_n`` 个点，供比较窗口使用）；``sequence`` 是锁定列
+    的全年 ``(考试键, 名次)`` 序列（「锁定列后单独扩展历史」——极差、有效考试数
+    等覆盖全年的统计量从这里取，列与窗口内一致）；``excluded`` 列出有另一列
+    名次、但锁定列缺失而未进序列的考试 ``(考试键, 该场可用的另一列)``；
+    ``usable_points`` 是任一可用列有名次的总场数。无可比点时 ``column`` 为 None。"""
     columns = year_rank_columns(xueji)
     usable: List[Tuple[Any, Dict[str, int]]] = []
     for key, xueji_rank, grade_rank in points:
@@ -326,7 +327,7 @@ def lock_rank_column(
             usable.append((key, available))
     if not usable:
         return {
-            "column": None, "label": None, "points": [], "excluded": [],
+            "column": None, "label": None, "points": [], "sequence": [], "excluded": [],
             "total_points": 0, "usable_points": 0,
         }
 
@@ -348,6 +349,7 @@ def lock_rank_column(
         "column": best_column,
         "label": RANK_COLUMN_LABELS[best_column],
         "points": best_tail,
+        "sequence": best_sequence,
         "excluded": excluded,
         "total_points": len(best_sequence),
         "usable_points": len(usable),

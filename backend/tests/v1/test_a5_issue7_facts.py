@@ -25,9 +25,10 @@ from app.db import workspace_models  # noqa: F401
 
 API = "/api/v1"
 
-E1, E2, E3, E4, E5 = "A5一测", "A5二测", "A5三测", "A5四测", "A5五测"
+E1, E2, E3, E4, E5, E6 = "A5一测", "A5二测", "A5三测", "A5四测", "A5五测", "A5六测"
 DATES = {
     E1: "2026-03-10", E2: "2026-04-10", E3: "2026-05-10", E4: "2026-06-10", E5: "2026-07-10",
+    E6: "2026-08-10",
 }
 MAIN3 = "主三门"
 
@@ -60,6 +61,10 @@ def a5_seed(v1_seed):
     - 秦A辰A/B/C：百分位跨度 0.5 / 1 / 1.01 个百分点
     - 秦A亥：学籍=2；学籍排名 210→290→370（小圈子名次）、年级排名 450→520→580
     - 秦A巳：250→330→410→480（第 480 名，用于段位阈值重叠）
+    - 秦A午：100→缺考→300→180（恢复的前一段跨缺考，spans_gap 不得消失）
+    - 秦A酉：学籍=1，六场有效；学籍排名 [空,350,290,230,170,70]、年级排名
+      [300,320,340,360,380,480]（PR #32 第三轮审核 P1：超过窗口的两列反向样本，
+      趋势与重点关注必须同一列、同一方向）
     """
     from app.db import workspace_models as wm
     from app.db.models import SessionLocal
@@ -80,8 +85,8 @@ def a5_seed(v1_seed):
     names = ["秦A甲", "秦A乙", "秦A丙", "秦A丁", "秦A戊", "秦A己",
              "秦A辛A", "秦A辛B", "秦A辛C", "秦A辛D", "秦A辛E", "秦A辛F",
              "秦A子", "秦A丑", "秦A寅", "秦A卯", "秦A辰A", "秦A辰B", "秦A辰C",
-             "秦A亥", "秦A巳"]
-    xueji_of = {"秦A子": 1, "秦A丑": 1, "秦A寅": 1, "秦A亥": 2}
+             "秦A亥", "秦A巳", "秦A午", "秦A酉"]
+    xueji_of = {"秦A子": 1, "秦A丑": 1, "秦A寅": 1, "秦A亥": 2, "秦A酉": 1}
     ids = {name: student(name, 20 + i, xueji=xueji_of.get(name)) for i, name in enumerate(names)}
 
     def main3(pid, exam, rank, pct):
@@ -162,6 +167,14 @@ def a5_seed(v1_seed):
         main3_columns(ids["秦A亥"], exam, xueji_rank, grade_rank, pct)
     for exam, rank, pct in ((E1, 250, 0.25), (E2, 330, 0.33), (E3, 410, 0.41), (E4, 480, 0.48)):
         main3(ids["秦A巳"], exam, rank, pct)
+    for exam, rank, pct in ((E1, 100, 0.10), (E3, 300, 0.30), (E4, 180, 0.18)):
+        main3(ids["秦A午"], exam, rank, pct)
+    main3(ids["秦A午"], E2, None, None)  # 登记缺考
+    for exam, xueji_rank, grade_rank, pct in (
+        (E1, None, 300, 0.30), (E2, 350, 320, 0.32), (E3, 290, 340, 0.34),
+        (E4, 230, 360, 0.36), (E5, 170, 380, 0.38), (E6, 70, 480, 0.48),
+    ):
+        main3_columns(ids["秦A酉"], exam, xueji_rank, grade_rank, pct)
 
     # 作业（H6 数学线，缺行 = 默认已交）：戊近 3 天连续缺交
     today = date.today()
@@ -299,9 +312,77 @@ def test_true_reversal_is_still_volatile(client, a5_seed):
     assert "volatile" in _codes(body)
     assert "recovery" in _codes(body)
     assert "高位波动型" not in body["legacy_types"]  # 第 180 名不在高分段：只是波动，不是「高位」波动
+    # 恢复事实 = 前一次下降 + 最近一次进步两段：正文与证据同取两段（第三轮审核 P2）
+    recovery = _fact(body, "recovery")
+    assert recovery["detail"] == "由降转升：上一次下降 200 名后，最近一次进步 120 名（100→300→180）"
+    assert recovery["evidence"]["ranks"] == [100, 300, 180]
+    assert [(c["from_rank"], c["to_rank"]) for c in recovery["evidence"]["comparisons"]] == [(100, 300), (300, 180)]
+    assert recovery["evidence"]["spans_gap"] is False
 
     focus = _focus(client, a5_seed, E3)
     assert "波动风险" in focus[a5_seed.ids["秦A己"]]["issues"]
+
+
+def test_recovery_evidence_keeps_the_gap_before_the_turn(client, a5_seed):
+    """100→缺考→300→180：恢复事实的两段证据都保留，前一段跨缺考的断点
+    不得消失（spans_gap=true，正文注明隔着无有效名次的考试）。"""
+    fact = _fact(_types(client, a5_seed, "秦A午"), "recovery")
+    assert fact["detail"] == (
+        "由降转升：上一次下降 200 名后，最近一次进步 120 名（100→300→180），"
+        "其中 1 次之间隔着该生无有效名次的考试（缺考、未导入或名次不可得），不构成连续场次"
+    )
+    assert fact["evidence"]["ranks"] == [100, 300, 180]
+    assert [c["consecutive"] for c in fact["evidence"]["comparisons"]] == [False, True]
+    assert fact["evidence"]["spans_gap"] is True
+
+
+# ────────────── PR #32 第三轮审核：选列窗口跨接口一致（P1） ──────────────
+
+
+def test_rank_column_window_consistent_across_interfaces(client, a5_seed):
+    """学籍=1，六场有效；学籍排名 [空,350,290,230,170,70]、年级排名
+    [300,320,340,360,380,480]。按全年选列会锁年级（6 对 5）→ 末段 380→480
+    「退步 100」；按趋势窗口（最近 5 点）两列都是 5 个有效点、并列取学籍 →
+    末段 170→70「进步 100」。诊断与重点关注共用同一有窗口的选列结果，方向
+    必须一致；data_quality 备注与证据短句同源；极差在锁定列上覆盖全年。"""
+    # 趋势（B1 features）：窗口内两列 5=5 并列 → 学籍排名（优先序在前）
+    trend = _features(client, a5_seed, "秦A酉")["indicators"]["trend"]
+    assert trend["rank_column"] == "xueji_rank" and trend["rank_column_switched"] is False
+    assert [(c["from_rank"], c["to_rank"], c["rank_column"]) for c in trend["adjacent_changes"]] == [
+        (350, 290, "xueji_rank"), (290, 230, "xueji_rank"),
+        (230, 170, "xueji_rank"), (170, 70, "xueji_rank"),
+    ]
+    assert trend["direction_recent"] == "进步" and trend["last_change"]["rank_change"] == -100
+    # data_quality 备注与趋势同源（修复前备注声称按年级排名，与趋势相反）
+    notes = _features(client, a5_seed, "秦A酉")["data_quality"]["notes"]
+    assert any(
+        "趋势按学籍排名列比较：A5一测 只有年级排名，参照群体不同，未参与名次比较" in note
+        for note in notes
+    )
+
+    # 类型端点：四段变化都 ≥50 名 → 持续进步 4 场（锁定列学籍排名），正文
+    # 不再出现重复的「排名排名」
+    body = _types(client, a5_seed, "秦A酉")
+    progress = _fact(body, "sustained_progress")
+    assert progress["detail"] == (
+        "连续 4 场相邻考试主三门名次进步（350→290→230→170→70，每次进步 ≥50 名），按学籍排名列比较"
+    )
+    assert "排名排名" not in json.dumps(body, ensure_ascii=False)
+    assert body["evidence_counts"]["rank_column_note"] == (
+        "趋势按学籍排名列比较（A5一测 只有年级排名，参照群体不同，未参与名次比较）"
+    )
+    # 位置事实：本场名次 70 取自学籍排名列
+    high = _fact(body, "position_high")
+    assert high["detail"] == "最近一场（A5六测）主三门学籍排名第 70 名，位于高分段（前 80 名）"
+    assert high["evidence"]["rank_column"] == "xueji_rank"
+
+    # 重点关注：与趋势同一列、同一方向（修复前按全年选列锁年级 →「明显退步」）
+    row = _focus(client, a5_seed, E6)[a5_seed.ids["秦A酉"]]
+    assert "明显进步" in row["issues"] and "明显退步" not in row["issues"]
+    assert row["rank_change"] == 100  # 较前次前进 100 名（170→70）
+    assert row["rank_range"] == 280  # 锁定列（学籍排名）全年极差 350−70
+    assert row["exam_count"] == 5  # 学籍排名全年有效点（A5一测只有年级排名，不计入）
+    assert row["rank_column"] == "xueji_rank" and row["rank_note"] == "按学籍排名列比较"
 
 
 # ────────────── 验收 2：20 个百分点边界 ──────────────
@@ -699,6 +780,11 @@ def test_rank_column_locked_when_xueji_rank_missing_earlier(client, a5_seed):
     body = _types(client, a5_seed, "秦A丑")
     assert [f for f in body["facts"] if f["kind"] == "change"] == []
     assert "进步 110 名" not in json.dumps(body["facts"], ensure_ascii=False)
+    # 位置事实的取值列写进正文与证据（第三轮审核 P2）：本场名次取自学籍排名，
+    # 不能写「年级名次第 480 名」误导参照群体
+    critical = _fact(body, "position_critical")
+    assert critical["detail"] == "最近一场（A5三测）主三门学籍排名第 480 名，位于临界段（第 400–500 名）"
+    assert critical["evidence"]["rank_column"] == "xueji_rank"
 
     row = _focus(client, a5_seed, E3)[a5_seed.ids["秦A丑"]]
     assert "明显进步" not in row["issues"]

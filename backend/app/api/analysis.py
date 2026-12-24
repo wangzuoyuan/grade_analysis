@@ -1301,8 +1301,8 @@ def homeroom_exam_focus(
 
     band = get_band_config(db)
     # A5 / #7：相对弱科需同科多场可比（连续 ≥ IMBALANCE_MIN_CONSECUTIVE 场），
-    # 单场只展示本场差距、不判「严重偏科」
-    from app.diagnosis.thresholds import IMBALANCE_MIN_CONSECUTIVE, RULES_VERSION
+    # 单场只展示本场差距、不判「严重偏科」；名次选列窗口与诊断趋势同一
+    from app.diagnosis.thresholds import EVIDENCE_WINDOW_N, IMBALANCE_MIN_CONSECUTIVE, RULES_VERSION
 
     names = q.names_for(db, member_ids)
     aliases = q.aliases_for(db, member_ids, "homeroom", ctx.academic_year_id)
@@ -1371,7 +1371,10 @@ def homeroom_exam_focus(
 
         # 缺考/非法原始分的场次不进名次序列：不转 0、不取残留值。进比较之前
         # 先锁定同一排名列（A5 / #7 审核修复）：学籍排名与年级排名参照群体
-        # 不同，逐场解析的值不跨列相减；只有另一列名次的场次不进序列
+        # 不同，逐场解析的值不跨列相减。选列窗口与诊断趋势同一（最近
+        # EVIDENCE_WINDOW_N 个有效点，第三轮审核 P1）——同一学生同一场在诊断
+        # 与重点关注必须同一列、同一方向；「较上次」取锁定序列末两段，极差、
+        # 波动、稳定优秀与场数覆盖全年（锁定列后按 sequence 单独扩展）
         rank_history = []
         for key in ordered_history:
             main3_fact = history[key]["main3"]
@@ -1382,14 +1385,17 @@ def homeroom_exam_focus(
             )
             if hist_fv is not None and hist_fv.is_valid:
                 rank_history.append((key, hist_fv.xueji_rank, hist_fv.grade_rank))
-        locked = defs.lock_rank_column(rank_history, xueji=person_xueji)
-        ranks = [rank for _key, rank in locked["points"]]
+        locked = defs.lock_rank_column(
+            rank_history, xueji=person_xueji, window_n=EVIDENCE_WINDOW_N
+        )
+        full_points = locked["sequence"]
+        full_ranks = [rank for _key, rank in full_points]
         # 「较上次」只在锁定序列的末点就是本场时计算（序列内任意两点同列，可比）；
         # 不足 2 个可比点时没有首末差，不输出极差（单点的「极差 0」没有意义）
-        on_current_exam = bool(locked["points"]) and locked["points"][-1][0] == selected_key
-        previous_rank = ranks[-2] if on_current_exam and len(ranks) >= 2 else None
-        rank_change = previous_rank - ranks[-1] if previous_rank is not None else None
-        rank_range = max(ranks) - min(ranks) if len(ranks) >= 2 else None
+        on_current_exam = bool(full_points) and full_points[-1][0] == selected_key
+        previous_rank = full_ranks[-2] if on_current_exam and len(full_ranks) >= 2 else None
+        rank_change = previous_rank - full_ranks[-1] if previous_rank is not None else None
+        rank_range = max(full_ranks) - min(full_ranks) if len(full_ranks) >= 2 else None
         rank_column = locked["column"]
         rank_switched = (
             rank_column is not None and rank_column != defs.year_rank_columns(person_xueji)[0]
@@ -1400,12 +1406,13 @@ def homeroom_exam_focus(
             else None
         )
 
-        # 进退步/波动/段位判定：统一走 app.analysis.definitions
+        # 进退步/波动/段位判定：统一走 app.analysis.definitions（波动/稳定优秀
+        # 沿用锁定列的全年序列，阈值口径不变）
         change_issue = defs.progress_issue(rank_change)
         if change_issue is not None:
             issues.append(change_issue)
         # 极差只描述跨度：有方向反转才判波动（340→260→180 单调改善不判）
-        if defs.volatility_issue(ranks) is not None:
+        if defs.volatility_issue(full_ranks) is not None:
             issues.append(defs.ISSUE_VOLATILE)
         issues.extend(defs.band_issues(rank, band))
 
@@ -1439,7 +1446,7 @@ def homeroom_exam_focus(
                 weak_subjects.append(subject)
         issues.extend(f"严重偏科（{subject}）" for subject in weak_subjects)
         # 稳定优秀：高分段 且有效名次点 ≥ 3 且无大幅跨度——单场只显示本场位置
-        stable_issue = defs.stable_high_issue(ranks, band)
+        stable_issue = defs.stable_high_issue(full_ranks, band)
         if stable_issue is not None:
             issues.append(stable_issue)
         if issues:
@@ -1455,7 +1462,7 @@ def homeroom_exam_focus(
                     previous_rank=previous_rank,
                     rank_change=rank_change,
                     rank_range=rank_range,
-                    exam_count=len(ranks),
+                    exam_count=len(full_ranks),
                     # 进退步/极差实际取值的名次列（与诊断趋势同一锁定规则）
                     rank_column=rank_column,
                     rank_note=rank_note,
