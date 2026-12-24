@@ -54,7 +54,7 @@ from app.analysis.config import get_band_config
 from app.api import _queries as q
 from app.core.context import WorkspaceContext, today_in_timezone
 from app.core.errors import InvalidScopeParam, ResourceOutOfScope
-from app.db.workspace_models import WsAttentionQueueAction, WsStudentNote
+from app.db.workspace_models import WsAlertFeedback, WsAttentionQueueAction, WsStudentNote
 from app.diagnosis import thresholds as th
 from app.diagnosis import types as diagnosis_types
 from app.diagnosis.features import class_features
@@ -71,8 +71,85 @@ PRAISE_TYPES = ("持续进步型", "临界上升型", "稳定优秀型")
 PRIORITY_FACT_CODES = tuple(diagnosis_types.DECLINE_FACT_CODES + diagnosis_types.HOMEWORK_FACT_CODES)
 
 # 「本周」窗口（天）：沿用 analysis.py weekly-focus 的既有约定
-# （week_start = today - timedelta(days=6)，自然日回溯、含当日，§0.7）。
+# （week_start = today - timedelta(days=6)，自然日回溯窗口，§0.7）。
 DUE_THIS_WEEK_DAYS = 7
+
+
+def _alert_key(
+    *,
+    mode: str,
+    academic_year_id: int,
+    subject_scope: Optional[str],
+    person_id: int,
+    kind: str,
+    inner: str,
+) -> str:
+    """B6 (#13) 提醒实例稳定键：规则版本 + 作用域 + 学生 + 触发事实哈希。
+
+    ``inner`` 传 B2 事实 ``fact.key`` / 教学信号 ``signal.key``（两者都已
+    随证据事实稳定）或 follow_up 的记录 ID：同一考试重算事实不变 → key
+    不变（不重复计数）；规则版本提升 → key 变化（旧版本反馈按旧版本保留）；
+    同人多规则 → key 各自成键（可分别反馈）。班主任域 subject_scope 传
+    None，教学域传任教学科，两侧键空间隔离。
+    """
+    payload = [th.RULES_VERSION, mode, academic_year_id, subject_scope or "", person_id, kind, inner]
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _feedback_by_alert_key(db: Session, ctx: WorkspaceContext, person_ids: List[int]) -> Dict[str, dict]:
+    """读取当前作用域内、指定学生的当前生效反馈（active 版本行），按
+    alert_key 映射。队列装配时回显到对应 source，前端一次加载即可见。"""
+    if not person_ids:
+        return {}
+    subject_key = ctx.subject if ctx.mode == "teaching" else ""
+    query = db.query(WsAlertFeedback).filter(
+        WsAlertFeedback.data_domain == ctx.data_domain,
+        WsAlertFeedback.academic_year_id == ctx.academic_year_id,
+        WsAlertFeedback.subject_key == subject_key,
+        WsAlertFeedback.active == 1,
+        WsAlertFeedback.person_id.in_(sorted(set(person_ids))),
+    )
+    return {row.alert_key: row for row in query.all()}
+
+
+def _source_feedback_payload(row) -> dict:
+    """反馈行 → source.current_feedback 回显结构（feedback='retracted'
+    表示教师已撤回，前端显示为无反馈）。"""
+    value = None if row.feedback == "retracted" else row.feedback
+    return {
+        "feedback": value,
+        "comment": row.comment,
+        "version_no": row.version_no,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def _person_has_system_alert(db: Session, ctx: WorkspaceContext, pid: int, excluded_ids: set) -> bool:
+    """手动补选时刻「该生此刻是否也在系统提醒名单内」（B6 already_warned）。
+
+    与队列同一判定口径：班主任域 = B2 优先事实（下降 + 作业）非空；教学域
+    = attention 信号含非复查类。仅用于补选时刻快照存档，绝不据此改判队列。"""
+    if ctx.mode == "teaching":
+        from app.diagnosis.attention import attention_summary
+
+        att = attention_summary(db, ctx)
+        for stu in att.get("students") or []:
+            if stu.get("person_id") != pid:
+                continue
+            return any((s.get("category") or "") != "review" for s in stu.get("signals") or [])
+        return False
+    cls = class_features(db, ctx, ctx.academic_year_id)
+    for row in cls.get("students") or []:
+        if row.get("person_id") != pid:
+            continue
+        features = row.get("features")
+        if not isinstance(features, dict):
+            return False
+        if pid in excluded_ids:
+            features = _homework_suppressed_features(features)
+        return bool(_priority_facts(classify_student(features)))
+    return False
 
 
 def _homework_suppressed_features(features: dict) -> dict:
@@ -656,6 +733,20 @@ def attention_queue(
                             "detail": fact.get("detail") or fact.get("label") or f_code,
                             "record_id": None,
                             "bucket": "new_check",
+                            # B6 (#13)：提醒实例稳定键与规则元数据（反馈按实例分别记录）
+                            "alert_key": _alert_key(
+                                mode=ctx.mode,
+                                academic_year_id=academic_year_id,
+                                subject_scope=None,
+                                person_id=pid,
+                                kind="fact",
+                                inner=str(fact.get("key") or f"{f_code}:{fact.get('detail') or ''}"),
+                            ),
+                            "fact_code": f_code,
+                            "exam_key": fact.get("event"),
+                            # 成绩类事实 event=考试名（作业类 None），lead_time 取数用
+                            "exam_name": fact.get("event"),
+                            "rules_version": th.RULES_VERSION,
                         }
                     )
             if has_praise:
@@ -733,6 +824,7 @@ def attention_queue(
                 if cat == "review":
                     continue  # follow-ups merged cleanly from query_follow_ups below
                 entry["system_check"] = True
+                sig_evidence = sig.get("evidence") or []
                 entry["sources"].append(
                     {
                         "kind": "homework_risk" if cat == "homework" else "teaching_learning",
@@ -741,6 +833,20 @@ def attention_queue(
                         "detail": sig.get("detail") or sig.get("title") or "",
                         "record_id": None,
                         "bucket": "new_check",
+                        # B6 (#13)：提醒实例稳定键与规则元数据（反馈按实例分别记录）
+                        "alert_key": _alert_key(
+                            mode=ctx.mode,
+                            academic_year_id=academic_year_id,
+                            subject_scope=ctx.subject,
+                            person_id=pid,
+                            kind="signal",
+                            inner=str(sig.get("key") or f"{sig.get('code')}:{sig.get('detail') or ''}"),
+                        ),
+                        "fact_code": sig.get("code"),
+                        "exam_key": sig_evidence[-1].get("exam_key") if sig_evidence else None,
+                        # 分组 exam_key 不是可读考试名；lead_time 取数用 exam_name
+                        "exam_name": sig_evidence[-1].get("exam_name") if sig_evidence else None,
+                        "rules_version": th.RULES_VERSION,
                     }
                 )
                 teaching_evidence_facts.append(
@@ -850,6 +956,20 @@ def attention_queue(
             ]
             if rec.get("review_date"):
                 detail_parts.append(f"复查日 {rec['review_date']}")
+            # B6 (#13)：到期复查提醒（due_ready/due_pending）也按提醒实例提供
+            # 反馈键；未到期的「跟进中」只是教师建档回显，不算系统提醒。
+            due_alert_key = (
+                _alert_key(
+                    mode=ctx.mode,
+                    academic_year_id=academic_year_id,
+                    subject_scope=ctx.subject if teaching else None,
+                    person_id=pid,
+                    kind="follow_up",
+                    inner=str(rec["id"]),
+                )
+                if is_due
+                else None
+            )
             entry["sources"].append(
                 {
                     "kind": "follow_up",
@@ -858,6 +978,11 @@ def attention_queue(
                     "detail": " · ".join(detail_parts),
                     "record_id": rec["id"],
                     "bucket": bucket,
+                    "alert_key": due_alert_key,
+                    "fact_code": "review" if is_due else None,
+                    "exam_key": None,
+                    "exam_name": None,
+                    "rules_version": th.RULES_VERSION if is_due else None,
                 }
             )
 
@@ -870,6 +995,8 @@ def attention_queue(
         if pid not in merged:
             ensure_person(pid, extra_names.get(pid))
 
+    # B6 (#13)：按 alert_key 批量读取当前生效反馈，装配时回显到各 source。
+    feedback_rows = _feedback_by_alert_key(db, ctx, list(merged.keys()))
     for pid, entry in merged.items():
         acts = actions_by_person.get(pid) or []
         defer_act = next(
@@ -1026,6 +1153,10 @@ def attention_queue(
             }
 
         source_kinds = sorted({s["kind"] for s in entry["sources"]})
+        # B6 (#13)：把当前生效反馈回显到对应提醒实例（无反馈 → null）
+        for s in entry["sources"]:
+            fb_row = feedback_rows.get(s.get("alert_key")) if s.get("alert_key") else None
+            s["current_feedback"] = _source_feedback_payload(fb_row) if fb_row is not None else None
         items.append(
             {
                 "person_id": pid,
@@ -1053,6 +1184,7 @@ def attention_queue(
                     "source_kinds": source_kinds,
                     "origin": origin,
                     "buckets": buckets,
+                    "rules_version": th.RULES_VERSION,
                 },
             }
         )
@@ -1215,7 +1347,20 @@ def apply_queue_action(
     #   SAME evidence_key (preserving historical verify records for other evidence_keys!)
     # - defer clears prior defer
     clean_ev_key = (evidence_key or "").strip() or None
+    already_warned: Optional[int] = None
     if action_type == "manual_add":
+        # B6 (#13)：补选时刻快照「系统此刻是否也在提醒该生」——漏报分析据此
+        # 区分「补选且系统漏报」与「补选但系统本已提醒」，与未提醒抽查
+        # （ws_missed_alert_sample）互相独立、分别核对。
+        from app.api.homework import _stats_excluded_ids
+
+        already_warned = (
+            1
+            if _person_has_system_alert(
+                db, ctx, person_id, _stats_excluded_ids(db, ctx.data_domain, ctx.class_ids)
+            )
+            else 0
+        )
         for row in base_q.filter(
             WsAttentionQueueAction.action_type.in_(("manual_add", "defer"))
         ).all():
@@ -1269,6 +1414,7 @@ def apply_queue_action(
         reason=clean_reason,
         defer_until=parsed_defer,
         evidence_key=(evidence_key or "").strip() or None,
+        already_warned=already_warned,
         active=1,
     )
     db.add(action_row)
@@ -1281,6 +1427,7 @@ def apply_queue_action(
         "defer_until": parsed_defer.isoformat() if parsed_defer else None,
         "reason": clean_reason,
         "note_id": created_note_id,
+        "already_warned": already_warned,
     }
 
 

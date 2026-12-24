@@ -2557,6 +2557,50 @@ export interface AttentionQueueSource {
   detail: string
   record_id: number | null
   bucket: string
+  /** B6 (#13)：提醒实例稳定键（仅系统预警与到期复查提醒；补选/表扬/未到期跟进为 null） */
+  alert_key?: string | null
+  fact_code?: string | null
+  exam_key?: string | null
+  exam_name?: string | null
+  rules_version?: string | null
+  /** B6 (#13)：当前生效反馈回显（null=未反馈；feedback 'retracted' 已在后端转 null） */
+  current_feedback?: {
+    feedback: AlertFeedbackValue | null
+    comment: string | null
+    version_no: number
+    updated_at: string | null
+  } | null
+}
+
+export type AlertFeedbackValue =
+  | 'helpful'
+  | 'duplicate'
+  | 'false_positive'
+  | 'bad_data'
+  | 'retracted'
+
+export interface AlertFeedbackMetaPayload {
+  alert_kind: 'score_decline' | 'homework_risk' | 'teaching_learning' | 'follow_up'
+  fact_code?: string | null
+  record_id?: number | null
+  exam_key?: string | null
+  exam_name?: string | null
+  rules_version: string
+  evidence_snapshot?: Record<string, unknown> | null
+}
+
+export interface AlertFeedbackResult {
+  ok: boolean
+  id: number
+  person_id: number
+  alert_key: string
+  feedback: AlertFeedbackValue
+  feedback_label: string
+  comment: string | null
+  rules_version: string
+  version_no: number
+  updated_at: string | null
+  is_new: boolean
 }
 
 export interface AttentionQueueFollowUpItem {
@@ -2622,6 +2666,7 @@ export interface AttentionQueueItem {
     source_kinds: string[]
     origin: 'system' | 'manual' | 'both'
     buckets: AttentionQueueBucketKey[]
+    rules_version?: string
   }
 }
 
@@ -2681,11 +2726,164 @@ export function postAttentionQueueAction(
   reason?: string | null
   note_id?: number | null
   cleared?: number
+  already_warned?: number | null
 }> {
   return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/attention-queue/actions`, { ...q }), {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+}
+
+// ───────────── B6 (#13) 预警有效性反馈 ─────────────
+
+/** POST /api/v1/{mode}/diagnosis/alert-feedback：提交/修改单条提醒实例反馈（追加版本行）。 */
+export function postAlertFeedback(
+  mode: WorkspaceMode,
+  payload: {
+    person_id: number
+    alert_key: string
+    feedback: AlertFeedbackValue
+    comment?: string | null
+    alert_meta?: AlertFeedbackMetaPayload
+  },
+  q: NoteScopeQuery = {},
+): Promise<AlertFeedbackResult> {
+  return request<AlertFeedbackResult>(withQuery(`${API_V1_BASE}/${mode}/diagnosis/alert-feedback`, { ...q }), {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export interface AlertEffectivenessRuleRow {
+  rule_key: string
+  kind: string
+  fact_code: string | null
+  label: string
+  rules_version: string | null
+  total_alerts: number
+  reviewed_n: number
+  helpful_n: number
+  duplicate_n: number
+  false_positive_n: number
+  bad_data_n: number
+  coverage_text: string
+  coverage_ratio: number | null
+  helpful_text: string
+  helpful_ratio: number | null
+  duplicate_text: string
+  false_positive_text: string
+  bad_data_text: string
+}
+
+export interface AlertEffectivenessResponse {
+  calc_version: string
+  queue_calc_version: string
+  mode: WorkspaceMode
+  as_of: string
+  academic_year_id: number
+  subject: string | null
+  rules_version: string
+  anchor_exam: { exam_key: string; exam_name: string; exam_date: string | null } | null
+  exams: Array<{ exam_key: string; exam_name: string; exam_date: string | null }>
+  window_note: string
+  totals: {
+    total_alerts: number
+    reviewed_n: number
+    coverage_text: string
+    coverage_ratio: number | null
+    helpful_text: string
+    helpful_ratio: number | null
+  }
+  rules: AlertEffectivenessRuleRow[]
+  supplements: {
+    manual_add_total: number
+    already_warned_n: number
+    not_already_warned_n: number
+    unknown_n: number
+    note: string
+  }
+  missed_alert_sampling: {
+    sampled_n: number
+    checked_n: number
+    missed_n: number
+    not_missing_n: number
+    pending_n: number
+    skipped_n: number
+    missed_ratio_text: string
+    missed_ratio: number | null
+    latest_batch_id: string | null
+    latest_samples: MissedAlertSampleRow[]
+    note: string
+  }
+  review_completion: {
+    targets_total_n: number
+    done_n: number
+    dismissed_n: number
+    open_n: number
+    completion_text: string
+    completion_ratio: number | null
+    records_total_n: number
+    open_records_n: number
+    due_records_n: number
+    note: string
+  }
+  lead_time: {
+    samples_n: number
+    median_hours: number | null
+    min_hours: number | null
+    max_hours: number | null
+    excluded_negative_n: number
+    missing_import_time_n: number
+    note: string
+  }
+  historical_versions: Array<{ rules_version: string; feedback_n: number }>
+  limitations: string[]
+}
+
+/** GET /api/v1/{mode}/diagnosis/research/alert-effectiveness：教研页预警有效性统计。 */
+export function fetchAlertEffectiveness(
+  mode: WorkspaceMode,
+  q: NoteScopeQuery & { exam_key?: string } = {},
+  signal?: AbortSignal,
+): Promise<AlertEffectivenessResponse> {
+  return request<AlertEffectivenessResponse>(
+    withQuery(`${API_V1_BASE}/${mode}/diagnosis/research/alert-effectiveness`, { ...q }),
+    { signal },
+  )
+}
+
+export interface MissedAlertSampleRow {
+  person_id: number
+  name: string | null
+  batch_id: string
+  window_start: string | null
+  window_end: string | null
+  check_status: 'pending' | 'not_missing' | 'missed' | 'skipped'
+  comment: string | null
+  sampled_at: string | null
+}
+
+/** POST /api/v1/{mode}/diagnosis/research/missed-alert-samples：生成（或复用当日）抽查批次。 */
+export function generateMissedAlertSamples(
+  mode: WorkspaceMode,
+  q: NoteScopeQuery = {},
+): Promise<{ ok: boolean; batch_id: string; reused: boolean; samples: MissedAlertSampleRow[]; note?: string | null }> {
+  return request(
+    withQuery(`${API_V1_BASE}/${mode}/diagnosis/research/missed-alert-samples`, { ...q }),
+    { method: 'POST', body: '{}' },
+  )
+}
+
+/** POST .../missed-alert-samples/check：核查一条抽查样本。 */
+export function checkMissedAlertSample(
+  mode: WorkspaceMode,
+  payload: { person_id: number; batch_id: string; check: 'not_missing' | 'missed' | 'skipped'; comment?: string | null },
+  q: NoteScopeQuery = {},
+): Promise<{ ok: boolean; person_id: number; batch_id: string; check_status: string; comment: string | null }> {
+  return request(
+    withQuery(`${API_V1_BASE}/${mode}/diagnosis/research/missed-alert-samples/check`, { ...q }),
+    { method: 'POST', body: JSON.stringify(payload) },
+  )
 }
 
 /**

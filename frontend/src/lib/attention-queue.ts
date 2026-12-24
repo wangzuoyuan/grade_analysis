@@ -5,6 +5,7 @@ import type {
   AttentionQueueBucketKey,
   AttentionQueueItem,
   AttentionQueueResponse,
+  AttentionQueueSource,
   TargetOutcomeStatus,
 } from './api-v1'
 
@@ -219,4 +220,69 @@ export function reconcileQueueCounts(queue: AttentionQueueResponse): {
     )
   }
   return { ok: mismatches.length === 0, mismatches }
+}
+
+// ───────────── B6 (#13) 预警有效性反馈 ─────────────
+
+export type AlertFeedbackValue = 'helpful' | 'duplicate' | 'false_positive' | 'bad_data' | 'retracted'
+
+/** 轻量反馈选项：反馈可跳过；再点当前值 = 撤回（retracted 独立版本行）。 */
+export const ALERT_FEEDBACK_OPTIONS: ReadonlyArray<{
+  value: Exclude<AlertFeedbackValue, 'retracted'>
+  label: string
+  tone: 'emerald' | 'amber' | 'rose' | 'sky'
+}> = [
+  { value: 'helpful', label: '有帮助', tone: 'emerald' },
+  { value: 'duplicate', label: '重复', tone: 'amber' },
+  { value: 'false_positive', label: '误报', tone: 'rose' },
+  { value: 'bad_data', label: '数据有误', tone: 'sky' },
+]
+
+export function alertFeedbackLabel(value: AlertFeedbackValue | null | undefined): string {
+  if (!value) return '未反馈'
+  return ALERT_FEEDBACK_OPTIONS.find((o) => o.value === value)?.label ?? (value === 'retracted' ? '已撤回' : value)
+}
+
+/** 可反馈的提醒实例（带 alert_key 的 source：系统预警 + 到期复查提醒）。 */
+export function feedbackableSources(item: AttentionQueueItem): AttentionQueueSource[] {
+  return (item.sources ?? []).filter((s) => typeof s.alert_key === 'string' && s.alert_key.length > 0)
+}
+
+/**
+ * 反馈点击的下一状态：同值再点 = 撤回（retracted），不同值 = 改选。
+ * 纯函数，供组件与离线测试共用。
+ */
+export function nextFeedbackOnClick(current: AlertFeedbackValue | null | undefined, clicked: Exclude<AlertFeedbackValue, 'retracted'>): AlertFeedbackValue {
+  return current === clicked ? 'retracted' : clicked
+}
+
+/** 可反馈的提醒实例类别（alert_key 只在这四类 source 上出现） */
+const FEEDBACKABLE_KINDS: ReadonlyArray<'score_decline' | 'homework_risk' | 'teaching_learning' | 'follow_up'> = [
+  'score_decline',
+  'homework_risk',
+  'teaching_learning',
+  'follow_up',
+]
+
+/** 从队列 source 构造首次反馈所需的 alert_meta（evidence_snapshot 存原始展示文案）。 */
+export function buildAlertFeedbackMeta(source: AttentionQueueSource): {
+  alert_kind: 'score_decline' | 'homework_risk' | 'teaching_learning' | 'follow_up'
+  fact_code: string | null
+  record_id: number | null
+  exam_key: string | null
+  exam_name: string | null
+  rules_version: string
+  evidence_snapshot: Record<string, unknown>
+} {
+  return {
+    alert_kind: FEEDBACKABLE_KINDS.includes(source.kind as 'score_decline')
+      ? (source.kind as 'score_decline' | 'homework_risk' | 'teaching_learning' | 'follow_up')
+      : 'follow_up',
+    fact_code: source.fact_code ?? null,
+    record_id: source.record_id ?? null,
+    exam_key: source.exam_key ?? null,
+    exam_name: source.exam_name ?? null,
+    rules_version: source.rules_version ?? 'unknown',
+    evidence_snapshot: { label: source.label, detail: source.detail, bucket: source.bucket, origin: source.origin },
+  }
 }

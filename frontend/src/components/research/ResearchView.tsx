@@ -12,6 +12,7 @@ import {
 import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
 import {FocusResults} from './FocusResults'
 import {FollowUpReview} from './FollowUpReview'
+import {AlertEffectiveness} from './AlertEffectiveness'
 import {
   COHORTS_ENDPOINT,
   OUTCOME_ENDPOINT,
@@ -60,7 +61,7 @@ export function ResearchView() {
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const {mode, filter, setFilter, scope, scopeError, generation} = useWorkspace()
-  const urlTab = searchParams.get('tab') === 'reviews' ? 'reviews' : 'focus'
+  const urlTab = searchParams.get('tab') === 'reviews' ? 'reviews' : searchParams.get('tab') === 'alerts' ? 'alerts' : 'focus'
   const urlFilter = parseFollowUpFilter(searchParams.get('filter'), 'actionable')
   const urlAcademicYearId = parsePositiveInt(searchParams.get('academic_year_id'))
   const urlClassId = parsePositiveInt(searchParams.get('class_id'))
@@ -94,16 +95,19 @@ export function ResearchView() {
       lastSyncedUrlScopeRef.current = key
     }
   }, [mode, urlAcademicYearId, urlClassId, resolvedUrlScope.filterPatch, setFilter])
-  const [tab, setTab] = useState<'focus'|'reviews'>(urlTab)
+  const [tab, setTab] = useState<'focus'|'reviews'|'alerts'>(urlTab)
   useEffect(() => {
     setTab(urlTab)
   }, [urlTab])
-  function selectTab(next: 'focus' | 'reviews') {
+  function selectTab(next: 'focus' | 'reviews' | 'alerts') {
     setTab(next)
     const params = new URLSearchParams(searchParams.toString())
     if (next === 'reviews') {
       params.set('tab', 'reviews')
       if (!params.get('filter')) params.set('filter', urlFilter)
+    } else if (next === 'alerts') {
+      params.set('tab', 'alerts')
+      params.delete('filter')
     } else {
       params.delete('tab')
       params.delete('filter')
@@ -202,11 +206,13 @@ export function ResearchView() {
       <div role="tablist" aria-label="回看方式" className="flex gap-1 rounded-lg bg-slate-100 p-1" onKeyDown={event => {
         if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return
         event.preventDefault()
-        const next = event.key === 'Home' ? 'focus' : event.key === 'End' ? 'reviews' : tab === 'focus' ? 'reviews' : 'focus'
+        const order: Array<'focus'|'reviews'|'alerts'> = ['focus','reviews','alerts']
+        const idx = order.indexOf(tab)
+        const next = event.key === 'Home' ? order[0] : event.key === 'End' ? order[order.length-1] : order[(idx + (event.key === 'ArrowRight' ? 1 : order.length - 1)) % order.length]
         selectTab(next)
         document.getElementById(`research-tab-${next}`)?.focus()
       }}>
-        {([['focus','问题学生回看'],['reviews','已建档跟进复查']] as const).map(([value,label]) => <button key={value} id={`research-tab-${value}`} role="tab" type="button" tabIndex={tab === value ? 0 : -1} aria-selected={tab === value} aria-controls={`research-panel-${value}`} onClick={() => selectTab(value)} className={`flex-1 rounded-md px-3 py-2 text-sm font-medium ${tab === value ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500'}`}>{label}</button>)}
+        {([['focus','问题学生回看'],['reviews','已建档跟进复查'],['alerts','预警有效性']] as const).map(([value,label]) => <button key={value} id={`research-tab-${value}`} role="tab" type="button" tabIndex={tab === value ? 0 : -1} aria-selected={tab === value} aria-controls={`research-panel-${value}`} onClick={() => selectTab(value)} className={`flex-1 rounded-md px-3 py-2 text-sm font-medium ${tab === value ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500'}`}>{label}</button>)}
       </div>
       <LimitationBanner/>
       {scopeError && <p role="alert" className="text-sm text-amber-800">当前班级范围不可用，请先核对工作台设置。</p>}
@@ -236,6 +242,7 @@ export function ResearchView() {
         </>}
       </div>
       {tab === 'reviews' && scopeQ && scope && !scopeError && <div id="research-panel-reviews" role="tabpanel" aria-labelledby="research-tab-reviews"><FollowUpReview key={generation} mode={mode} scopeQ={scopeQ} initialFilter={urlFilter} onFilterChange={updateReviewFilter}/></div>}
+      {tab === 'alerts' && scopeQ && scope && !scopeError && <div id="research-panel-alerts" role="tabpanel" aria-labelledby="research-tab-alerts"><AlertEffectiveness mode={mode} scopeQ={scopeQ}/></div>}
       <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">口径与版本</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'} · 规则版本 {outcome?.rules_version_detail?.facts ?? data?.rules_version_detail?.facts ?? '—'}</p><p>沿用历史类型兼容口径选人（学生的任一历史类型命中即纳入，事实可并列；「多项风险（历史口径）」只作筛选，不作为学生标签）、成绩变化分解和逐条复查，按当前工作台及学年解析范围。缺考、缺科不转零。</p><p>旧历史记录可能只有月份日期；无法证明时点时只提供当前问题学生的历史走势。</p></div></details>
     </CardContent>
   </Card>
