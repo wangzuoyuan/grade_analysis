@@ -68,7 +68,7 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
         fact.grade_percentile = percentile
         fact.grade_score = grade_score
 
-    def add_history(identity_id, exam_name, exam_date, score, rank, percentile=None):
+    def add_history(identity_id, exam_name, exam_date, score, rank, percentile=None, grade_rank=None):
         db_session.add(
             wm.ScoreFact(
                 data_domain="homeroom",
@@ -81,6 +81,7 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
                 total_type=TOTAL_TYPE_MAIN3,
                 score=score,
                 xueji_rank=rank,
+                grade_rank=grade_rank,
                 grade_percentile=percentile,
                 source="synthetic-test",
             )
@@ -107,13 +108,15 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
     #   同样比主三门弱 25 个百分点（连续 2 场）→ 严重偏科。
     # 乙：连续退步（最近一次退 170 名；250→350→520 单调下滑，极差 270 不判波动）
     #   且落薄弱段。丙：连续位于高分段且波动很小，用于覆盖旧版全部关注维度。
-    for person_id, ranks, percentile in (
-        (v1_seed.jia_h_id, (530, 690), 0.30),
-        (v1_seed.yi_h_id, (250, 350), None),
-        (v1_seed.bing_h_id, (60, 55), None),
+    # 乙本场只有年级名次（学籍名次缺失）：进退步比较前先锁定同一排名列
+    # （A5 / #7 审核修复），历史两场也带上年级名次，三场同列才可比。
+    for person_id, ranks, percentile, grade_ranks in (
+        (v1_seed.jia_h_id, (530, 690), 0.30, (None, None)),
+        (v1_seed.yi_h_id, (250, 350), None, (250, 350)),
+        (v1_seed.bing_h_id, (60, 55), None, (None, None)),
     ):
-        add_history(person_id, "2025九月考", date(2025, 9, 10), 200.0, ranks[0], percentile)
-        add_history(person_id, "2025十月考", date(2025, 10, 10), 220.0, ranks[1], percentile)
+        add_history(person_id, "2025九月考", date(2025, 9, 10), 200.0, ranks[0], percentile, grade_ranks[0])
+        add_history(person_id, "2025十月考", date(2025, 10, 10), 220.0, ranks[1], percentile, grade_ranks[1])
     add_history_subject(v1_seed.jia_h_id, "2025十月考", date(2025, 10, 10), 66, 0.55)
     db_session.commit()
 
@@ -145,6 +148,11 @@ def test_focus_restores_all_legacy_dimensions(client, v1_seed, db_session):
     assert by_person[v1_seed.yi_h_id]["issues"] == ["明显退步", "薄弱段"]
     assert by_person[v1_seed.yi_h_id]["rank_change"] == -170
     assert by_person[v1_seed.yi_h_id]["rank_range"] == 270
+    # 三场都按年级名次列比较（本场缺学籍名次），不拿学籍名次与年级名次相减
+    assert by_person[v1_seed.yi_h_id]["rank_column"] == "grade_rank"
+    assert by_person[v1_seed.yi_h_id]["rank_note"] == "按年级排名列比较"
+    assert by_person[v1_seed.jia_h_id]["rank_column"] == "xueji_rank"
+    assert by_person[v1_seed.jia_h_id]["rank_note"] is None
     assert body["config"]["progress_rank_threshold"] == 80
     assert body["config"]["volatility_rank_threshold"] == 120
     assert body["config"]["volatility_min_swing"] == 50

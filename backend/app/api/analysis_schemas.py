@@ -226,6 +226,11 @@ class HomeroomFocusStudent(BaseModel):
     rank_change: Optional[int] = None
     rank_range: Optional[int] = None
     exam_count: int = 1
+    # A5 / #7 审核修复：进退步与极差比较前先锁定同一排名列（学籍排名 / 年级排名
+    # 参照群体不同，不跨列相减）。rank_column 是实际取值列；锁定的不是该生默认
+    # 优先列、或有场次因只有另一列名次未参与时，rank_note 给出说明
+    rank_column: Optional[str] = None
+    rank_note: Optional[str] = None
 
 
 class HomeroomFocusResponse(BaseModel):

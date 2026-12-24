@@ -1360,6 +1360,7 @@ def homeroom_exam_focus(
             ),
             None,
         )
+        selected_key = ordered_history[selected_index] if selected_index is not None else None
         if selected_index is not None:
             ordered_history = ordered_history[: selected_index + 1]
 
@@ -1368,8 +1369,10 @@ def homeroom_exam_focus(
             fv = val.evaluate_fact_validity(fact, **kwargs) if fact is not None else None
             return fv.grade_percentile if fv is not None and fv.is_valid else None
 
-        # 缺考/非法原始分/名次缺失的场次不进名次序列：不转 0、不取残留值
-        ranks = []
+        # 缺考/非法原始分的场次不进名次序列：不转 0、不取残留值。进比较之前
+        # 先锁定同一排名列（A5 / #7 审核修复）：学籍排名与年级排名参照群体
+        # 不同，逐场解析的值不跨列相减；只有另一列名次的场次不进序列
+        rank_history = []
         for key in ordered_history:
             main3_fact = history[key]["main3"]
             hist_fv = (
@@ -1377,11 +1380,25 @@ def homeroom_exam_focus(
                 if main3_fact is not None
                 else None
             )
-            if hist_fv is not None and hist_fv.is_valid and hist_fv.year_rank is not None:
-                ranks.append(hist_fv.year_rank)
-        previous_rank = ranks[-2] if len(ranks) >= 2 else None
-        rank_change = previous_rank - rank if previous_rank is not None and rank is not None else None
-        rank_range = max(ranks) - min(ranks) if ranks else None
+            if hist_fv is not None and hist_fv.is_valid:
+                rank_history.append((key, hist_fv.xueji_rank, hist_fv.grade_rank))
+        locked = defs.lock_rank_column(rank_history, xueji=person_xueji)
+        ranks = [rank for _key, rank in locked["points"]]
+        # 「较上次」只在锁定序列的末点就是本场时计算（序列内任意两点同列，可比）；
+        # 不足 2 个可比点时没有首末差，不输出极差（单点的「极差 0」没有意义）
+        on_current_exam = bool(locked["points"]) and locked["points"][-1][0] == selected_key
+        previous_rank = ranks[-2] if on_current_exam and len(ranks) >= 2 else None
+        rank_change = previous_rank - ranks[-1] if previous_rank is not None else None
+        rank_range = max(ranks) - min(ranks) if len(ranks) >= 2 else None
+        rank_column = locked["column"]
+        rank_switched = (
+            rank_column is not None and rank_column != defs.year_rank_columns(person_xueji)[0]
+        )
+        rank_note = (
+            f"按{locked['label']}列比较"
+            if locked["label"] and (rank_switched or locked["excluded"])
+            else None
+        )
 
         # 进退步/波动/段位判定：统一走 app.analysis.definitions
         change_issue = defs.progress_issue(rank_change)
@@ -1439,6 +1456,9 @@ def homeroom_exam_focus(
                     rank_change=rank_change,
                     rank_range=rank_range,
                     exam_count=len(ranks),
+                    # 进退步/极差实际取值的名次列（与诊断趋势同一锁定规则）
+                    rank_column=rank_column,
+                    rank_note=rank_note,
                 )
             )
 

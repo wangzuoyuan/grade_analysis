@@ -1770,6 +1770,7 @@ export function HomeroomScores() {
                                       : `较前次${student.rank_change >= 0 ? '前进' : '后退'} ${String(Math.abs(student.rank_change))} 名`}
                                     {student.rank_change != null && student.rank_range != null ? '；' : ''}
                                     {student.rank_range == null ? '' : `近 ${String(student.exam_count)} 次排名极差 ${String(student.rank_range)} 名`}
+                                    {student.rank_note ? `（${student.rank_note}）` : ''}
                                   </p>
                                 ) : null}
                               </TableCell>

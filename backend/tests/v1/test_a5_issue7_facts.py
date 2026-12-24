@@ -8,7 +8,10 @@
 3. 临界且持续下滑只计一条下降事实，另有作业异常时并列展示；列表、报告、
    AI 消费端与旧筛选兼容。
 
-样本全部合成（秦A甲～秦A辛），ORM 直种，不走导入链路；数据目录由
+PR #32 审核修复（文末各节）：名次比较锁定同一排名列、跨度复用百分点定点值、
+连续事实只取连续后缀、重叠段位保留全部命中位置。
+
+样本全部合成（秦A甲～秦A巳），ORM 直种，不走导入链路；数据目录由
 tests/conftest.py 隔离（EXAM_TRACKER_DIR），不触碰任何真实数据。
 """
 
@@ -22,8 +25,10 @@ from app.db import workspace_models  # noqa: F401
 
 API = "/api/v1"
 
-E1, E2, E3, E4 = "A5一测", "A5二测", "A5三测", "A5四测"
-DATES = {E1: "2026-03-10", E2: "2026-04-10", E3: "2026-05-10", E4: "2026-06-10"}
+E1, E2, E3, E4, E5 = "A5一测", "A5二测", "A5三测", "A5四测", "A5五测"
+DATES = {
+    E1: "2026-03-10", E2: "2026-04-10", E3: "2026-05-10", E4: "2026-06-10", E5: "2026-07-10",
+}
 MAIN3 = "主三门"
 
 # 11 个历史类型名：旧筛选（focus:/type: 队列）必须继续接受
@@ -46,6 +51,15 @@ def a5_seed(v1_seed):
     - 秦A辛A/B/C：数学 70%/50%、60%/40%、50%/30% 对主三门，连续 2 场（恰差 20pp）
     - 秦A辛D/E：19.99pp、20.01pp 边界
     - 秦A辛F：70%/50% 仅 1 场（单场不判相对弱科）
+
+    PR #32 审核修复的样本（两列名次分别给值）：
+    - 秦A子：学籍=1；年级排名 450→440→430，学籍排名 310→空→空（正向切换）
+    - 秦A丑：学籍=1；年级排名 600→590→580，学籍排名 空→空→480（反向切换）
+    - 秦A寅：学籍=1；前三场只有学籍排名 210→290→370，最近一场只有年级排名 450
+    - 秦A卯：500→缺考→400→300→200（跨缺考后有两段连续进步）
+    - 秦A辰A/B/C：百分位跨度 0.5 / 1 / 1.01 个百分点
+    - 秦A亥：学籍=2；学籍排名 210→290→370（小圈子名次）、年级排名 450→520→580
+    - 秦A巳：250→330→410→480（第 480 名，用于段位阈值重叠）
     """
     from app.db import workspace_models as wm
     from app.db.models import SessionLocal
@@ -53,8 +67,8 @@ def a5_seed(v1_seed):
     s = v1_seed
     db = SessionLocal()
 
-    def student(name, seat):
-        ident = wm.WsStudentIdentity(data_domain="homeroom", display_name=name)
+    def student(name, seat, xueji=None):
+        ident = wm.WsStudentIdentity(data_domain="homeroom", display_name=name, xueji=xueji)
         db.add(ident)
         db.flush()
         db.add(wm.Enrollment(
@@ -64,8 +78,11 @@ def a5_seed(v1_seed):
         return ident.id
 
     names = ["秦A甲", "秦A乙", "秦A丙", "秦A丁", "秦A戊", "秦A己",
-             "秦A辛A", "秦A辛B", "秦A辛C", "秦A辛D", "秦A辛E", "秦A辛F"]
-    ids = {name: student(name, 20 + i) for i, name in enumerate(names)}
+             "秦A辛A", "秦A辛B", "秦A辛C", "秦A辛D", "秦A辛E", "秦A辛F",
+             "秦A子", "秦A丑", "秦A寅", "秦A卯", "秦A辰A", "秦A辰B", "秦A辰C",
+             "秦A亥", "秦A巳"]
+    xueji_of = {"秦A子": 1, "秦A丑": 1, "秦A寅": 1, "秦A亥": 2}
+    ids = {name: student(name, 20 + i, xueji=xueji_of.get(name)) for i, name in enumerate(names)}
 
     def main3(pid, exam, rank, pct):
         db.add(wm.ScoreFact(
@@ -74,6 +91,16 @@ def a5_seed(v1_seed):
             identity_id=pid, subject=None, total_type=MAIN3,
             score=250.0 if rank is not None else None,  # None = 登记缺考
             xueji_rank=rank, grade_rank=rank, grade_percentile=pct, source="a5-test",
+        ))
+
+    def main3_columns(pid, exam, xueji_rank, grade_rank, pct):
+        """两列名次分别给值（None = 该列缺失）。"""
+        db.add(wm.ScoreFact(
+            data_domain="homeroom", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=date.fromisoformat(DATES[exam]), class_ref_id=s.h6_id,
+            identity_id=pid, subject=None, total_type=MAIN3,
+            score=250.0, xueji_rank=xueji_rank, grade_rank=grade_rank,
+            grade_percentile=pct, source="a5-test",
         ))
 
     def math(pid, exam, pct):
@@ -105,6 +132,36 @@ def a5_seed(v1_seed):
             math(ids[name], exam, subj_pct)
     main3(ids["秦A辛F"], E4, 200, 0.50)
     math(ids["秦A辛F"], E4, 0.70)
+
+    # PR #32 审核修复样本（见 fixture 文档）
+    for exam, xueji_rank, grade_rank, pct in (
+        (E1, 310, 450, 0.30), (E2, None, 440, 0.40), (E3, None, 430, 0.45),
+    ):
+        main3_columns(ids["秦A子"], exam, xueji_rank, grade_rank, pct)
+    for exam, xueji_rank, grade_rank, pct in (
+        (E1, None, 600, 0.60), (E2, None, 590, 0.50), (E3, 480, 580, 0.45),
+    ):
+        main3_columns(ids["秦A丑"], exam, xueji_rank, grade_rank, pct)
+    for exam, xueji_rank, grade_rank, pct in (
+        (E1, 210, None, 0.21), (E2, 290, None, 0.29), (E3, 370, None, 0.37), (E4, None, 450, 0.45),
+    ):
+        main3_columns(ids["秦A寅"], exam, xueji_rank, grade_rank, pct)
+    for exam, rank, pct in ((E1, 500, 0.50), (E3, 400, 0.40), (E4, 300, 0.30), (E5, 200, 0.20)):
+        main3(ids["秦A卯"], exam, rank, pct)
+    main3(ids["秦A卯"], E2, None, None)  # 登记缺考
+    for name, pcts in (
+        ("秦A辰A", (0.5000, 0.5025, 0.5050)),
+        ("秦A辰B", (0.5000, 0.5050, 0.5100)),
+        ("秦A辰C", (0.5000, 0.5050, 0.5101)),
+    ):
+        for exam, pct in zip((E2, E3, E4), pcts):
+            main3(ids[name], exam, 200, pct)
+    for exam, xueji_rank, grade_rank, pct in (
+        (E2, 210, 450, 0.45), (E3, 290, 520, 0.52), (E4, 370, 580, 0.58),
+    ):
+        main3_columns(ids["秦A亥"], exam, xueji_rank, grade_rank, pct)
+    for exam, rank, pct in ((E1, 250, 0.25), (E2, 330, 0.33), (E3, 410, 0.41), (E4, 480, 0.48)):
+        main3(ids["秦A巳"], exam, rank, pct)
 
     # 作业（H6 数学线，缺行 = 默认已交）：戊近 3 天连续缺交
     today = date.today()
@@ -585,3 +642,225 @@ def test_focus_research_responses_expose_rules_version(client, a5_seed):
         "from_exam": E3, "to_exam": E4, "metric": "total:主三门"})
     assert outcome.status_code == 200, outcome.text
     assert outcome.json()["rules_version_detail"]["facts"] == "facts-v1"
+
+
+# ────────────── PR #32 审核修复：名次比较锁定同一排名列（P1） ──────────────
+
+
+def test_rank_column_locked_when_xueji_rank_missing_later(client, a5_seed):
+    """审核用例（正向切换）：学籍=1，年级排名 450→440→430，学籍排名 310→空→空。
+    逐场解析的值曾是 310→440→430（310 取自学籍排名，其余取自年级排名），
+    相减后把「年级排名每场前进 10 名」写成「近 2 次相邻有效比较主三门名次
+    净下降 120 名」。现在进比较窗口前先锁定年级排名列，三场同列可比。"""
+    features = _features(client, a5_seed, "秦A子")
+    trend = features["indicators"]["trend"]
+    assert trend["rank_column"] == "grade_rank"
+    assert trend["rank_column_label"] == "年级排名"
+    assert trend["rank_column_switched"] is True
+    assert trend["rank_column_excluded"] == []
+    assert [(c["from_rank"], c["to_rank"], c["rank_column"]) for c in trend["adjacent_changes"]] == [
+        (450, 440, "grade_rank"), (440, 430, "grade_rank"),
+    ]
+    assert trend["direction_recent"] == "持平"
+    assert trend["streak"] == {"kind": None, "count": 0}
+    assert trend["last_change"]["rank_change"] == -10  # 导出口径：本次 − 上次，负 = 进步
+    assert trend["last_change"]["rank_column"] == "grade_rank"
+    # 位置是单场事实：最近一场缺学籍排名，按既定规则回退年级排名，并标明取值列
+    assert features["indicators"]["current_level"]["main3"] == {
+        "rank": 430, "percentile": 0.45, "basis": "school", "missing_reason": None,
+        "rank_column": "grade_rank", "rank_column_label": "年级排名",
+    }
+    assert any("趋势按年级排名列比较" in note for note in features["data_quality"]["notes"])
+
+    body = _types(client, a5_seed, "秦A子")
+    assert [f for f in body["facts"] if f["kind"] == "change"] == []  # 不再写「净下降 120 名」
+    assert "310" not in json.dumps(body["facts"], ensure_ascii=False)
+    # 三场都在锁定列上（没有被排除的场次）：只说明按哪一列比较
+    assert body["evidence_counts"]["rank_column_note"] == "趋势按年级排名列比较"
+
+    row = _focus(client, a5_seed, E3)[a5_seed.ids["秦A子"]]
+    assert "明显退步" not in row["issues"]
+    assert row["rank_change"] == 10 and row["rank_column"] == "grade_rank"
+    assert row["rank_note"] == "按年级排名列比较"
+
+
+def test_rank_column_locked_when_xueji_rank_missing_earlier(client, a5_seed):
+    """反向切换：学籍=1，年级排名 600→590→580，学籍排名 空→空→480。
+    逐场解析的值曾是 600→590→480（最近一场取学籍排名），相减后写成
+    「最近一次进步 110 名」。现在三场同按年级排名列比较；位置仍取学籍排名 480。"""
+    features = _features(client, a5_seed, "秦A丑")
+    trend = features["indicators"]["trend"]
+    assert trend["rank_column"] == "grade_rank" and trend["rank_column_switched"] is True
+    assert [(c["from_rank"], c["to_rank"]) for c in trend["adjacent_changes"]] == [(600, 590), (590, 580)]
+    assert trend["direction_recent"] == "持平"
+    main3 = features["indicators"]["current_level"]["main3"]
+    assert (main3["rank"], main3["rank_column"], main3["rank_column_label"]) == (480, "xueji_rank", "学籍排名")
+
+    body = _types(client, a5_seed, "秦A丑")
+    assert [f for f in body["facts"] if f["kind"] == "change"] == []
+    assert "进步 110 名" not in json.dumps(body["facts"], ensure_ascii=False)
+
+    row = _focus(client, a5_seed, E3)[a5_seed.ids["秦A丑"]]
+    assert "明显进步" not in row["issues"]
+    assert row["rank_change"] == 10 and row["rank_column"] == "grade_rank"
+    assert row["rank_note"] == "按年级排名列比较"
+
+
+def test_rank_column_lock_excludes_other_column_only_exams(client, a5_seed):
+    """前三场只有学籍排名（210→290→370），最近一场只有年级排名（450）：
+    两列参照群体不同，不相减——不再写成「连续 3 场下降」；被排除的场次如实列出。"""
+    features = _features(client, a5_seed, "秦A寅")
+    trend = features["indicators"]["trend"]
+    assert trend["rank_column"] == "grade_rank"
+    assert trend["adjacent_changes"] == [] and trend["direction_recent"] == "数据不足"
+    assert [item["exam_key"] for item in trend["rank_column_excluded"]] == [E1, E2, E3]
+    assert {item["rank_column"] for item in trend["rank_column_excluded"]} == {"xueji_rank"}
+    assert any(
+        "只有学籍排名" in note and "未参与名次比较" in note
+        for note in features["data_quality"]["notes"]
+    )
+
+    body = _types(client, a5_seed, "秦A寅")
+    assert _codes(body) == ["position_critical"]
+    assert body["evidence_counts"]["rank_column"] == "grade_rank"
+    assert body["evidence_counts"]["rank_column_note"] == (
+        f"趋势按年级排名列比较（{E1}、{E2}、{E3} 只有学籍排名，参照群体不同，未参与名次比较）"
+    )
+    summary = client.get(
+        f"{API}/homeroom/diagnosis/action-summary",
+        params={"academic_year_id": a5_seed.seed.ay_id},
+    )
+    assert a5_seed.ids["秦A寅"] not in {row["person_id"] for row in summary.json()["priority_persons"]}
+
+    # v1 重点关注名单（本场落临界段入列）：只剩 1 个可比点——不写进退步、不写极差
+    row = _focus(client, a5_seed, E4)[a5_seed.ids["秦A寅"]]
+    assert "明显退步" not in row["issues"] and "明显进步" not in row["issues"]
+    assert row["rank_change"] is None and row["rank_range"] is None
+    assert row["exam_count"] == 1
+    assert row["rank_column"] == "grade_rank" and row["rank_note"] == "按年级排名列比较"
+
+
+def test_rank_column_keeps_preferred_column_when_both_present(client, a5_seed):
+    """两列齐全时锁定该生默认优先列：学籍=1 或未采集取学籍排名；学籍非 1
+    只认年级排名（小圈子学籍名次绝不参与）。默认优先列不加说明。"""
+    # 秦A亥：学籍=2；学籍排名 210→290→370 是小圈子名次，年级排名 450→520→580 才可比
+    trend = _features(client, a5_seed, "秦A亥")["indicators"]["trend"]
+    assert trend["rank_column"] == "grade_rank" and trend["rank_column_switched"] is False
+    assert trend["rank_column_excluded"] == []
+    detail = _fact(_types(client, a5_seed, "秦A亥"), "sustained_decline")["detail"]
+    assert detail == "连续 2 场相邻考试主三门名次下降（450→520→580，每次下降 ≥50 名）"
+    # 既有样本两列同值、学籍未采集：维持学籍排名优先，事实不变
+    jia = _features(client, a5_seed, "秦A甲")["indicators"]["trend"]
+    assert jia["rank_column"] == "xueji_rank" and jia["rank_column_switched"] is False
+    assert _codes(_types(client, a5_seed, "秦A甲")) == ["sustained_progress"]
+    assert _types(client, a5_seed, "秦A甲")["evidence_counts"]["rank_column_note"] is None
+
+
+# ────────────── PR #32 审核修复：跨度复用百分点定点值（P2） ──────────────
+
+
+@pytest.mark.parametrize(
+    "name,span,text",
+    [
+        ("秦A辰A", 0.5, "近 3 场主三门百分位跨度 0.5 个百分点（≤10）"),
+        ("秦A辰B", 1.0, "近 3 场主三门百分位跨度 1 个百分点（≤10）"),
+        ("秦A辰C", 1.01, "近 3 场主三门百分位跨度 1.01 个百分点（≤10）"),
+    ],
+)
+def test_span_fact_uses_fixed_percentage_points(client, a5_seed, name, span, text):
+    """跨度不超过 1 个百分点时，曾把 0–1 的跨度先 ×100 再定点化：0.5 被当成
+    50% 的百分位、1 被当成 100%，事实文本写成「50 / 100 个百分点」。现在直接
+    复用 B1 算好的 span_pct_point，证据与文本同为百分点。"""
+    stability = _features(client, a5_seed, name)["indicators"]["stability"]
+    assert stability["span_pct_point"] == span and stability["label"] == "稳定"
+    fact = _fact(_types(client, a5_seed, name), "stable")
+    assert fact["detail"] == f"最近一场（{E4}）{text}"
+    assert fact["evidence"]["span_pct_point"] == span
+
+
+# ────────────── PR #32 审核修复：连续事实只取连续后缀（P2） ──────────────
+
+
+def test_sustained_fact_only_covers_the_consecutive_suffix(client, a5_seed):
+    """500→缺考→400→300→200：连续考试连击只有后两段（400→300→200）。
+    事实句、比较列表与名次路径都只取连续后缀——跨缺考的 500→400 不再混进
+    「连续 N 场」的证据（相邻有效比较连击仍如实记 3）。"""
+    trend = _features(client, a5_seed, "秦A卯")["indicators"]["trend"]
+    assert trend["streak"] == {"kind": "进步", "count": 3}
+    assert trend["consecutive_streak"] == {"kind": "进步", "count": 2}
+    fact = _fact(_types(client, a5_seed, "秦A卯"), "sustained_progress")
+    assert fact["detail"] == "连续 2 场相邻考试主三门名次进步（400→300→200，每次进步 ≥50 名）"
+    evidence = fact["evidence"]
+    assert evidence["ranks"] == [400, 300, 200]
+    assert [(c["from_rank"], c["to_rank"]) for c in evidence["comparisons"]] == [(400, 300), (300, 200)]
+    assert all(c["consecutive"] for c in evidence["comparisons"])
+    assert evidence["spans_gap"] is False
+    assert evidence["streak_adjacent_valid"] == 3 and evidence["consecutive_streak"] == 2
+
+
+# ────────────── PR #32 审核修复：重叠段位不丢位置（P2） ──────────────
+
+
+def test_overlapping_bands_keep_every_matched_position_unit():
+    """段位阈值重叠（临界 400–500、薄弱 ≥450）：第 480 名同时命中两个段位。
+    两条位置事实的事件、指标、窗口、来源完全相同——事实码进去重键后都保留；
+    薄弱段位置仍是历史口径「综合风险型」的一个风险面。"""
+    from app.diagnosis import types as diagnosis_types
+
+    features = {
+        "person_id": 7,
+        "data_quality": {"valid_exam_count": 4, "notes": []},
+        "indicators": {
+            "current_level": {
+                "exam_name": "合成四测", "exam_key": "合成四测",
+                "main3": {
+                    "rank": 480, "percentile": 0.48, "basis": "school", "missing_reason": None,
+                    "rank_column": "xueji_rank", "rank_column_label": "学籍排名",
+                },
+                "subjects": [],
+                "bands": {"high_score": False, "critical": True, "weak": True},
+                "band_thresholds": {
+                    "high_score_max": 80, "critical_min": 400, "critical_max": 500, "weak_min": 450,
+                },
+            },
+            "trend": {
+                "status": "ok", "adjacent_changes": [], "last_change": None,
+                "streak": {"kind": None, "count": 0},
+                "consecutive_streak": {"kind": None, "count": 0},
+            },
+            "stability": {"label": "数据不足"},
+            "imbalance": {},
+            "homework_behavior": {"missing_30d": 3, "current_streak_days": 0},
+        },
+    }
+    body = diagnosis_types.classify_student(features)
+    positions = [f for f in body["facts"] if f["kind"] == "position"]
+    assert [f["code"] for f in positions] == ["position_critical", "position_weak"]
+    assert [f["evidence"]["band"] for f in positions] == ["critical", "weak"]
+    assert len({f["key"] for f in body["facts"]}) == len(body["facts"])
+    assert "综合风险型" in body["legacy_types"]  # 薄弱段位置 + 作业事实 = 两个风险面
+    assert "综合风险型" not in body["secondary_tags"]
+
+
+def test_overlapping_bands_keep_every_matched_position(client, a5_seed, db_session):
+    """端到端：AnalysisConfig 设成临界 400–500、薄弱 ≥450（既有配置允许重叠），
+    第 480 名同时落两个段位；关注回看按「多项风险（历史口径）」仍能筛到该生。"""
+    from app.db.models import AnalysisConfig
+
+    db_session.add(AnalysisConfig(id=1, high_score_max=80, critical_min=400, critical_max=500, weak_min=450))
+    db_session.commit()
+    try:
+        body = _types(client, a5_seed, "秦A巳")
+        assert _codes(body) == ["position_critical", "position_weak", "sustained_decline"]
+        assert {"临界下滑型", "综合风险型"} <= set(body["legacy_types"])
+        outcome = client.get(f"{API}/homeroom/diagnosis/research/focus/outcome", params={
+            "cohort": "current-focus:综合风险型", "from_exam": E3, "to_exam": E4,
+            "academic_year_id": a5_seed.seed.ay_id, "metric": "total:主三门"})
+        assert outcome.status_code == 200, outcome.text
+        assert a5_seed.ids["秦A巳"] in {r["person_id"] for r in outcome.json()["students"]} | {
+            r["person_id"] for r in outcome.json()["excluded_students"]}
+    finally:
+        db_session.query(AnalysisConfig).filter(AnalysisConfig.id == 1).delete()
+        db_session.commit()
+    # 恢复出厂段位（薄弱 ≥501）后薄弱段不再命中，位置事实只剩临界段
+    assert _codes(_types(client, a5_seed, "秦A巳")) == ["position_critical", "sustained_decline"]

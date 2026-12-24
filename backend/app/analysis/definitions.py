@@ -14,6 +14,10 @@ AnalysisConfig）：
   （None）维持学籍名次优先回退年级名次。两列皆缺 → None（名次不可得）。
   绝不以「百分位 × 人数」推算名次，也不允许 9999/999999 之类哨兵值
   冒充最弱名次。
+- 名次比较锁定同一取值列 lock_rank_column：逐场解析的值可能一场取学籍
+  排名、另一场取年级排名（参照群体不同），跨列相减会把进步写成下降。
+  趋势/极差/波动等名次序列在进入比较窗口前先锁定一列（最近一场可用、
+  窗口内有效点最多），只取同一列的值相减；锁定列缺失的场次不进序列。
 - 进退步 progress_issue：名次差 = 上一次名次 − 本次名次（名次数值变小
   = 正数 = 进步）；≥ PROGRESS_RANK_THRESHOLD(80) 判「明显进步」，
   ≤ −PROGRESS_RANK_THRESHOLD 判「明显退步」。任一场名次缺失不判。
@@ -49,7 +53,7 @@ AnalysisConfig）：
 
 import math
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.analysis.config import (
     PROGRESS_RANK_THRESHOLD,
@@ -208,6 +212,39 @@ def reversal_count(changes: Sequence[Optional[int]], min_swing: int) -> int:
     return count
 
 
+# ── 名次取值列（A5 / #7 审核修复：同一名次比较序列只锁定一列）──
+# 学籍排名与年级排名的参照群体不同，跨列相减会把进步写成下降。列标识与
+# 学籍档案趋势（#28 的 resolve_year_rank_detail）保持同一取值。
+RANK_COLUMN_XUEJI = "xueji_rank"
+RANK_COLUMN_GRADE = "grade_rank"
+RANK_COLUMN_LABELS = {
+    RANK_COLUMN_XUEJI: "学籍排名",
+    RANK_COLUMN_GRADE: "年级排名",
+}
+
+
+def year_rank_columns(xueji: Optional[int] = None) -> Tuple[str, ...]:
+    """名次取值列的优先序（``resolve_year_rank`` 的选列规则，唯一口径）：
+    学籍为已知非 1 整数 → 只认年级排名；学籍=1 或未采集 → 学籍排名优先、
+    年级排名补充。序首即该生默认优先列。"""
+    if xueji is not None and int(xueji) != 1:
+        return (RANK_COLUMN_GRADE,)
+    return (RANK_COLUMN_XUEJI, RANK_COLUMN_GRADE)
+
+
+def _clean_rank_candidate(candidate) -> Optional[int]:
+    """名次候选值清洗：非正数、非整数、NaN/Inf 或布尔的非法值 → None。"""
+    if candidate is None or isinstance(candidate, bool):
+        return None
+    try:
+        num = float(candidate)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(num) and num.is_integer() and int(num) >= 1:
+        return int(num)
+    return None
+
+
 def resolve_year_rank(
     xueji_rank: Optional[int],
     grade_rank: Optional[int],
@@ -224,21 +261,97 @@ def resolve_year_rank(
     候选值为非正数、非整数、NaN/Inf 或布尔的非法值跳过。两者皆缺返回 None
     （名次不可得）。调用方必须把 None 当「缺失」处理：不落段、不进名次区间、
     不参与进退步/波动，绝不编造名次。"""
-    if xueji is not None and int(xueji) != 1:
-        candidates = (grade_rank,)
-    else:
-        # 学籍=1 或未采集（None）：学籍名次优先回退年级名次
-        candidates = (xueji_rank, grade_rank)
-    for candidate in candidates:
-        if candidate is None or isinstance(candidate, bool):
-            continue
-        try:
-            num = float(candidate)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(num) and num.is_integer() and int(num) >= 1:
-            return int(num)
+    columns = year_rank_columns(xueji)
+    for column in columns:
+        rank = _clean_rank_candidate(
+            xueji_rank if column == RANK_COLUMN_XUEJI else grade_rank
+        )
+        if rank is not None:
+            return rank
     return None
+
+
+def year_rank_column(
+    xueji_rank: Optional[int],
+    grade_rank: Optional[int],
+    xueji: Optional[int] = None,
+) -> Optional[str]:
+    """``resolve_year_rank`` 实际取值的那一列（``xueji_rank`` / ``grade_rank``）；
+    名次不可得 → None。两列都有值时返回优先序在前的列，与解析结果一致。"""
+    for column in year_rank_columns(xueji):
+        if _clean_rank_candidate(
+            xueji_rank if column == RANK_COLUMN_XUEJI else grade_rank
+        ) is not None:
+            return column
+    return None
+
+
+def lock_rank_column(
+    points: Sequence[Tuple[Any, Optional[int], Optional[int]]],
+    xueji: Optional[int] = None,
+    window_n: Optional[int] = None,
+) -> Dict[str, Any]:
+    """为同一名次比较序列锁定同一取值列（A5 / #7 审核修复）。
+
+    ``resolve_year_rank`` 是逐场选列：某场缺学籍排名时用年级排名补。逐场
+    解析的值放进同一个序列再相减，就会跨参照群体比较（学籍排名 310 对年级
+    排名 440，进步被写成下降）。本函数在进入比较窗口**之前**锁定一列，窗口
+    内所有点只取这一列，序列里任意两点都可比；方向、连续性、首末差与事实
+    证据都基于这一份序列。
+
+    ``points`` 按时间升序，每项 ``(考试键, 学籍排名, 年级排名)``，只放有有效
+    成绩的考试（缺考/非法原始分的残留名次由调用方先行屏蔽）。选列规则：
+
+    1. 锁定列必须是最近一个有效点上可用的列（「最近一场」一定在序列里）；
+    2. 候选列中取窗口内有效点最多的一列（同样可比时保留更多证据）；
+    3. 并列时按 ``year_rank_columns`` 的优先序（学籍=1 或未采集：学籍排名）。
+
+    返回 ``{"column", "label", "points", "excluded", "total_points", "usable_points"}``：
+    ``points`` 是锁定列的 ``(考试键, 名次)`` 序列（``window_n`` 给定时只保留最近
+    ``window_n`` 个点，``total_points`` 是锁定列全年有效点数）；``excluded``
+    列出有另一列名次、但锁定列缺失而未进序列的考试 ``(考试键, 该场可用的
+    另一列)``；``usable_points`` 是任一可用列有名次的总场数。无可比点时
+    ``column`` 为 None。"""
+    columns = year_rank_columns(xueji)
+    usable: List[Tuple[Any, Dict[str, int]]] = []
+    for key, xueji_rank, grade_rank in points:
+        available: Dict[str, int] = {}
+        for column in columns:
+            rank = _clean_rank_candidate(
+                xueji_rank if column == RANK_COLUMN_XUEJI else grade_rank
+            )
+            if rank is not None:
+                available[column] = rank
+        if available:
+            usable.append((key, available))
+    if not usable:
+        return {
+            "column": None, "label": None, "points": [], "excluded": [],
+            "total_points": 0, "usable_points": 0,
+        }
+
+    best_column, best_sequence, best_tail = None, [], []
+    for column in (c for c in columns if c in usable[-1][1]):
+        sequence = [(key, avail[column]) for key, avail in usable if column in avail]
+        tail = sequence[-window_n:] if window_n else sequence
+        if len(tail) > len(best_tail):
+            best_column, best_sequence, best_tail = column, sequence, tail
+
+    excluded = [
+        (key, other)
+        for key, avail in usable
+        if best_column not in avail
+        for other in columns
+        if other in avail
+    ]
+    return {
+        "column": best_column,
+        "label": RANK_COLUMN_LABELS[best_column],
+        "points": best_tail,
+        "excluded": excluded,
+        "total_points": len(best_sequence),
+        "usable_points": len(usable),
+    }
 
 
 def progress_issue(

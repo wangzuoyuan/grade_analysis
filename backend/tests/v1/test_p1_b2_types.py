@@ -820,13 +820,13 @@ class TestHomeroomTypesEndpoint:
 
     def test_absent_exam_does_not_leave_stale_values(self, client, v1_seed, b2_seed):
         """缺考（总分 NULL）：不转 0、不残留名次/百分位——相邻有效比较
-        100→300 判短期下降，事实句注明中间隔着无有效成绩的考试；稳定性
+        100→300 判短期下降，事实句注明中间隔着该生无有效名次的考试；稳定性
         只剩 2 个有效点，绝不把缺考场凑成第 3 点。"""
         body = _homeroom(client, b2_seed.ids, "秦十")
         assert body["main_type"] == "短期下滑型"
         detail = body["facts"][0]["detail"]
         assert "下降 200 名（100→300）" in detail
-        assert "隔着无有效成绩的考试" in detail
+        assert "隔着该生无有效名次的考试（缺考、未导入或名次不可得）" in detail
 
     def test_cross_year_facts_do_not_leak(self, client, v1_seed, b2_seed):
         """跨学年隔离：秦五旧学年（2024-2025）的劣质百分位若泄漏进本学年

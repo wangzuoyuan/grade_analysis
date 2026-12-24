@@ -248,8 +248,39 @@ test('A5/#7：阈值快照转中文展示行（0–1 小数换算为百分点、
   assert.equal(diagnosisEvidenceCountText(undefined), '')
   assert.equal(
     diagnosisEvidenceCountText({ valid_exam_count: 5, trend_comparison_count: 4, trend_gap_comparisons: 1, consecutive_streak: { kind: '进步', count: 2 } }),
-    '有效考试 5 场 · 相邻有效比较 4 次 · 其中隔着无有效成绩的考试 1 次 · 连续考试进步 2 次',
+    '有效考试 5 场 · 相邻有效比较 4 次 · 其中隔着无有效名次的考试 1 次 · 连续考试进步 2 次',
   )
+  // PR #32 审核修复：趋势锁定的不是默认优先排名列时，证据短句写明按哪一列比较
+  assert.equal(
+    diagnosisEvidenceCountText({ valid_exam_count: 3, trend_comparison_count: 2, rank_column_switched: true, rank_column_label: '年级排名' }),
+    '有效考试 3 场 · 相邻有效比较 2 次 · 趋势按年级排名列比较',
+  )
+  assert.equal(
+    diagnosisEvidenceCountText({ valid_exam_count: 3, rank_column_switched: false, rank_column_label: '学籍排名' }),
+    '有效考试 3 场',
+    '默认优先列不加说明',
+  )
+  // 有场次只有另一列名次时，后端给整句：点名是哪几场、未参与名次比较
+  assert.equal(
+    diagnosisEvidenceCountText({
+      valid_exam_count: 4,
+      trend_valid_points: 1,
+      rank_column_switched: true,
+      rank_column_label: '年级排名',
+      rank_column_note: '趋势按年级排名列比较（合成一测、合成二测、合成三测 只有学籍排名，参照群体不同，未参与名次比较）',
+    }),
+    '有效考试 4 场 · 趋势有效点 1 个 · 趋势按年级排名列比较（合成一测、合成二测、合成三测 只有学籍排名，参照群体不同，未参与名次比较）',
+  )
+})
+
+test('PR #32 审核修复：进退步/极差按锁定的同一排名列比较，偏离默认列时界面注明', () => {
+  const scores = readFileSync(new URL('../src/components/scores/HomeroomScores.tsx', import.meta.url), 'utf8')
+  const api = readFileSync(new URL('../src/lib/api-v1.ts', import.meta.url), 'utf8')
+  // 学籍排名与年级排名参照群体不同：后端进比较前锁定同一列，响应带实际取值列与说明
+  assert.match(api, /rank_column\?: string \| null/)
+  assert.match(api, /rank_note\?: string \| null/)
+  // 重点关注名单的「较前次 / 近 N 次排名极差」后面跟名次列说明（没有说明时不加括号）
+  assert.match(scores, /排名极差 \$\{String\(student\.rank_range\)\} 名`\}\s*\{student\.rank_note \? `（\$\{student\.rank_note\}）` : ''\}/)
 })
 
 /* ------------------------------ A6：偏科口径短句 ------------------------------ */

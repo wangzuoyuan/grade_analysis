@@ -28,7 +28,7 @@
      改为委托 app.analysis.definitions 共享实现后，「旧工具判定 = definitions
      直算」逐字段等价；并钉住缺名次学生不再按 999999 哨兵误入薄弱段的收编
      语义（xueji_rank=null、排序置末）。A5 / #7 起「严重偏科」另需同科多场
-     可比（legacy_evidence.confirmed_weak_subjects），单场差距不判。
+     可比（legacy_evidence 的历史证据一次批量读齐后在内存判定），单场差距不判。
 """
 
 import os
@@ -495,11 +495,13 @@ def test_focus_list_judgment_equals_definitions_direct(db):
 
     rows = chat_tools.focus_list(exam_id=B5_FOCUS_EXAM)
 
-    # 共享口径直算（同一批库内数据重算：同场差距 + 从本场向前数连续偏科场数）
-    from app.analysis.legacy_evidence import confirmed_weak_subjects
+    # 共享口径直算（同一批库内数据重算）：同场差距 + 历史证据一次批量读齐后，
+    # 用共享定义从本场向前数连续偏科场数
+    from app.analysis.legacy_evidence import load_weakness_history
+    from app.diagnosis.thresholds import IMBALANCE_MIN_CONSECUTIVE
 
     cfg = get_band_config(db)
-    expected = []
+    direct = []
     for total in (
         db.query(TotalScore)
         .filter(TotalScore.exam_id == B5_FOCUS_EXAM, TotalScore.total_type == "主三门")
@@ -514,22 +516,34 @@ def test_focus_list_judgment_equals_definitions_direct(db):
             )
             .all()
         )
-        issues = defs.band_issues(rank, cfg)
         weak_subjects = defs.subject_weakness_subjects(
             [(s.subject, s.grade_percentile) for s in subjects],
             total.grade_percentile,
         )
+        direct.append(
+            (
+                total.student_id,
+                next((s.name for s in subjects if s.name), None),
+                rank,
+                defs.band_issues(rank, cfg),
+                weak_subjects,
+            )
+        )
+    history = load_weakness_history(
+        db, B5_FOCUS_EXAM, {sid: weak for sid, _n, _r, _i, weak in direct if weak}
+    )
+    expected = []
+    for student_id, name, rank, issues, weak_subjects in direct:
         issues += [
             f"严重偏科({subject})"
-            for subject in confirmed_weak_subjects(
-                db, B5_FOCUS_EXAM, total.student_id, weak_subjects
-            )
+            for subject in weak_subjects
+            if history.consecutive(student_id, subject) >= IMBALANCE_MIN_CONSECUTIVE
         ]
         if issues:
             expected.append(
                 {
-                    "student_id": total.student_id,
-                    "name": next((s.name for s in subjects if s.name), None),
+                    "student_id": student_id,
+                    "name": name,
                     "xueji_rank": rank,
                     "issues": issues,
                 }
@@ -555,6 +569,54 @@ def test_focus_list_judgment_equals_definitions_direct(db):
     # 类别过滤仍按既有语义
     weak_only = chat_tools.focus_list(exam_id=B5_FOCUS_EXAM, category="薄弱")
     assert [row["student_id"] for row in weak_only] == ["b5_focus_b"]
+
+
+def test_focus_list_query_count_does_not_scale():
+    """旧 chat focus_list 的查询次数不随学生数、学科数、考试数增长（PR #32
+    审核修复）：本场各科成绩与偏科历史证据按请求批量读取，此前按学生 × 学科 ×
+    历史考试逐次查库。"""
+    from sqlalchemy import event
+
+    from app.db.models import engine
+
+    earlier, current = 3004, 3005
+    _seed_exam(earlier, "P1B5合成批量前测", 1, "2026-05-01")
+    _seed_exam(current, "P1B5合成批量关注考", 1, "2026-06-01")
+    subjects = ("语文", "数学", "英语")
+
+    def seed_students(start, count):
+        # 每个学生各科在两场都偏科（0.60 对 0.30）→ 人人都是候选
+        for n in range(start, start + count):
+            sid = f"b5_batch_{n}"
+            for exam_id in (earlier, current):
+                _b5_seed_total(exam_id, sid, xueji_rank=450, grade_percentile=0.30)
+                for subject in subjects:
+                    _b5_seed_subject(exam_id, sid, f"秦批{n}", subject, 0.60)
+
+    def count_selects():
+        statements = []
+
+        def _record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", _record)
+        try:
+            rows = chat_tools.focus_list(exam_id=current)
+        finally:
+            event.remove(engine, "before_cursor_execute", _record)
+        selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+        return len(selects), rows
+
+    seed_students(0, 5)
+    few, rows_few = count_selects()
+    seed_students(5, 15)
+    many, rows_many = count_selects()
+
+    # 段位配置 1 + 本场总分 1 + 本场各科 1 + 历史证据 4（指定考试、同年级考试、总分、单科）
+    assert few == 7
+    assert many == few, "查询次数不得随学生数增长"
+    assert len(rows_few) == 5 and len(rows_many) == 20
+    assert all("严重偏科(数学)" in row["issues"] for row in rows_many)
 
 
 def test_band_trend_counts_equal_definitions_direct(db):

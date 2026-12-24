@@ -344,6 +344,8 @@ def test_homeroom_features_full_shape(client, p1b1_seed):
     assert trend["last_change"] == {
         "from": EXAM_FINAL, "to": EXAM_YIMO, "rank_change": -12,
         "from_exam_key": EXAM_FINAL, "to_exam_key": EXAM_YIMO,
+        # A5 / #7 审核修复：比较前锁定同一排名列，本场取自学籍排名
+        "rank_column": "xueji_rank",
     }
     # 百分位方向语义：名次 120→96（变小）= 进步（方向正确性）
     assert trend["direction_recent"] == "进步"
@@ -535,6 +537,7 @@ def test_teaching_domain_scope_isolation(client, p1b1_seed):
     }
     assert cl["main3"] == {
         "rank": None, "percentile": None, "basis": None, "missing_reason": "teaching_no_total",
+        "rank_column": None, "rank_column_label": None,
     }
     assert cl["bands"] == {"high_score": False, "critical": False, "weak": False}
 

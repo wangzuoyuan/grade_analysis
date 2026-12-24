@@ -22,8 +22,9 @@
   两侧同为年级百分位）。单场只展示本场差距（特征层），不出事实。
 - **作业事实**与成绩事实并列：近 30 天缺交、当前连缺各成一条，互不吞并。
 
-去重：按（学生、事件、指标、窗口、事实来源）——同一元组只保留一条，
-``key`` 是该元组的稳定摘要，供回看与反馈引用。
+去重：按（学生、事实码、事件、指标、窗口、事实来源）——同一元组只保留
+一条，``key`` 是该元组的稳定摘要，供回看与反馈引用。事实码进键：段位
+阈值重叠时同一场可同时命中两个段位，两条位置事实都要保留。
 
 已取消的旧机制（#7）：自动综合风险升级（不再输出「综合风险型」标签）、
 按类型优先级排序取「最高」、强制唯一主类型。历史类型名只作兼容：
@@ -250,10 +251,14 @@ def _homework_facts_input(homework: dict):
     return missing_30d, streak_days
 
 
-def fact_key(person_id, event, metric, window, source) -> str:
-    """去重键（学生、事件、指标、窗口、事实来源）的稳定摘要。"""
+def fact_key(person_id, code, event, metric, window, source) -> str:
+    """去重键（学生、事实码、事件、指标、窗口、事实来源）的稳定摘要。
+
+    事实码进键（A5 / #7 审核修复）：段位阈值重叠时同一场会同时命中两个段位
+    （如临界 400–500、薄弱 ≥450，第 480 名），两条位置事实的事件、指标、
+    窗口、来源完全相同——事实码不进键会被去重静默丢掉一个位置。"""
     payload = json.dumps(
-        [person_id, event, metric, window, source],
+        [person_id, code, event, metric, window, source],
         ensure_ascii=False, sort_keys=True, default=str,
     )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
@@ -288,12 +293,12 @@ def _fact(
         "evidence": evidence or {},
         "thresholds": thresholds or {},
         "legacy_types": list(FACT_LEGACY_TYPES.get(code, ())),
-        "key": fact_key(person_id, event, metric, window, source),
+        "key": fact_key(person_id, code, event, metric, window, source),
     }
 
 
 def _dedupe(facts: List[dict]) -> List[dict]:
-    """按（学生、事件、指标、窗口、来源）去重：同一元组只保留首条。"""
+    """按（学生、事实码、事件、指标、窗口、来源）去重：同一元组只保留首条。"""
     seen: set = set()
     result = []
     for fact in facts:
@@ -341,7 +346,11 @@ def _position_facts(current_level: dict, person_id) -> List[dict]:
                 code, KIND_POSITION, label, where + position,
                 person_id=person_id, metric=METRIC_MAIN3_RANK, event=event,
                 window="latest_exam", source=SOURCE_SCORE,
-                evidence={"rank": rank, "exam_name": exam_name},
+                # 命中的段位与实际取值列随证据输出：阈值重叠时两个段位各成一条
+                evidence={
+                    "rank": rank, "exam_name": exam_name, "band": flag,
+                    "rank_column": main3.get("rank_column"),
+                },
                 thresholds={"band": dict(band_config)} if band_config else {},
             )
         )
@@ -357,15 +366,60 @@ def _rank_path(comparisons: Sequence[dict]) -> str:
 
 
 def _gap_note(comparisons: Sequence[dict]) -> str:
+    """跨断点的说明：两次有效成绩之间该生还有一场没有有效名次（缺考、
+    未导入，或名次在另一列、与本次比较不同列不可得）。"""
     gaps = sum(1 for item in comparisons if not item.get("consecutive", True))
     if not gaps:
         return ""
-    return f"，其中 {gaps} 次之间隔着无有效成绩的考试（缺考/未导入），不构成连续场次"
+    return f"，其中 {gaps} 次之间隔着该生无有效名次的考试（缺考、未导入或名次不可得），不构成连续场次"
+
+
+def _rank_column_note(trend: dict) -> str:
+    """趋势取值列的说明（A5 / #7 审核修复）：比较锁定的不是该生默认优先列、
+    或有场次因只有另一列名次而未参与时，写明比较用的是哪一列。"""
+    if not trend.get("rank_column_switched") and not trend.get("rank_column_excluded"):
+        return ""
+    return f"，按{trend.get('rank_column_label') or '同一'}排名列比较"
+
+
+def _rank_column_evidence(trend: dict) -> dict:
+    return {
+        "rank_column": trend.get("rank_column"),
+        "rank_column_label": trend.get("rank_column_label"),
+        "rank_column_excluded": [
+            item.get("exam_key") for item in trend.get("rank_column_excluded") or []
+        ],
+    }
+
+
+def _rank_column_summary(trend: dict) -> Optional[str]:
+    """证据短句里的取值列说明：有场次因只有另一列名次未参与时点名是哪几场，
+    否则只在锁定的不是默认优先列时说明按哪一列比较；默认优先列返回 None。"""
+    label = trend.get("rank_column_label")
+    excluded = trend.get("rank_column_excluded") or []
+    if not label:
+        return None
+    if excluded:
+        names = "、".join(
+            str(item.get("exam_name") or item.get("exam_key") or "") for item in excluded
+        )
+        others = "、".join(sorted({
+            defs.RANK_COLUMN_LABELS.get(item.get("rank_column"), str(item.get("rank_column")))
+            for item in excluded
+        }))
+        return f"趋势按{label}列比较（{names} 只有{others}，参照群体不同，未参与名次比较）"
+    if trend.get("rank_column_switched"):
+        return f"趋势按{label}列比较"
+    return None
 
 
 def _change_facts(trend: dict, person_id) -> List[dict]:
     """变化事实：同一（事件、指标、窗口、来源）至多一条——持续与短期互斥，
-    进步与下降互斥；方向单列在 ``direction``。"""
+    进步与下降互斥；方向单列在 ``direction``。
+
+    序列已由 B1 锁定同一排名列（学籍排名或年级排名，不跨列相减）；锁定的
+    不是默认优先列、或有场次因只有另一列名次未参与时，事实句与证据写明
+    比较用的是哪一列。"""
     if trend.get("status") != "ok":
         return []
     comparisons = trend.get("adjacent_changes") or []
@@ -383,6 +437,7 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
         person_id=person_id, metric=METRIC_MAIN3_RANK, event=event,
         window=f"recent_{th.EVIDENCE_WINDOW_N}_points", source=SOURCE_SCORE, thresholds=thresholds,
     )
+    column_note = _rank_column_note(trend)
 
     def change_fact(code, label, detail, run, direction):
         evidence = {
@@ -391,6 +446,7 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
             "streak_adjacent_valid": count,
             "consecutive_streak": consecutive_count,
             "spans_gap": any(not item.get("consecutive", True) for item in run),
+            **_rank_column_evidence(trend),
         }
         return _fact(code, KIND_CHANGE, label, detail, direction=direction, evidence=evidence, **common)
 
@@ -401,9 +457,12 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
         if consecutive_count >= STREAK_TYPE_MIN_COUNT:
             code = FACT_SUSTAINED_DECLINE if kind == DIRECTION_DECLINE else FACT_SUSTAINED_PROGRESS
             label = "持续下降" if kind == DIRECTION_DECLINE else "持续进步"
+            # 连续事实只取连续后缀：跨缺考/未导入的那次相邻有效比较不属于
+            # 「连续 N 场」，文本、比较列表与名次路径都只取连续的那几段
+            run = comparisons[-consecutive_count:]
             detail = (
                 f"连续 {consecutive_count} 场相邻考试主三门名次{word}"
-                f"（{_rank_path(run)}，每次{word} ≥{streak_min} 名）"
+                f"（{_rank_path(run)}，每次{word} ≥{streak_min} 名）" + column_note
             )
         elif count >= STREAK_TYPE_MIN_COUNT:
             # 相邻有效比较连击跨缺考/未导入：如实说明，不写「连续 N 场」
@@ -411,7 +470,7 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
             label = "短期下降" if kind == DIRECTION_DECLINE else "进步"
             detail = (
                 f"相邻 {count} 次有效比较主三门名次均{word}（{_rank_path(run)}）"
-                + _gap_note(run)
+                + _gap_note(run) + column_note
             )
         else:
             last = comparisons[-1]
@@ -422,7 +481,7 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
                 drop = previous["to_rank"] - previous["from_rank"]  # 名次数值变大 = 下降幅度
                 detail = (
                     f"由降转升：上一次下降 {drop} 名后，最近一次进步 {step} 名"
-                    f"（{_rank_path(comparisons[-2:])}）"
+                    f"（{_rank_path(comparisons[-2:])}）" + column_note
                 )
             else:
                 code = FACT_SHORT_TERM_DECLINE if kind == DIRECTION_DECLINE else FACT_PROGRESS
@@ -430,7 +489,7 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
                 detail = (
                     f"最近一次相邻有效比较主三门名次{word} {step} 名"
                     f"（{last['from_rank']}→{last['to_rank']}）"
-                    + _gap_note(comparisons[-1:])
+                    + _gap_note(comparisons[-1:]) + column_note
                 )
         return [change_fact(code, label, detail, run, kind)]
 
@@ -448,7 +507,7 @@ def _change_facts(trend: dict, person_id) -> List[dict]:
     word = "进步" if improving else "下降"
     detail = (
         f"近 {len(recent)} 次相邻有效比较主三门名次净{word} {abs(net)} 名"
-        f"（{_rank_path(recent)}，方向阈值 ≥{direction_min} 名）"
+        f"（{_rank_path(recent)}，方向阈值 ≥{direction_min} 名）" + column_note
     )
     return [change_fact(code, label, detail, recent, direction)]
 
@@ -465,8 +524,14 @@ def _span_facts(stability: dict, person_id) -> List[dict]:
     event = points[-1].get("exam_key") if points else None
     exam_name = points[-1].get("exam_name") if points else None
     n = _count_of(stability.get("valid_points")) or len(points)
-    span_pp = defs.percentile_fixed(value * 100)
-    span_text = f"{span_pp / 100:g}" if span_pp is not None else f"{value * 100:g}"
+    # 直接复用 B1 算好的百分点定点值（span_pct_point，如 0.5 = 0.5 个百分点）。
+    # 不能把 0–1 的跨度先 ×100 再交给 percentile_fixed：≤1 的值会被当成 0–1
+    # 百分位再放大 100 倍（0.5 个百分点被写成 50）。
+    span_pp = _number(stability.get("span_pct_point"))
+    if span_pp is None:
+        fixed = defs.percentile_fixed(value)
+        span_pp = fixed / 100 if fixed is not None else value * 100
+    span_text = f"{span_pp:g}"
     where = f"最近一场（{exam_name}）" if exam_name else ""
     base = f"近 {n} 场主三门百分位跨度 {span_text} 个百分点"
     common = dict(
@@ -477,7 +542,7 @@ def _span_facts(stability: dict, person_id) -> List[dict]:
         return [
             _fact(
                 FACT_STABLE, KIND_SPAN, "稳定", f"{where}{base}（≤{th.STABILITY_RANGE_LABELS[0][0] * 100:g}）",
-                evidence={"span_pct_point": span_pp / 100 if span_pp is not None else None,
+                evidence={"span_pct_point": span_pp,
                           "valid_points": n, "reversal_count": stability.get("reversal_count", 0)},
                 thresholds={"stable_max_range": th.STABILITY_RANGE_LABELS[0][0]},
                 **common,
@@ -488,7 +553,7 @@ def _span_facts(stability: dict, person_id) -> List[dict]:
         _fact(
             FACT_VOLATILE, KIND_SPAN, "波动",
             f"{where}{base}，出现 {reversals if reversals is not None else '方向'} 次方向反转（{label}）",
-            evidence={"span_pct_point": span_pp / 100 if span_pp is not None else None,
+            evidence={"span_pct_point": span_pp,
                       "valid_points": n, "reversal_count": reversals, "label": label},
             thresholds={"min_reversals": th.VOLATILITY_MIN_REVERSALS,
                         "min_swing_pct": th.VOLATILITY_MIN_SWING_PCT,
@@ -671,6 +736,11 @@ def _evidence_counts(features: dict, trend: dict, stability: dict) -> dict:
         "consecutive_streak": dict(trend.get("consecutive_streak") or {"kind": None, "count": 0}),
         "stability_valid_points": _count_of(stability.get("valid_points")),
         "stability_reversal_count": _count_of(stability.get("reversal_count")),
+        # 趋势比较实际取值的名次列（学籍排名 / 年级排名）；偏离默认优先列时如实标明
+        "rank_column": trend.get("rank_column"),
+        "rank_column_label": trend.get("rank_column_label"),
+        "rank_column_switched": bool(trend.get("rank_column_switched")),
+        "rank_column_note": _rank_column_summary(trend),
     }
 
 

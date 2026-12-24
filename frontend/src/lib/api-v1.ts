@@ -855,6 +855,10 @@ export interface HomeroomFocusStudent {
   rank_change: number | null
   rank_range: number | null
   exam_count: number
+  /** 进退步与极差实际取值的名次列（xueji_rank / grade_rank）；比较前锁定同一列 */
+  rank_column?: string | null
+  /** 锁定的不是默认优先列时的说明，如「按年级排名列比较」 */
+  rank_note?: string | null
 }
 
 export interface HomeroomFocusResponse {

@@ -175,7 +175,11 @@ export function diagnosisThresholdText(
     .join('；')
 }
 
-/** 证据计数的中文短句（有效点、相邻比较、隔缺考比较等；缺键不编造）。 */
+/**
+ * 证据计数的中文短句（有效点、相邻比较、隔断点比较等；缺键不编造）。
+ * 「隔着无有效名次的考试」= 两次有效成绩之间该生还有一场没有可比名次
+ * （缺考、未导入，或名次在另一列）；趋势锁定的是另一排名列时一并说明。
+ */
 export function diagnosisEvidenceCountText(
   counts: Record<string, unknown> | null | undefined,
 ): string {
@@ -188,11 +192,18 @@ export function diagnosisEvidenceCountText(
   take('valid_exam_count', ' 场', '有效考试')
   take('trend_valid_points', ' 个', '趋势有效点')
   take('trend_comparison_count', ' 次', '相邻有效比较')
-  take('trend_gap_comparisons', ' 次', '其中隔着无有效成绩的考试')
+  take('trend_gap_comparisons', ' 次', '其中隔着无有效名次的考试')
   const streak = counts.consecutive_streak
   if (streak && typeof streak === 'object') {
     const { kind, count } = streak as { kind?: string | null; count?: number | null }
     if (kind && typeof count === 'number') parts.push(`连续考试${kind} ${count} 次`)
+  }
+  // 名次列说明优先后端整句（点名哪几场只有另一列名次、未参与比较）；旧载荷只有开关与列名
+  const rankColumnNote = counts.rank_column_note
+  if (typeof rankColumnNote === 'string' && rankColumnNote) {
+    parts.push(rankColumnNote)
+  } else if (counts.rank_column_switched === true && typeof counts.rank_column_label === 'string') {
+    parts.push(`趋势按${counts.rank_column_label}列比较`)
   }
   take('stability_valid_points', ' 个', '稳定性有效点')
   take('stability_reversal_count', ' 次', '方向反转')

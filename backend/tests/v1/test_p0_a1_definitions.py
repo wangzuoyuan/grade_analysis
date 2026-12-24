@@ -534,6 +534,63 @@ def test_old_focus_list_missing_rank_never_weak_band(client, old_exam):
     assert ids.index("syn-oldd-1") < ids.index("syn-oldd-2")
 
 
+def test_old_focus_list_query_count_does_not_scale(client, db_session):
+    """旧 /api/focus-list 的查询次数不随学生数、学科数、考试数增长（PR #32 审核
+    修复）：本场各科成绩与偏科历史证据都按请求批量读取——此前按学生 × 学科 ×
+    历史考试逐次查库，24 人 3 科 4 场会多出数百次查询。"""
+    from sqlalchemy import event
+
+    from app.db.models import Exam, SubjectScore, TotalScore, engine
+
+    exam_ids = []
+    for i in range(4):  # 同一年级 4 场；每个学生各科在每场都偏科 → 人人都是候选
+        exam = Exam(name=f"合成批量考{i}", grade=1, semester="上",
+                    exam_date=f"2026-0{i + 1}-10", exam_type="月考")
+        db_session.add(exam)
+        db_session.flush()
+        exam_ids.append(exam.id)
+
+    def seed_students(start, count):
+        for n in range(start, start + count):
+            sid = f"syn-batch-{n}"
+            for exam_id in exam_ids:
+                db_session.add(TotalScore(
+                    exam_id=exam_id, student_id=sid, total_type=TOTAL_TYPE_MAIN3,
+                    total_score=200.0, grade_percentile=0.30, xueji_rank=450))
+                for subject in ("语文", "数学", "英语"):
+                    db_session.add(SubjectScore(
+                        exam_id=exam_id, student_id=sid, class_num=6,
+                        name=f"合成批量{n}", subject=subject, raw_score=70.0,
+                        grade_percentile=0.60))
+        db_session.commit()
+
+    def count_selects():
+        statements = []
+
+        def _record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", _record)
+        try:
+            response = client.get(f"/api/focus-list/{exam_ids[-1]}")
+        finally:
+            event.remove(engine, "before_cursor_execute", _record)
+        assert response.status_code == 200, response.text
+        selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+        return len(selects), response.json()["focus_list"]
+
+    seed_students(0, 6)
+    few, rows_few = count_selects()
+    seed_students(6, 18)
+    many, rows_many = count_selects()
+
+    # 段位配置 1 + 本场总分 1 + 本场各科 1 + 历史证据 4（指定考试、同年级考试、总分、单科）
+    assert few == 7
+    assert many == few, "查询次数不得随学生数增长"
+    assert len(rows_few) == 6 and len(rows_many) == 24
+    assert all("临界段" in row["issues"] and "严重偏科(数学)" in row["issues"] for row in rows_many)
+
+
 def test_old_rank_range_real_rank_only(client, old_exam):
     """旧 /api/rank-range：总分按真实名次筛选；单科旧库无名次列 →
     名单为空 + 说明文案（不按百分位推算）。"""

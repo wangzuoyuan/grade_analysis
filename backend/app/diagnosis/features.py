@@ -626,6 +626,8 @@ def _current_level_indicator(
                     "percentile": None,
                     "basis": None,
                     "missing_reason": NO_EXAM_DATA,
+                    "rank_column": None,
+                    "rank_column_label": None,
                 },
                 "subjects": [],
                 "bands": defs.band_flags(None, band_config),
@@ -663,6 +665,13 @@ def _current_level_indicator(
         missing_reason = PERCENTILE_MISSING
     else:
         missing_reason = None
+    # 实际取值列（A5 / #7 审核修复）：学籍=1 或未采集时学籍排名优先、缺则
+    # 年级排名——位置是单场事实不涉及相减，但取自哪一列须如实标明
+    rank_column = (
+        defs.year_rank_column(main3_fv.xueji_rank, main3_fv.grade_rank, xueji)
+        if main3_fv is not None and main3_fv.is_valid
+        else None
+    )
     subjects = []
     for subject, fact in sorted(bucket["subjects"].items()):
         if not subject:
@@ -693,6 +702,8 @@ def _current_level_indicator(
                 "percentile": round(percentile, 4) if percentile is not None else None,
                 "basis": "school" if (rank is not None or percentile is not None) else None,
                 "missing_reason": missing_reason,
+                "rank_column": rank_column,
+                "rank_column_label": defs.RANK_COLUMN_LABELS.get(rank_column),
             },
             "subjects": subjects,
             "bands": defs.band_flags(rank, band_config),
@@ -705,20 +716,44 @@ def _current_level_indicator(
 # ── 指标 2：趋势（学年内，主三门名次序列） ──
 
 
-def _main3_rank_points(
+def _rank_history(
     exams: Dict[str, dict], ordered: List[str], xueji: Optional[int] = None
-) -> List[Tuple[str, int]]:
-    """有效名次点：缺考/非法原始分（残留名次不取）/未导入名次/无总分行
-    的那一场不进序列（不转 0、不残留）。"""
-    points = []
+) -> List[Tuple[str, Optional[int], Optional[int]]]:
+    """逐场有效成绩的两列名次 ``(考试键, 学籍排名, 年级排名)``：缺考/非法
+    原始分（残留名次不取）/无总分行的场次不进序列（不转 0、不残留）。
+    某列缺失记 None——一场取学籍排名、另一场取年级排名时参照群体不同，
+    是否可比交由共享口径 ``defs.lock_rank_column`` 裁决，这里不相减。"""
+    history = []
     for name in ordered:
         row = exams[name]["totals"].get(DEFAULT_TOTAL_TYPE)
         if row is None:
             continue
         fv = val.evaluate_fact_validity(row, xueji=xueji, total_type=DEFAULT_TOTAL_TYPE)
-        if fv.is_valid and fv.year_rank is not None:
-            points.append((name, fv.year_rank))
-    return points
+        if not fv.is_valid:
+            continue
+        history.append((name, fv.xueji_rank, fv.grade_rank))
+    return history
+
+
+def _locked_rank_points(
+    exams: Dict[str, dict],
+    ordered: List[str],
+    xueji: Optional[int] = None,
+    window_n: Optional[int] = th.EVIDENCE_WINDOW_N,
+) -> dict:
+    """名次比较序列（A5 / #7 审核修复）：进比较窗口**之前**先锁定同一排名列
+    （``defs.lock_rank_column``），窗口内所有点只取这一列。返回
+    ``{column, label, points, excluded, total_points, usable_points, switched}``：
+    ``points`` 是锁定列的 ``(考试键, 名次)``；``excluded`` 是只有另一列名次、
+    未进序列的考试；``switched`` 表示锁定的不是该生默认优先列。"""
+    locked = defs.lock_rank_column(
+        _rank_history(exams, ordered, xueji), xueji, window_n=window_n
+    )
+    column = locked["column"]
+    return {
+        **locked,
+        "switched": column is not None and column != defs.year_rank_columns(xueji)[0],
+    }
 
 
 def _comparison_evidence(
@@ -726,6 +761,7 @@ def _comparison_evidence(
     points: List[Tuple[str, int]],
     axis: List[str],
     streak_min: int,
+    column: Optional[str] = None,
 ) -> List[dict]:
     """统一比较窗口内逐次「相邻有效比较」的证据（A5 / #7）。
 
@@ -733,7 +769,8 @@ def _comparison_evidence(
     本次 − 上次，负 = 名次数值变小 = 进步）、方向，以及是否「连续考试」：
     ``consecutive=False`` 表示两次有效成绩之间，班级考试轴上还考过别的试
     （该生缺考、未导入或名次无效）——它是相邻有效比较，但不是连续考试，
-    缺考据此断开连续性。"""
+    缺考据此断开连续性。``points`` 已由 ``_locked_rank_points`` 锁定同一
+    排名列，``rank_column`` 标明本次比较实际取值的那一列。"""
     evidence = []
     for (from_key, from_rank), (to_key, to_rank) in zip(points, points[1:]):
         gap = _exams_between(axis, from_key, to_key)
@@ -750,6 +787,7 @@ def _comparison_evidence(
                 "direction": defs.change_direction(progress, streak_min),
                 "consecutive": not gap,
                 "gap_exams": gap,
+                "rank_column": column,
             }
         )
     return evidence
@@ -771,6 +809,24 @@ def _run_of(comparisons: List[dict], kind: Optional[str], consecutive_only: bool
     return count
 
 
+def _rank_column_fields(locked: dict, exams: Optional[Dict[str, dict]] = None) -> dict:
+    """趋势取值列的说明字段（A5 / #7 审核修复）：锁定列、中文名、被排除的
+    场次（只有另一列名次，参照群体不同未参与）、是否偏离默认优先列。"""
+    return {
+        "rank_column": locked.get("column"),
+        "rank_column_label": locked.get("label"),
+        "rank_column_switched": bool(locked.get("switched")),
+        "rank_column_excluded": [
+            {
+                "exam_key": key,
+                "exam_name": (exams or {}).get(key, {}).get("exam_name", key),
+                "rank_column": other,
+            }
+            for key, other in locked.get("excluded") or []
+        ],
+    }
+
+
 def _trend_empty_payload(reason: str, direction_min: int, streak_min: int) -> dict:
     return {
         "status": "not_computable",
@@ -789,6 +845,10 @@ def _trend_empty_payload(reason: str, direction_min: int, streak_min: int) -> di
         "window_n": th.EVIDENCE_WINDOW_N,
         "direction_threshold": direction_min,
         "streak_threshold": streak_min,
+        "rank_column": None,
+        "rank_column_label": None,
+        "rank_column_switched": False,
+        "rank_column_excluded": [],
     }
 
 
@@ -805,6 +865,11 @@ def _trend_indicator(
     A5 / #7 统一口径：比较窗口 = 最近 ``EVIDENCE_WINDOW_N`` 个有效名次点
     （至多 4 次相邻有效比较）；方向统一为「名次数值变小 = 进步」。
 
+    - **先锁列再比较**（审核修复）：进窗口之前锁定同一排名列
+      （``_locked_rank_points``），学籍排名与年级排名参照群体不同，绝不
+      跨列相减；方向、连续性、首末差与证据都用这一份序列，``rank_column``
+      标明实际取值列，``rank_column_excluded`` 列出因只有另一列名次而未
+      进序列的考试；
     - ``streak``：相邻有效比较的尾部连击（兼容字段，语义不变——缺考场不进
       名次序列，跨缺考的两次进步仍计 2 次）；
     - ``consecutive_streak``：连续考试的尾部连击——只数班级考试轴上相邻、
@@ -828,9 +893,10 @@ def _trend_indicator(
         )
     if axis is None:
         axis = list(ordered)
-    points = _main3_rank_points(exams, ordered, xueji)
-    window = points[-th.EVIDENCE_WINDOW_N :]
-    comparisons = _comparison_evidence(exams, window, axis, streak_min)
+    locked = _locked_rank_points(exams, ordered, xueji)
+    points = locked["points"]
+    column = locked["column"]
+    comparisons = _comparison_evidence(exams, points, axis, streak_min, column=column)
     # 名次差 = 上一次名次 − 本次名次（共享口径：正数 = 进步）——仅供方向/
     # 连击/长期计算；导出字段 rank_change 按路线图全局规则取反（本次−上次，
     # 负值 = 名次数值变小 = 相对位置上升）。
@@ -852,6 +918,7 @@ def _trend_indicator(
             "from_exam_key": latest["from_exam_key"],
             "to_exam_key": latest["to_exam_key"],
             "rank_change": latest["rank_change"],
+            "rank_column": column,
         }
     direction_changes = window_changes[-th.TREND_DIRECTION_RECENT_N :]
     direction_used = comparisons[-th.TREND_DIRECTION_RECENT_N :]
@@ -887,14 +954,16 @@ def _trend_indicator(
         },
         "adjacent_changes": comparisons,
         "long_term": long_term,
-        "valid_exam_count": len(points),
-        "valid_points": len(window),
+        # 有效考试数 = 锁定列全年有效点数（被排除在序列外的场次不计）
+        "valid_exam_count": locked["total_points"],
+        "valid_points": len(points),
         "comparison_count": len(comparisons),
         "gap_comparisons": sum(1 for item in comparisons if not item["consecutive"]),
         "direction_spans_gap": any(not item["consecutive"] for item in direction_used),
         "window_n": th.EVIDENCE_WINDOW_N,
         "direction_threshold": direction_min,
         "streak_threshold": streak_min,
+        **_rank_column_fields(locked, exams),
     }
 
 
@@ -1286,9 +1355,21 @@ def _data_quality_notes(
     main3_row_exams = sum(
         1 for name in ordered if exams[name]["totals"].get(DEFAULT_TOTAL_TYPE) is not None
     )
-    rank_points = _main3_rank_points(exams, ordered, xueji)
-    if main3_row_exams > len(rank_points):
+    # A5 / #7 审核修复：趋势先锁定同一排名列再比较；只有另一列名次的场次
+    # 不进序列，原因如实写进备注
+    locked = defs.lock_rank_column(_rank_history(exams, ordered, xueji), xueji)
+    if main3_row_exams > locked["usable_points"]:
         notes.append("部分考试主三门名次缺失（缺考或未导入），未计入趋势名次序列")
+    if locked["excluded"]:
+        names = "、".join(exams[key].get("exam_name", key) for key, _other in locked["excluded"])
+        others = "、".join(sorted({defs.RANK_COLUMN_LABELS[other] for _key, other in locked["excluded"]}))
+        notes.append(
+            f"趋势按{locked['label']}列比较：{names} 只有{others}，参照群体不同，未参与名次比较"
+        )
+    elif locked["column"] is not None and locked["column"] != defs.year_rank_columns(xueji)[0]:
+        notes.append(
+            f"趋势按{locked['label']}列比较（学籍排名列不全；学籍排名与年级排名参照群体不同，不混比）"
+        )
     if teaching:
         # 12.2：教学域只存任教学科，无总分口径——总体类指标结构性不可算，
         # 明确标注而非笼统的「无总分行」（绝不跨域借读总分）。
