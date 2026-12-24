@@ -7,6 +7,12 @@
 
 from .documents import load_json_document, load_json_file
 from .issues import PaperParseIssue, PaperParseReport
+from .prompt_build import (
+    PromptTemplateError,
+    build_prompt,
+    build_task,
+    load_prompt_template,
+)
 from .schema import SCHEMA_VERSION, load_result_schema, validate_against_schema
 from .tasks import new_item_id, new_task_id, reorder_items_to_task, validate_task
 from .validate import normalize_result_fields, validate_parsing_result
@@ -15,8 +21,12 @@ __all__ = [
     "SCHEMA_VERSION",
     "PaperParseIssue",
     "PaperParseReport",
+    "PromptTemplateError",
+    "build_prompt",
+    "build_task",
     "load_json_document",
     "load_json_file",
+    "load_prompt_template",
     "load_result_schema",
     "validate_against_schema",
     "new_task_id",
