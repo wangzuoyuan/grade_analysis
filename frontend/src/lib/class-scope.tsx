@@ -1,7 +1,9 @@
 'use client'
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { usePathname, useSearchParams } from 'next/navigation'
 import { fetchClasses as fetchV1Classes, fetchSharedConfig } from '@/lib/api-v1'
+import { isTeachingStudentProfilePath, profileScope, setTeachingProfileClass } from '@/lib/student-profile'
 import { useWorkspace } from '@/lib/workspace'
 
 /** 一个教学班（老师配置的班：高一=行政班数字，高二/三可为走班名如「物A1」）。 */
@@ -35,11 +37,18 @@ interface ClassScopeContextValue {
 const ClassScopeContext = createContext<ClassScopeContextValue | null>(null)
 
 export function ClassScopeProvider({ children }: { children: ReactNode }) {
-  const { filter, setFilter } = useWorkspace()
+  const { filter, setFilter, mode } = useWorkspace()
+  const pathname = usePathname()
+  const search = useSearchParams()
+  const profileRoute = mode === 'teaching' && isTeachingStudentProfilePath(pathname)
+  const storedClassId = typeof filter.teaching_class_id === 'number' ? filter.teaching_class_id : undefined
+  const scope = profileRoute ? profileScope('teaching', { ...filter, teaching_class_id: storedClassId }, search) : null
+  const yearId = scope?.academic_year_id ?? filter.academic_year_id
+  const profileTermId = scope?.term_id
   const [classes, setClasses] = useState<TeachingClass[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshNonce, setRefreshNonce] = useState(0)
-  const current: ScopeValue = typeof filter.teaching_class_id === 'number' ? filter.teaching_class_id : 'all'
+  const current: ScopeValue = (scope ? scope.teaching_class_id : storedClassId) ?? 'all'
 
   useEffect(() => {
     let cancelled = false
@@ -47,7 +56,7 @@ export function ClassScopeProvider({ children }: { children: ReactNode }) {
     const load = async () => {
       try {
         const config = await fetchSharedConfig()
-        const academicYearId = filter.academic_year_id ?? config.current_academic_year?.id
+        const academicYearId = yearId ?? config.current_academic_year?.id
         if (academicYearId == null) {
           if (!cancelled) setClasses([])
           return
@@ -75,11 +84,19 @@ export function ClassScopeProvider({ children }: { children: ReactNode }) {
     }
     void load()
     return () => { cancelled = true }
-  }, [filter.academic_year_id, refreshNonce])
+  }, [yearId, refreshNonce])
 
   const setCurrent = useCallback((v: ScopeValue) => {
+    if (profileRoute) {
+      // 显式深链与顶栏同时更新，去掉旧班的关注起点。
+      const url = new URL(window.location.href)
+      setTeachingProfileClass(url.searchParams, v)
+      window.history.replaceState(null, '', url)
+      setFilter({ academic_year_id: yearId, term_id: profileTermId, teaching_class_id: v })
+      return
+    }
     setFilter({ teaching_class_id: v })
-  }, [setFilter])
+  }, [profileRoute, profileTermId, setFilter, yearId])
 
   const refresh = useCallback(() => {
     setRefreshNonce((value) => value + 1)

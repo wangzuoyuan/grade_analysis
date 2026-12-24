@@ -5,6 +5,16 @@ export function isStudentReportPath(pathname: string | null): boolean {
   return pathname != null && /^\/(student|homeroom\/students)\/[^/]+\/(diagnosis-)?report\/?$/.test(pathname)
 }
 
+export function isTeachingStudentProfilePath(pathname: string | null): boolean {
+  return pathname != null && /^\/student\/[^/]+\/?$/.test(pathname)
+}
+
+export function setTeachingProfileClass(search: URLSearchParams, teachingClassId: number | 'all'): void {
+  if (teachingClassId === 'all') search.delete('teaching_class_id')
+  else search.set('teaching_class_id', String(teachingClassId))
+  search.delete('exam_key')
+}
+
 export function profileScope(
   mode: WorkspaceMode,
   filter: NoteScopeQuery,

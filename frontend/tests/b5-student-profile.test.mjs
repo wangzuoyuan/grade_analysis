@@ -9,7 +9,7 @@ const compile = (source) => ts.transpileModule(source, {
 }).outputText
 const asModule = (source) => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')
 const followUp = asModule(compile(read('lib/follow-up-sync.ts')))
-const { profileScope, studentProfileHref, studentReportHref } = await import(asModule(
+const { isTeachingStudentProfilePath, profileScope, setTeachingProfileClass, studentProfileHref, studentReportHref } = await import(asModule(
   compile(read('lib/student-profile.ts')).replace("'@/lib/follow-up-sync'", JSON.stringify(followUp)),
 ))
 const { fetchParentStudentReport, fetchTeacherStudentReport, fetchStudentProfileAttention } = await import(
@@ -29,6 +29,27 @@ test('B5 深链和返回链接保留显式学年、学期、班级和任课域',
     '/homeroom/students/23/report?academic_year_id=9&term_id=7&class_id=3&audience=teacher&exam_name=event%3A12')
   assert.equal(studentReportHref('teaching', 23, { teaching_class_id: 4 }, 'parent', 'privileged'),
     '/student/23/report?teaching_class_id=4&ws=teaching')
+})
+
+test('B5 教学档案从显式深链切换其他班或全部，档案和报告跟随新范围', () => {
+  assert.equal(isTeachingStudentProfilePath('/student/23'), true)
+  assert.equal(isTeachingStudentProfilePath('/student/23/report'), false)
+  assert.equal(isTeachingStudentProfilePath('/homeroom/students/23'), false)
+  const search = new URLSearchParams('academic_year_id=9&term_id=7&teaching_class_id=4&exam_key=event%3A12&ws=teaching')
+  const saved = { academic_year_id: 1, term_id: 2, teaching_class_id: 5 }
+  assert.equal(profileScope('teaching', saved, search).teaching_class_id, 4)
+  setTeachingProfileClass(search, 8)
+  const scope = profileScope('teaching', saved, search)
+  assert.deepEqual(scope, { academic_year_id: 9, term_id: 7, teaching_class_id: 8 })
+  assert.equal(search.get('ws'), 'teaching')
+  assert.equal(search.get('exam_key'), null)
+  assert.equal(studentReportHref('teaching', 23, scope),
+    '/student/23/report?academic_year_id=9&term_id=7&teaching_class_id=8&ws=teaching')
+  setTeachingProfileClass(search, 'all')
+  assert.equal(search.has('teaching_class_id'), false)
+  const union = profileScope('teaching', { academic_year_id: 9, term_id: 7 }, search)
+  assert.equal(union.teaching_class_id, undefined)
+  assert.equal(studentReportHref('teaching', 23, union), '/student/23/report?academic_year_id=9&term_id=7&ws=teaching')
 })
 
 test('B5 家长预览、教师报告与单人关注依据分别请求各自端点并禁止缓存', async () => {
