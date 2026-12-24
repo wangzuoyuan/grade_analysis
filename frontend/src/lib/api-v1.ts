@@ -3745,6 +3745,9 @@ export interface GoalStudentLine {
   enabled: boolean
   line: GoalLineVersion
   line_label: string
+  /** 实际判定依据：最后一个可评估点位的版本（缺考/待生效的新版本绝不充当依据）。 */
+  judged_version_no: number | null
+  judged_label: string | null
   per_exam: GoalDistancePoint[]
   migration: GoalMigration | null
   last_state: string | null

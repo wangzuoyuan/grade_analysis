@@ -22,7 +22,6 @@ import { useParams } from 'next/navigation'
 import {
   LineChart,
   Line,
-  ReferenceLine,
   ResponsiveContainer,
   Tooltip as RTooltip,
   XAxis as RXAxis,
@@ -620,20 +619,21 @@ export default function StudentPage() {
   )
 
   // B4（#11）：可选目标线叠加。无目标线（或已停用）时为空数组，档案保持
-  // 纯自然变化展示；启用线按「考试名+日期」对齐逐场状态（前端 legacy 键与
-  // 后端事实键空间不同，不直接比 key）。
+  // 纯自然变化展示；启用线的逐场状态按 exam_key 对齐（前端 stableExamKey
+  // 与后端 canonical fact key 是同一键空间：event:<root> / legacy:<名>|<日期>）。
   const goalOverlay = useMemo(() => {
     const lines = (goalLines?.lines ?? []).filter((l) => l.enabled && l.per_exam.length > 0)
     const byPoint = new Map<string, GoalStudentResponse['lines'][number]['per_exam'][number]>()
     for (const line of lines) {
       for (const p of line.per_exam) {
-        byPoint.set(`${line.lineage_key}|${p.exam_name}|${p.exam_date ?? ''}`, p)
+        byPoint.set(`${line.lineage_key}|${p.exam_key}`, p)
       }
     }
-    return { lines, pointAt: (lineage: string, examName: string, examDate: string | null) =>
-      byPoint.get(`${lineage}|${examName}|${examDate ?? ''}`) ?? null }
+    return { lines, pointAt: (lineage: string, examKey: string) =>
+      byPoint.get(`${lineage}|${examKey}`) ?? null }
   }, [goalLines])
 
+  // 当前所选指标下、参与叠加的目标线（percent_rank 指标选项对应线的 percent_rank）
   const goalChartLines = useMemo(() => {
     const metricOfOption = activeMetricOption?.metric
     if (!metricOfOption) return []
@@ -642,6 +642,44 @@ export default function StudentPage() {
       return l.line.metric === metricOfOption
     })
   }, [goalOverlay, activeMetricOption])
+
+  // 分段目标线数据：每个（线 × 实际判定版本）一列，只在可评估场次放线值，
+  // 其余行 null（connectNulls=false → 各段横线按各自版本绘制，绝不把尚未
+  // 生效/已换线的配置画成全部历史考试的目标线）。
+  const goalChartData = useMemo(() => {
+    const rows = metricSeries?.chartRows ?? []
+    if (rows.length === 0 || goalChartLines.length === 0) {
+      return { rows, series: [] as Array<{ key: string; label: string }> }
+    }
+    const series: Array<{ key: string; label: string }> = []
+    const enriched = rows.map((row) => ({ ...row }))
+    for (const line of goalChartLines) {
+      const ptsByExam = new Map(line.per_exam.map((p) => [p.exam_key, p]))
+      const valueByVersion = new Map(
+        line.history.map((h) => [h.version_no, h.line_value] as const),
+      )
+      const versions = [...new Set(
+        line.per_exam
+          .filter((p) => p.version_no != null && p.state !== 'not_comparable')
+          .map((p) => p.version_no as number),
+      )]
+      for (const v of versions) {
+        const key = `goal_${line.lineage_key.slice(0, 8)}_v${v}`
+        for (const row of enriched) {
+          const pt = ptsByExam.get(String(row.examKey ?? ''))
+          row[key] = pt && pt.version_no === v && pt.state !== 'not_comparable'
+            ? (valueByVersion.get(v) ?? null)
+            : null
+        }
+        const label =
+          line.history.length > 1
+            ? `目标线 v${v} ${line.judged_label ?? line.line_label}`
+            : `目标线 ${line.judged_label ?? line.line_label}`
+        series.push({ key, label })
+      }
+    }
+    return { rows: enriched, series }
+  }, [metricSeries, goalChartLines])
 
   if (mode === 'homeroom') {
     return (
@@ -855,17 +893,26 @@ export default function StudentPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {goalOverlay.lines.map((line) => {
-              const lastPoint = line.per_exam[line.per_exam.length - 1]
+              const lastEvaluable = [...line.per_exam]
+                .reverse()
+                .find((p) => p.state !== 'not_comparable')
               const stateColor =
-                lastPoint?.state === 'met'
+                lastEvaluable?.state === 'met'
                   ? 'text-success-600'
-                  : lastPoint?.state === 'not_comparable'
-                    ? 'text-slate-400'
-                    : 'text-danger-600'
+                  : 'text-danger-600'
+              const pending = line.judged_version_no != null
+                && line.version_no !== line.judged_version_no
               return (
                 <div key={line.lineage_key} className="rounded-lg border border-slate-200 px-3 py-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-medium text-slate-900">{line.line_label}</span>
+                    <span className="text-sm font-medium text-slate-900">
+                      {line.judged_label ?? line.line_label}
+                    </span>
+                    {line.judged_version_no != null ? (
+                      <Badge variant="secondary" className="text-xs">
+                        判定依据 v{line.judged_version_no}
+                      </Badge>
+                    ) : null}
                     {line.migration ? (
                       <Badge variant="secondary" className="text-xs">
                         {line.migration.label}
@@ -873,16 +920,18 @@ export default function StudentPage() {
                       </Badge>
                     ) : null}
                     {line.history.length > 1 ? (
-                      <Badge variant="outline" className="text-xs font-normal">v{line.version_no}（共 {line.history.length} 版）</Badge>
+                      <Badge variant="outline" className="text-xs font-normal">共 {line.history.length} 版</Badge>
                     ) : null}
                     <span className={`text-sm ${stateColor}`}>
-                      {lastPoint?.distance_text ?? lastPoint?.reason ?? DASH}
+                      {lastEvaluable?.distance_text ?? lastEvaluable?.reason ?? DASH}
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-slate-400">
                     {line.line.source === 'school' ? '学校公布' : '教师自定'}
-                    {line.line.source_note ? ` · ${line.line.source_note}` : ''} · 有效期{' '}
+                    {line.line.source_note ? ` · ${line.line.source_note}` : ''}
+                    {' · 有效期 '}
                     {line.line.valid_from ?? '…'} ~ {line.line.valid_to ?? '…'}
+                    {pending ? ` · 当前配置 v${line.version_no}（${line.line.metric === 'percent_rank' ? `年级前${line.line.line_value}%` : `${line.line.line_value} 分`}，${line.line.valid_from ?? '…'} 起生效，尚未参与任何判定）` : ''}
                   </p>
                 </div>
               )
@@ -960,7 +1009,7 @@ export default function StudentPage() {
                   {hasTrendData && activeSeries && activeMetricOption ? (
                     <>
                       <ResponsiveContainer width="100%" height={280}>
-                        <LineChart data={activeSeries.chartRows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
+                        <LineChart data={goalChartData.rows} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
                           <RXAxis dataKey="exam" tick={{ fontSize: 11 }} />
                           {isPercentileAxis ? (
                             <RYAxis domain={[0, 100]} reversed ticks={[0, 25, 50, 75, 100]} interval={0} tickFormatter={(v: number) => `${v}%`} tick={{ fontSize: 11 }} width={50} />
@@ -995,18 +1044,18 @@ export default function StudentPage() {
                               isAnimationActive={false}
                             />
                           ))}
-                          {goalChartLines.map((line) => (
-                            <ReferenceLine
-                              key={line.lineage_key}
-                              y={line.line.line_value}
+                          {goalChartData.series.map((col) => (
+                            <Line
+                              key={col.key}
+                              type="monotone"
+                              dataKey={col.key}
+                              name={col.label}
+                              connectNulls={false}
                               stroke="#d97706"
+                              strokeWidth={1.5}
                               strokeDasharray="6 4"
-                              label={{
-                                value: `目标线 ${line.line_label}`,
-                                position: 'insideTopLeft',
-                                fontSize: 10,
-                                fill: '#b45309',
-                              }}
+                              dot={false}
+                              isAnimationActive={false}
                             />
                           ))}
                         </LineChart>
@@ -1123,7 +1172,12 @@ export default function StudentPage() {
                           <TableCell>
                             <span className="flex flex-col gap-0.5">
                               {goalOverlay.lines.map((line) => {
-                                const gp = goalOverlay.pointAt(line.lineage_key, p.examName, p.examDate)
+                                const gp = goalOverlay.pointAt(line.lineage_key, point.examKey)
+                                const versionLabel =
+                                  line.history.find((h) => h.version_no === gp?.version_no)
+                                const label = versionLabel
+                                  ? `${versionLabel.subject ?? ''}${versionLabel.metric === 'percent_rank' ? `年级前${versionLabel.line_value}%` : `${versionLabel.metric === 'grade_score' ? '等级分' : '原始分'}${versionLabel.line_value}`}`
+                                  : (line.judged_label ?? line.line_label)
                                 const cls =
                                   gp?.state === 'met'
                                     ? 'text-success-600'
@@ -1132,7 +1186,7 @@ export default function StudentPage() {
                                       : 'text-danger-600'
                                 return (
                                   <span key={line.lineage_key} className={`text-xs ${cls}`} title={gp?.reason ?? gp?.distance_text ?? ''}>
-                                    {line.line_label}：{gp?.distance_text ?? gp?.reason ?? DASH}
+                                    {label}：{gp?.distance_text ?? gp?.reason ?? DASH}
                                   </span>
                                 )
                               })}

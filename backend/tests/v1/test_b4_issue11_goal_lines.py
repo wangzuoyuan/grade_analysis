@@ -236,11 +236,13 @@ def test_equals_threshold_counts_as_met(client, goal_seed):
     body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
     label, bing = _group_of(body, goal_seed, "bing", line["lineage_key"])
     assert label == "刚跌出"
-    assert bing["distances"][0]["state"] == "met"
-    assert bing["distances"][0]["value"] == 61.0
-    assert bing["distances"][0]["distance_text"] == "恰在线上"
-    assert bing["distances"][1]["state"] == "critical"
-    assert bing["distances"][1]["distance_text"] == "距线 1分（临界带内）"
+    # 主序列（2025期中/五月/六月是丙应参加却无行的考试，保留缺口点位）
+    main_bing = [p for p in bing["distances"] if p["exam_name"] in (E1, E2)]
+    assert main_bing[0]["state"] == "met"
+    assert main_bing[0]["value"] == 61.0
+    assert main_bing[0]["distance_text"] == "恰在线上"
+    assert main_bing[1]["state"] == "critical"
+    assert main_bing[1]["distance_text"] == "距线 1分（临界带内）"
 
 
 def test_missing_exam_and_missing_row_not_comparable(client, goal_seed):
@@ -251,9 +253,16 @@ def test_missing_exam_and_missing_row_not_comparable(client, goal_seed):
     june = next(p for p in jia["distances"] if p["exam_name"] == E4)
     assert june["state"] == "not_comparable"
     assert june["reason"] == "缺考"
-    # 丙五月起完全无行：不产生点位（与档案序列同纪律），历次距离止于四月
+    # 丙五月起完全无行：同班其他人有该场成绩行 → 丙「应参加而缺行」，
+    # 保留无行缺口点位（打断连续）；2025期中同理（丙当时是 T6 成员且同班有行）
     _, bing = _group_of(body, goal_seed, "bing", line["lineage_key"])
-    assert [p["exam_name"] for p in bing["distances"]] == [E1, E2]
+    assert [p["exam_name"] for p in bing["distances"]
+            if p["exam_name"] in ("2025期中", E1, E2, E3, E4)] == ["2025期中", E1, E2, E3, E4]
+    for missing in (E3, E4):
+        gap_point = next(p for p in bing["distances"] if p["exam_name"] == missing)
+        assert gap_point["state"] == "not_comparable"
+        assert gap_point["reason"] == "无此成绩行"
+        assert gap_point["reason_code"] == "no_score_row"
     # 日期未知考试（戊）：无法核对有效期 → 不可比
     body_all = _summary(client, goal_seed)
     _, wu = _group_of(body_all, goal_seed, "wu", line["lineage_key"])
@@ -536,7 +545,7 @@ def test_percent_scale_storage_is_normalized(client, goal_seed):
     db.add(ident)
     db.flush()
     member = wm.TeachingClassMember(teaching_class_id=s.t8_id, identity_id=ident.id)
-    member.valid_from = date(2026, 9, 1)
+    member.valid_from = date(2025, 9, 1)
     db.add(member)
     for exam, day, pct_scale in (("B4P三月", "2026-03-10", 61), ("B4P四月", "2026-04-10", 70)):
         db.add(wm.ScoreFact(
@@ -661,7 +670,7 @@ def test_absent_gap_breaks_migration_streak(client, goal_seed):
     db.flush()
     for ident in (xin, ren):
         member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=ident.id)
-        member.valid_from = date(2026, 9, 1)
+        member.valid_from = date(2025, 9, 1)
         db.add(member)
     db.flush()
     for ident, grades in ((xin, [67, None, 63, None]), (ren, [67, None, 58, None])):
@@ -713,7 +722,7 @@ def test_metric_change_uses_resolved_version_per_exam(client, goal_seed):
     db.add(gui)
     db.flush()
     member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=gui.id)
-    member.valid_from = date(2026, 9, 1)
+    member.valid_from = date(2025, 9, 1)
     db.add(member)
     db.flush()
     for exam, day, grade, pct in ((E1, DATES[E1], 67, 0.30), (E2, DATES[E2], 64, 0.25)):
@@ -762,7 +771,7 @@ def test_population_transfer_latest_exam_not_comparable(client, goal_seed):
     db.add(zhuan)
     db.flush()
     member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=zhuan.id)
-    member.valid_from = date(2026, 9, 1)
+    member.valid_from = date(2025, 9, 1)
     db.add(member)
     db.flush()
     for idx, exam in enumerate((E1, E2, E3, E4)):
@@ -802,7 +811,7 @@ def test_followup_without_any_distances_uses_group_reason(client, goal_seed):
     db.add(blank)
     db.flush()
     member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=blank.id)
-    member.valid_from = date(2026, 9, 1)
+    member.valid_from = date(2025, 9, 1)
     db.add(member)
     db.commit()
     db.close()
@@ -811,7 +820,15 @@ def test_followup_without_any_distances_uses_group_reason(client, goal_seed):
     body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
     label, blank_st = _find_student(body, line, "秦B空")
     assert label == "不可比"
-    assert blank_st["distances"] == []
+    # 完全无行但应参加（同班有行、学期内成员）：全部保留缺口点位；
+    # 2025期中在线有效期外（版本解析失败优先于无行），主四场为无此成绩行
+    assert [p["exam_name"] for p in blank_st["distances"]
+            if p["exam_name"] in ("2025期中", E1, E2, E3, E4)] == ["2025期中", E1, E2, E3, E4]
+    assert next(p for p in blank_st["distances"] if p["exam_name"] == "2025期中")["reason"] \
+        == "不在目标线有效期内"
+    for exam in (E1, E2, E3, E4):
+        assert next(p for p in blank_st["distances"] if p["exam_name"] == exam)["reason"] \
+            == "无此成绩行"
     resp = client.post(
         f"{API}/teaching/diagnosis/goals/{blank_st['person_id']}/follow-ups",
         params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
@@ -826,10 +843,26 @@ def test_followup_without_any_distances_uses_group_reason(client, goal_seed):
 
     db = SessionLocal()
     note = db.get(WsStudentNote, resp.json()["id"])
-    assert "范围内无可评估的成绩行" in note.problem
-    assert note.baseline_value["distances"] == []
+    assert "无此成绩行" in note.problem
+    assert len(note.baseline_value["distances"]) == 5
+    assert note.baseline_value["last_non_evaluable"]["reason"] == "无此成绩行"
     assert note.baseline_value["line"]["line_value"] == 61
     db.close()
+
+    # 对照：转入前（成员资格晚于全部考试）→ 不产生任何点位
+    db = SessionLocal()
+    late = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B晚转入")
+    db.add(late)
+    db.flush()
+    late_member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=late.id)
+    late_member.valid_from = date(2026, 9, 1)  # 晚于 2026 春季全部考试
+    db.add(late_member)
+    db.commit()
+    db.close()
+    body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
+    _, late_st = _find_student(body, line, "秦B晚转入")
+    assert [p for p in late_st["distances"]
+            if p["exam_name"] in ("2025期中", E1, E2, E3, E4)] == []  # 转入前考试与他无关，绝不产生缺口点
 
 
 def test_legacy_same_name_exams_kept_distinct(client, goal_seed):
@@ -852,7 +885,7 @@ def test_legacy_same_name_exams_kept_distinct(client, goal_seed):
     db.flush()
     for ident in (chong_a, chong_b):
         member = wm.TeachingClassMember(teaching_class_id=s.t6_id, identity_id=ident.id)
-        member.valid_from = date(2026, 9, 1)
+        member.valid_from = date(2025, 9, 1)
         db.add(member)
     db.flush()
     for ident, day, grade in ((chong_a, "2026-03-15", 67), (chong_b, "2026-04-15", 58)):
@@ -869,14 +902,19 @@ def test_legacy_same_name_exams_kept_distinct(client, goal_seed):
     body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
     _, a_st = _find_student(body, line, "秦B重甲")
     _, b_st = _find_student(body, line, "秦B重乙")
+    # 同名考对 T6 是 03-15 / 04-15 两场独立考试：每人只各有一行，另一场
+    # 为「应参加而缺行」的缺口点（canonical 键不折叠，各按自己日期判定）
     a_pts = [p for p in a_st["distances"] if p["exam_name"] == "B4同名考"]
     b_pts = [p for p in b_st["distances"] if p["exam_name"] == "B4同名考"]
-    assert len(a_pts) == 1 and len(b_pts) == 1
-    assert a_pts[0]["exam_key"] != b_pts[0]["exam_key"]  # 同名异日不折叠
-    assert a_pts[0]["exam_date"] == "2026-03-15" and a_pts[0]["value"] == 67.0
-    assert a_pts[0]["state"] == "met"
-    assert b_pts[0]["exam_date"] == "2026-04-15" and b_pts[0]["value"] == 58.0
-    assert b_pts[0]["state"] == "critical"
+    assert len(a_pts) == 2 and len(b_pts) == 2
+    assert a_pts[0]["exam_key"] == "legacy:B4同名考|2026-03-15"
+    assert a_pts[0]["value"] == 67.0 and a_pts[0]["state"] == "met"   # 重甲自己的 3 月行
+    assert a_pts[1]["exam_key"] == "legacy:B4同名考|2026-04-15"
+    assert a_pts[1]["reason_code"] == "no_score_row"                   # 4 月缺行缺口
+    assert b_pts[0]["exam_key"] == "legacy:B4同名考|2026-03-15"
+    assert b_pts[0]["reason_code"] == "no_score_row"
+    assert b_pts[1]["exam_key"] == "legacy:B4同名考|2026-04-15"
+    assert b_pts[1]["value"] == 58.0 and b_pts[1]["state"] == "critical"
 
 
 def test_interventions_preserve_goal_line_snapshot(client, goal_seed):
@@ -919,6 +957,205 @@ def test_interventions_preserve_goal_line_snapshot(client, goal_seed):
     assert note.baseline_value["line"]["line_value"] == 61
     assert note.targets[0].metric == f"subject_grade:{SUBJECT}"
     db.close()
+
+
+def test_followup_judged_version_ignores_absent_after_line_change(client, goal_seed):
+    """P1 复审：换线后仅有缺考/缺指标记录时，快照顶层不得绑定未参与判定
+    的新版本——只认可评估点位；最近一场不可比原因单独保留。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+    from app.db.workspace_models import WsStudentNote
+
+    # 隔离学生（前序测试会给甲留下额外事实/考试轴）：55/58/58 按 v1 判定，
+    # 六月登记缺考（落在 v2 窗口）
+    db = SessionLocal()
+    s = goal_seed.seed
+    ident = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B换线")
+    db.add(ident)
+    db.flush()
+    member = wm.TeachingClassMember(teaching_class_id=s.t_empty_id, identity_id=ident.id)
+    member.valid_from = date(2025, 9, 1)
+    db.add(member)
+    db.flush()
+    huan_id = ident.id
+    for idx, exam in enumerate((E1, E2, E3, E4)):
+        grade = [55, 58, 58, None][idx]
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(DATES[exam]), class_ref_id=s.t_empty_id,
+            identity_id=huan_id, subject=SUBJECT, total_type=None,
+            score=80.0 if grade is not None else None,
+            grade_score=grade, source="b4-test",
+        ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed)  # v1: 61，2026-01-01 起
+    resp = client.put(
+        f"{API}/teaching/diagnosis/goals/{line['id']}",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "metric": "grade_score", "line_value": 50, "band_width": 0,
+            "source": "school", "source_note": "六月起放宽",
+            "valid_from": "2026-06-01", "valid_to": None,
+        })
+    assert resp.status_code == 200, resp.text
+
+    body = _summary(client, goal_seed)
+    _, huan = _find_student(body, line, "秦B换线")
+    assert huan is not None, "换线学生应在名单中"
+    assert huan["migration"]["label"] == "持续未达"   # 三场有效距离全来自 v1
+    june = next(p for p in huan["distances"] if p["exam_name"] == E4)
+    assert june["reason_code"] == "absent"
+    assert june["version_no"] == 2                   # 缺考场次带 v2 版本号
+
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{huan['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": huan["evidence_key"],
+            "measures": "跟进临界带距离", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 200, resp.text
+    db = SessionLocal()
+    note = db.get(WsStudentNote, resp.json()["id"])
+    snap = note.baseline_value
+    assert snap["version_no"] == 1                   # 判定依据 = 五月（v1），不是 v2
+    assert snap["line"]["line_value"] == 61
+    assert snap["last_non_evaluable"]["reason"] == "缺考"
+    assert snap["last_non_evaluable"]["version_no"] == 2
+    db.close()
+
+    # 缺指标：六月行只有原始分（落在 v2 窗口），等级分未导入 → 同样不绑 v2
+    db = SessionLocal()
+    que = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B缺指标")
+    db.add(que)
+    db.flush()
+    member = wm.TeachingClassMember(teaching_class_id=s.t_empty_id, identity_id=que.id)
+    member.valid_from = date(2025, 9, 1)
+    db.add(member)
+    db.flush()
+    for idx, exam in enumerate((E1, E2, E3, E4)):
+        grade = [67, 64, None, None][idx]
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(DATES[exam]), class_ref_id=s.t_empty_id,
+            identity_id=que.id, subject=SUBJECT, total_type=None,
+            score=80.0, grade_score=grade, source="b4-test",
+        ))
+    db.commit()
+    db.close()
+    body = _summary(client, goal_seed)
+    _, que_st = _find_student(body, line, "秦B缺指标")
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{que_st['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": que_st["evidence_key"],
+            "measures": "核实等级分登记", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 200, resp.text
+    db = SessionLocal()
+    note = db.get(WsStudentNote, resp.json()["id"])
+    snap = note.baseline_value
+    assert snap["version_no"] == 1
+    assert snap["last_non_evaluable"]["reason"] == "等级分未导入"
+    assert snap["last_non_evaluable"]["version_no"] == 2
+    db.close()
+
+    # 全不可比（丁全登记缺考）：无可评估点 → 快照回退当前版本（v2）
+    body = _summary(client, goal_seed)
+    _, ding = _group_of(body, goal_seed, "ding", line["lineage_key"])
+    resp = client.post(
+        f"{API}/teaching/diagnosis/goals/{ding['person_id']}/follow-ups",
+        params={"academic_year_id": goal_seed.ay_id, "subject": SUBJECT},
+        json={
+            "lineage_key": line["lineage_key"], "evidence_key": ding["evidence_key"],
+            "measures": "核实该生缺考情况", "review_date": "2026-12-31",
+        })
+    assert resp.status_code == 200, resp.text
+    db = SessionLocal()
+    note = db.get(WsStudentNote, resp.json()["id"])
+    snap = note.baseline_value
+    assert snap["version_no"] == 2                   # 从未判定 → 回退当前版本
+    assert snap["versions_used"] == []
+    assert snap["last_non_evaluable"]["reason"] == "缺考"
+    db.close()
+
+
+def test_missing_row_breaks_streak_and_summary_student_consistent(client, goal_seed):
+    """P2 复审：同班考试完全缺行（同班其他人保留该场）→ 保留无行缺口点
+    打断连续；汇总与单生档案的逐场点位完全一致。"""
+    from datetime import date as d
+
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    db = SessionLocal()
+    s = goal_seed.seed
+    # 少行学生放独立教学班「少行班」，同班他生四场全有行：少行学生缺
+    # 四月/六月 → 应参加而缺行 → 保留缺口点打断连续
+    shao = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B少行")
+    mate = wm.WsStudentIdentity(data_domain="teaching", display_name="秦B同班")
+    db.add_all([shao, mate])
+    db.flush()
+    shao_cls = wm.TeachingClass(academic_year_id=s.ay_id, subject=SUBJECT, label="少行班(教)")
+    shao_cls.teacher_id = 1
+    db.add(shao_cls)
+    db.flush()
+    for ident_obj in (shao, mate):
+        m = wm.TeachingClassMember(teaching_class_id=shao_cls.id, identity_id=ident_obj.id)
+        m.valid_from = date(2025, 9, 1)
+        db.add(m)
+    db.flush()
+    shao_id = shao.id
+    for exam, day, grade in ((E1, DATES[E1], 55), (E3, DATES[E3], 58)):
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(day), class_ref_id=shao_cls.id,
+            identity_id=shao_id, subject=SUBJECT, total_type=None,
+            score=80.0, grade_score=grade, source="b4-test",
+        ))
+    for exam in (E1, E2, E3, E4):
+        db.add(wm.ScoreFact(
+            data_domain="teaching", academic_year_id=s.ay_id, exam_name=exam,
+            exam_date=d.fromisoformat(DATES[exam]), class_ref_id=shao_cls.id,
+            identity_id=mate.id, subject=SUBJECT, total_type=None,
+            score=80.0, grade_score=61, source="b4-test",
+        ))
+    db.commit()
+    db.close()
+
+    line = _create_line(client, goal_seed)
+    body = _summary(client, goal_seed)
+    label, shao_sum = _find_student(body, line, "秦B少行")
+    # 三月 below → 四月无行(gap) → 五月 critical：连续被打断，不判「持续未达 2 场」
+    assert label == "基线未达"
+    assert shao_sum["migration"] is None
+    names = [p["exam_name"] for p in shao_sum["distances"] if p["exam_name"] in (E1, E2, E3, E4)]
+    assert names == [E1, E2, E3, E4]
+    april = next(p for p in shao_sum["distances"] if p["exam_name"] == E2)
+    assert april["reason"] == "无此成绩行" and april["version_no"] == 1
+
+    # 汇总与单生档案一致：逐场 exam_key/state/reason/version_no 完全相同
+    student_body = _student_goals(client, goal_seed, "yi")
+    sum_line = _evaluation_of(body, line["lineage_key"])
+    stu_line = next(l for l in student_body["lines"] if l["lineage_key"] == line["lineage_key"])
+    sum_yi = next(st for g in sum_line["groups"].values() for st in g["students"]
+                  if st["person_id"] == goal_seed.ids["yi"])
+    def _keyed(points):
+        return [(p["exam_key"], p["state"], p["reason"], p["reason_code"],
+                 p["value"], p["delta"], p["version_no"]) for p in points]
+    assert _keyed(stu_line["per_exam"]) == _keyed(sum_yi["distances"])
+    # 缺行学生同理一致（单生端点按 person_id 直查）
+    resp = client.get(f"{API}/teaching/diagnosis/goals/student", params={
+        "person_id": shao_id, "academic_year_id": goal_seed.ay_id,
+        "subject": SUBJECT})
+    assert resp.status_code == 200, resp.text
+    stu_line_shao = next(l for l in resp.json()["lines"] if l["lineage_key"] == line["lineage_key"])
+    assert _keyed(stu_line_shao["per_exam"]) == _keyed(shao_sum["distances"])
 
 
 def test_homeroom_domain_main3_line(client, goal_seed):

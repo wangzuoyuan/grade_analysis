@@ -521,6 +521,58 @@ def _population_ok(row: WsGoalLine, fact) -> bool:
     return fact.class_ref_id in set(row.class_ids)
 
 
+def _membership_intervals(db: Session, ctx: WorkspaceContext) -> List[tuple]:
+    """范围成员的 (pid, class_id, valid_from, valid_to) 区间清单
+    （teaching=TeachingClassMember，homeroom=Enrollment），一次读取，
+    供按考试日期判断「学生当时是否在该班名册」。"""
+    ids = list(ctx.member_person_ids)
+    if not ids or not ctx.class_ids:
+        return []
+    class_ids = list(ctx.class_ids)
+    if ctx.mode == "teaching":
+        from app.db.workspace_models import TeachingClassMember
+
+        rows = (
+            db.query(
+                TeachingClassMember.identity_id,
+                TeachingClassMember.teaching_class_id,
+                TeachingClassMember.valid_from,
+                TeachingClassMember.valid_to,
+            )
+            .filter(
+                TeachingClassMember.identity_id.in_(ids),
+                TeachingClassMember.teaching_class_id.in_(class_ids),
+            )
+            .all()
+        )
+    else:
+        from app.db.workspace_models import Enrollment
+
+        rows = (
+            db.query(
+                Enrollment.identity_id,
+                Enrollment.admin_class_id,
+                Enrollment.valid_from,
+                Enrollment.valid_to,
+            )
+            .filter(
+                Enrollment.identity_id.in_(ids),
+                Enrollment.admin_class_id.in_(class_ids),
+            )
+            .all()
+        )
+    return [(r[0], r[1], r[2], r[3]) for r in rows]
+
+
+def _pid_classes_at(intervals: Sequence[tuple], pid: int, day: date) -> set:
+    """学生考试时点所属的范围班级（valid_from ≤ day ≤ valid_to/∞）。"""
+    return {
+        cid
+        for (p, cid, vf, vt) in intervals
+        if p == pid and vf is not None and vf <= day and (vt is None or vt >= day)
+    }
+
+
 def _migration_label(seq: List[dict]) -> Optional[dict]:
     """跨线迁移标签（只沿可评估场次；不可比场次经 ``gap_before`` 打断连续，
     中间隔着缺考等不可比场次的两点不算相邻连续）：
@@ -563,22 +615,42 @@ def _evaluate_line_for_students(
     ordered_keys: List[str],
     names: Dict[int, Optional[str]],
     aliases: Dict[int, str],
+    exam_class_ids: Optional[Dict[str, set]] = None,
+    membership_intervals: Optional[List[tuple]] = None,
 ) -> dict:
     """单条线 × 全部范围成员：逐场状态 + 迁移标签（分组见 _group_students）。
 
     迁移标签只沿可评估场次计算（缺考/不可比打断连续）；每生「最近一次
     有成绩行的考试」单独记录为 last_point，供分组判定适用性阻断。各组
-    人数之和恒等于 applicable_n（范围内全部成员），可对账。"""
+    人数之和恒等于 applicable_n（范围内全部成员），可对账。
+
+    完全无行点（应参加而缺行）：考试日期已知且不晚于 as_of、学生考试
+    时点所在班级与该场有成绩行的班级有交集（= 学生当时在适用名册且应
+    参加该场）→ 保留 `无此成绩行` 点位并打断连续；转入前的考试或其他
+    班无关考试不产生点位。汇总与单生端点共用同一入参口径，保证一致。"""
     lineage_versions = [r for r in rows if r.lineage_key == current.lineage_key]
+    exam_class_ids = exam_class_ids or {}
+    membership_intervals = membership_intervals or []
     students: Dict[int, dict] = {}
     for pid in ctx.member_person_ids:
         buckets = facts_by_person.get(pid, {})
         points: List[dict] = []
         for key in ordered_keys:
             bucket = buckets.get(key)
-            if bucket is None:
-                continue  # 该生此场无任何成绩行：不产生点位
-            fact = _row_for_line(bucket, current.subject)
+            if bucket is not None:
+                fact = _row_for_line(bucket, current.subject)
+            else:
+                # 完全无行：仅当学生「当时在适用名册且应参加该场」（考试
+                # 时点所在班与有成绩行的班级有交集）才保留缺口点位打断
+                # 连续；转入前或其他班无关考试不产生点位。
+                meta = axis[key]
+                day = meta["date"]
+                if day is None or day > ctx.as_of or not exam_class_ids.get(key):
+                    continue
+                student_classes = _pid_classes_at(membership_intervals, pid, day)
+                if not (student_classes & exam_class_ids[key]):
+                    continue
+                fact = None
             meta = axis[key]
             point = {
                 "exam_key": key,
@@ -638,8 +710,10 @@ def _evaluate_line_for_students(
                            "display_value": _display_value(value, version.metric)})
         # 最近一次有成绩行的考试 = 最后一帧（axis 升序，缺行场次自然跳过）
         last_point = points[-1] if points else None
-        # 迁移输入：可评估点 + 缺口标记（两点之间隔着不可比场次 → gap_before，
-        # 连续性被打断）；尾部缺口不影响「最近一次可评估」的回落。
+        # 迁移输入：可评估点 + 缺口标记（两点之间隔着「有效期内但不可得」的
+        # 场次——缺考/缺指标/应参加而缺行/人群不符 → gap_before，连续性被打断）；
+        # 线有效期外/日期未知的场次不参与时间定位，不打断连续；尾部缺口不影响
+        # 「最近一次可评估」的回落。
         migration_input: List[dict] = []
         gap_since_last = False
         for p in points:
@@ -647,7 +721,7 @@ def _evaluate_line_for_students(
                 migration_input.append({"met": p["state"] == th.GOAL_STATE_MET,
                                         "gap_before": gap_since_last})
                 gap_since_last = False
-            else:
+            elif p.get("version_no") is not None:
                 gap_since_last = True
         migration = _migration_label(migration_input)
         students[pid] = {
@@ -749,13 +823,16 @@ def goal_line_summary(db: Session, ctx: WorkspaceContext) -> dict:
     axis = _exam_axis(db, entries)
     ordered_keys = sorted(axis, key=lambda k: _axis_sort_key(axis[k]))
     facts_by_person: Dict[int, Dict[str, dict]] = {}
+    exam_class_ids: Dict[str, set] = {}
     for entry in entries:
         fact = entry.fact
         # 键空间与 _exam_axis 一致：一律 canonical fact key（legacy 同名异日
         # 保留为独立场次，绝不折叠）
         key = q.fact_key(db, fact)
+        exam_class_ids.setdefault(key, set()).add(fact.class_ref_id)
         bucket = facts_by_person.setdefault(entry.person_id, {}).setdefault(key, {"subjects": {}, "totals": {}})
         bucket[_fact_bucket(fact)][fact.subject if fact.total_type is None else fact.total_type] = fact
+    membership_intervals = _membership_intervals(db, ctx)
 
     ids = list(ctx.member_person_ids)
     names = q.names_for(db, ids)
@@ -768,7 +845,8 @@ def goal_line_summary(db: Session, ctx: WorkspaceContext) -> dict:
         if not row.enabled:
             continue
         evaluation = _evaluate_line_for_students(
-            db, ctx, rows, row, facts_by_person, axis, ordered_keys, names, aliases
+            db, ctx, rows, row, facts_by_person, axis, ordered_keys, names, aliases,
+            exam_class_ids=exam_class_ids, membership_intervals=membership_intervals,
         )
         groups = _group_students(evaluation)
         counts = {key: len(members) for key, members in groups.items()}
@@ -827,11 +905,19 @@ def student_goal_lines(db: Session, ctx: WorkspaceContext, person_id: int) -> di
         raise ResourceOutOfScope("学生不在当前范围", details={"person_id": person_id})
     rows = _scoped_rows(db, ctx)
     current_versions = _current_versions(rows)
-    entries = q.readable_facts(db, ctx, member_ids=[person_id])
-    axis = _exam_axis(db, entries)
+    # 全域读取：考试轴/考试班级与汇总端点同一口径（保证「应参加而缺行」
+    # 的缺口点位与名单分组一致），本人事实行单独装配。
+    entries_all = q.readable_facts(db, ctx)
+    axis = _exam_axis(db, entries_all)
     ordered_keys = sorted(axis, key=lambda k: _axis_sort_key(axis[k]))
+    exam_class_ids: Dict[str, set] = {}
+    for entry in entries_all:
+        exam_class_ids.setdefault(q.fact_key(db, entry.fact), set()).add(entry.fact.class_ref_id)
+    membership_intervals = _membership_intervals(db, ctx)
     buckets: Dict[str, dict] = {}
-    for entry in entries:
+    for entry in entries_all:
+        if entry.person_id != person_id:
+            continue
         fact = entry.fact
         key = q.fact_key(db, fact)  # 与 _exam_axis 同一 canonical 键空间
         bucket = buckets.setdefault(key, {"subjects": {}, "totals": {}})
@@ -845,16 +931,28 @@ def student_goal_lines(db: Session, ctx: WorkspaceContext, person_id: int) -> di
         if not row.enabled:
             continue
         evaluation = _evaluate_line_for_students(
-            db, ctx, rows, row, {person_id: buckets}, axis, ordered_keys, names, aliases
+            db, ctx, rows, row, {person_id: buckets}, axis, ordered_keys, names, aliases,
+            exam_class_ids=exam_class_ids, membership_intervals=membership_intervals,
         )
         student = evaluation["students"][person_id]
         history = _history_of(rows, row.lineage_key)
+        # 实际判定依据 = 最后一个可评估点位的版本（缺考/待生效的新版本
+        # 绝不充当判定依据）；无任何可评估点时为 None。
+        evaluable_points = [p for p in student["points"] if p["state"] in EVALUABLE_STATES]
+        judged_version_no = evaluable_points[-1]["version_no"] if evaluable_points else None
+        judged_row = next(
+            (v for v in rows
+             if v.lineage_key == row.lineage_key and v.version_no == judged_version_no),
+            None,
+        ) if judged_version_no is not None else None
         lines_out.append({
             "lineage_key": row.lineage_key,
             "version_no": row.version_no,
             "enabled": bool(row.enabled),
             "line": _line_values(row),
             "line_label": _line_label(row),
+            "judged_version_no": judged_version_no,
+            "judged_label": _line_label(judged_row) if judged_row is not None else None,
             "per_exam": student["points"],
             "migration": student["migration"],
             "last_state": (student["last_point"] or {}).get("state"),
@@ -924,11 +1022,14 @@ def create_goal_followup(
     if req.review_date < ctx.as_of:
         raise InvalidScopeParam("复查日不得早于今天")
     distances = entry.get("distances") or []
-    # 快照顶层 = 最近一次实际参与判定的版本（distances 中最后一个带版本
-    # 号的点位；从未被判定的学生回退当前版本）。最新版本可能尚未生效
-    # （valid_from 在未来），直接取「当前版本」会把没参与判定的线写成依据。
+    # 快照顶层 = 最近一次「实际参与判定」的版本：只认 state ∈ 可评估状态
+    # 的点位——缺考/缺指标等不可比点位即便带版本号（换线后缺考落在 v2
+    # 窗口）也从未产出过任何判定，绑定为依据会把没判定过的线写成历史。
+    # 从未可评估过的成员回退当前版本。最近一场不可比原因单独保留
+    # （last_non_evaluable），供复查时对照「为什么最近一场没有判定」。
     judged_version_no = next(
-        (p["version_no"] for p in reversed(distances) if p.get("version_no") is not None),
+        (p["version_no"] for p in reversed(distances)
+         if p.get("state") in EVALUABLE_STATES and p.get("version_no") is not None),
         None,
     )
     if judged_version_no is not None:
@@ -941,18 +1042,30 @@ def create_goal_followup(
         judged_row = row
     label = _line_label(judged_row)
     migration = entry.get("migration") or {}
-    last_distance = distances[-1] if distances else None
+    last_evaluable = next(
+        (p for p in reversed(distances) if p.get("state") in EVALUABLE_STATES),
+        None,
+    )
     last_text = (
-        (last_distance.get("distance_text") or last_distance.get("reason"))
-        if last_distance
+        (last_evaluable.get("distance_text") or last_evaluable.get("reason"))
+        if last_evaluable
         else None
     ) or entry.get("group_reason") or "暂无可评估成绩"
+    last_non_evaluable = next(
+        (p for p in reversed(distances) if p.get("state") not in EVALUABLE_STATES),
+        None,
+    )
     problem = (
         f"目标线（{label}）{migration.get('label', GROUP_LABELS.get(group_key, group_key))}"
         f"：最近一场 {last_text}"
     )
-    # 混合版本：保留本单各场实际使用的版本定义（历史复查可追溯每一版）
-    used_version_nos = sorted({p["version_no"] for p in distances if p.get("version_no") is not None})
+    # 混合版本：保留实际参与判定的版本定义（历史复查可追溯每一版）；
+    # 缺考/缺指标等不可比点位即便带版本号也从未产出判定，不计入。
+    used_version_nos = sorted({
+        p["version_no"]
+        for p in distances
+        if p.get("state") in EVALUABLE_STATES and p.get("version_no") is not None
+    })
     versions_used = [
         _line_values(v)
         for v in rows
@@ -968,6 +1081,18 @@ def create_goal_followup(
         "group": group_key,
         "evidence_key": req.evidence_key,
         "distances": distances,
+        "last_non_evaluable": (
+            {
+                "exam_name": last_non_evaluable.get("exam_name"),
+                "exam_date": last_non_evaluable.get("exam_date"),
+                "state": last_non_evaluable.get("state"),
+                "reason": last_non_evaluable.get("reason"),
+                "reason_code": last_non_evaluable.get("reason_code"),
+                "version_no": last_non_evaluable.get("version_no"),
+            }
+            if last_non_evaluable
+            else None
+        ),
         "academic_year_id": ctx.academic_year_id,
         "class_ids": list(ctx.class_ids),
         "subject": ctx.subject,
