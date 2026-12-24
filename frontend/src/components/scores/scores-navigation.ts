@@ -105,10 +105,10 @@ export function rangePresetsForKind(
   }
   return [
     { id: 'grade-a', label: 'A+/A（67–70）', min: 67, max: 70 },
-    { id: 'grade-bplus', label: 'B+ 以上（61–70）', min: 61, max: 70 },
-    { id: 'grade-b', label: 'B 段（55–60）', min: 55, max: 60 },
-    { id: 'grade-c', label: 'C 段（46–54）', min: 46, max: 54 },
-    { id: 'grade-de', label: 'D/E 段（40–45）', min: 40, max: 45 },
+    { id: 'grade-bplus', label: 'B+ 以上（64–70）', min: 64, max: 70 },
+    { id: 'grade-b', label: 'B 段（B+/B/B-，58–64）', min: 58, max: 64 },
+    { id: 'grade-c', label: 'C 段（C+/C/C-，49–55）', min: 49, max: 55 },
+    { id: 'grade-de', label: 'D/E 段（D+/D/E，40–46）', min: 40, max: 46 },
   ]
 }
 
@@ -131,6 +131,7 @@ export interface ScoresPersistedState {
   focusedPersonId?: string | null
   scrollY?: number
   tableScrollTop?: number
+  returnPending?: boolean
   savedAt?: number
 }
 

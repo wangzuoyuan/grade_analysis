@@ -322,3 +322,286 @@ def test_paired_compare_uniform_gain_not_judged_no_improvement(client, issue9_se
     assert body["rank_swaps"] == []
     assert "无人改善" not in body["summary_note"]
     assert "实际提升 3 人" in body["summary_note"]
+
+
+def test_paired_compare_blocks_rank_column_switch(client, issue9_seed, v1_seed):
+    """P1 回归：总分名次学籍排名 ↔ 年级排名换列时断线剔除；同列（含两场均回退）正常配对。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    ex_a = "2025名次换列A"
+    ex_b = "2025名次换列B"
+    # 甲（学籍=1）：A 场用学籍排名 100（年级排名 120），B 场缺学籍排名回退年级排名 80 -> 换列剔除
+    # 乙（学籍=1）：两场均用学籍排名 200 -> 190 -> 正常提升 10 名
+    # 丙（学籍=1）：两场均缺学籍排名，均回退年级排名 300 -> 280 -> 同列正常提升 20 名
+    rows = [
+        (s.jia_h_id, ex_a, date(2025, 12, 20), 320.0, 100, 120),
+        (s.jia_h_id, ex_b, date(2025, 12, 25), 330.0, None, 80),
+        (s.yi_h_id, ex_a, date(2025, 12, 20), 300.0, 200, None),
+        (s.yi_h_id, ex_b, date(2025, 12, 25), 310.0, 190, None),
+        (s.bing_h_id, ex_a, date(2025, 12, 20), 280.0, None, 300),
+        (s.bing_h_id, ex_b, date(2025, 12, 25), 290.0, None, 280),
+    ]
+    for pid, ex_name, ex_date, sc, xr, gr in rows:
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=s.ay_id,
+                exam_name=ex_name,
+                exam_date=ex_date,
+                class_ref_id=s.h6_id,
+                identity_id=pid,
+                subject=None,
+                total_type="主三门",
+                score=sc,
+                xueji_rank=xr,
+                grade_rank=gr,
+                source="issue9-review-test",
+            )
+        )
+    db.commit()
+    db.close()
+
+    r = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex_a,
+            "exam_b": ex_b,
+            "metric": "total_rank:主三门",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["column_mismatch_count"] == 1
+    assert body["paired_count"] == 2
+    paired_pids = {st["person_id"] for st in body["students"]}
+    assert s.jia_h_id not in paired_pids
+    assert paired_pids == {s.yi_h_id, s.bing_h_id}
+    assert "换列" in body["summary_note"]
+    by_pid = {st["person_id"]: st for st in body["students"]}
+    assert by_pid[s.yi_h_id]["improvement_delta"] == 10.0
+    assert by_pid[s.bing_h_id]["improvement_delta"] == 20.0
+
+
+def test_paired_compare_preserves_percentile_precision(client, issue9_seed, v1_seed):
+    """P2 回归：0.2004 -> 0.1996 保留原始精度判定进步 0.08 个百分点；反向判定退步。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    ex_a = "2025百分位精度A"
+    ex_b = "2025百分位精度B"
+    for pid, sc_a, pct_a, sc_b, pct_b in [
+        (s.jia_h_id, 110.0, 0.2004, 111.0, 0.1996),
+        (s.yi_h_id, 111.0, 0.1996, 110.0, 0.2004),
+    ]:
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=s.ay_id,
+                exam_name=ex_a,
+                exam_date=date(2025, 12, 21),
+                class_ref_id=s.h6_id,
+                identity_id=pid,
+                subject="数学",
+                total_type=None,
+                score=sc_a,
+                grade_percentile=pct_a,
+                source="issue9-review-test",
+            )
+        )
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=s.ay_id,
+                exam_name=ex_b,
+                exam_date=date(2025, 12, 26),
+                class_ref_id=s.h6_id,
+                identity_id=pid,
+                subject="数学",
+                total_type=None,
+                score=sc_b,
+                grade_percentile=pct_b,
+                source="issue9-review-test",
+            )
+        )
+    db.commit()
+    db.close()
+
+    r = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex_a,
+            "exam_b": ex_b,
+            "metric": "subject_pct:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r.status_code == 200, r.text
+    by_pid = {st["person_id"]: st for st in r.json()["students"]}
+    assert by_pid[s.jia_h_id]["direction"] == "improved"
+    assert abs(by_pid[s.jia_h_id]["improvement_delta"] - 0.08) < 1e-6
+    assert by_pid[s.yi_h_id]["direction"] == "declined"
+    assert abs(by_pid[s.yi_h_id]["improvement_delta"] - (-0.08)) < 1e-6
+
+
+def test_paired_compare_rejects_same_exam_and_event_alias(client, issue9_seed, v1_seed):
+    """P2 回归：exam_a 与 exam_b 为同一考次（含名称与 event:<id>）返回 422。"""
+    s = v1_seed
+    ex = issue9_seed["exam_pair_a"]
+    r_same = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex,
+            "exam_b": ex,
+            "metric": "subject:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r_same.status_code == 422
+
+    # 查出该考试的稳定 event:<id> 键，再用名称 + event:<id> 交叉传入验证同样 422
+    exams_resp = client.get(
+        f"{API}/shared/exams",
+        params={"mode": "homeroom", "academic_year_id": s.ay_id, "class_id": s.h6_id},
+    )
+    assert exams_resp.status_code == 200
+    target_key = next(
+        e["exam_key"] for e in exams_resp.json()["exams"] if e["exam_name"] == ex
+    )
+    r_alias = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex,
+            "exam_b": target_key,
+            "metric": "subject:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r_alias.status_code == 422
+
+
+def test_rank_frequency_keeps_zero_valid_and_ties_common_endpoints(client, issue9_seed, v1_seed):
+    """P2 回归：全缺考/全缺指标学生不消失；首末差严格绑定起止场次，缺端点不拿中间顶替。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    e1, e2, e3 = "2025端点考1", "2025端点考2", "2025端点考3"
+    # 甲：三场均有效（0.10, 0.25, 0.15） -> first=10, last=15, delta=+5
+    # 乙：首场缺考，2/3 场有效 -> first=None, last=20, delta=None, absent=1
+    # 丙：三场均缺考 -> total_count=0, absent_count=3, delta=None
+    # 丁：三场有分但缺百分位 -> total_count=0, absent_count=0, missing_metric_count=3
+    specs = [
+        (s.jia_h_id, [(e1, 130.0, 0.10), (e2, 120.0, 0.25), (e3, 125.0, 0.15)]),
+        (s.yi_h_id, [(e1, None, None), (e2, 122.0, 0.22), (e3, 124.0, 0.20)]),
+        (s.bing_h_id, [(e1, None, None), (e2, None, None), (e3, None, None)]),
+        (issue9_seed["ding_h_id"], [(e1, 110.0, None), (e2, 112.0, None), (e3, 115.0, None)]),
+    ]
+    dates = {e1: date(2025, 12, 2), e2: date(2025, 12, 9), e3: date(2025, 12, 16)}
+    for pid, items in specs:
+        for ex_name, sc, pct in items:
+            db.add(
+                wm.ScoreFact(
+                    data_domain="homeroom",
+                    academic_year_id=s.ay_id,
+                    exam_name=ex_name,
+                    exam_date=dates[ex_name],
+                    class_ref_id=s.h6_id,
+                    identity_id=pid,
+                    subject="数学",
+                    total_type=None,
+                    score=sc,
+                    grade_percentile=pct,
+                    source="issue9-review-test",
+                )
+            )
+    db.commit()
+    db.close()
+
+    r = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={
+            "metric": "subject:数学",
+            "exam_names": f"{e1},{e2},{e3}",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    by_pid = {st["person_id"]: st for st in body["students"]}
+    uncounted_by_pid = {st["person_id"]: st for st in body["uncounted_students"]}
+
+    # 有效学生仍在 students，且严格保持 A1/P3 既有契约
+    assert s.bing_h_id not in by_pid
+    assert issue9_seed["ding_h_id"] not in by_pid
+
+    assert by_pid[s.jia_h_id]["first_value"] == 10.0
+    assert by_pid[s.jia_h_id]["last_value"] == 15.0
+    assert by_pid[s.jia_h_id]["first_last_delta"] == 5.0
+
+    # 乙首场缺考：不得用第 2 场顶替首场
+    assert by_pid[s.yi_h_id]["first_value"] is None
+    assert by_pid[s.yi_h_id]["last_value"] == 20.0
+    assert by_pid[s.yi_h_id]["first_last_delta"] is None
+    assert by_pid[s.yi_h_id]["absent_count"] == 1
+
+    # 丙全缺考保留在 uncounted_students（前端频次表合并展示）
+    bing = uncounted_by_pid[s.bing_h_id]
+    assert bing["total_count"] == 0
+    assert bing["absent_count"] == 3
+    assert bing["selected_exam_count"] == 3
+
+    # 丁有分但无百分位保留在 uncounted_students
+    ding = uncounted_by_pid[issue9_seed["ding_h_id"]]
+    assert ding["total_count"] == 0
+    assert ding["absent_count"] == 0
+    assert ding["missing_metric_count"] == 3
+
+
+def test_homeroom_bands_overlapping_thresholds_deduplicate_cumulative(client, issue9_seed, v1_seed):
+    """P2 回归：自定义重叠段位阈值（临界 400–500，薄弱从 450 起）下累计人数去重且不超 100%。"""
+    from app.db.models import AnalysisConfig, SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    cfg = db.query(AnalysisConfig).filter(AnalysisConfig.id == 1).first()
+    old_val = cfg.weak_min if cfg is not None else None
+    if cfg is None:
+        db.add(AnalysisConfig(id=1, high_score_max=80, critical_min=400, critical_max=500, weak_min=450))
+    else:
+        cfg.weak_min = 450
+    db.commit()
+    try:
+        r = client.get(
+            f"{API}/homeroom/analysis/bands",
+            params={
+                "exam_name": issue9_seed["exam_bands_h"],
+                "subject": "主三门",
+                "metric": "total",
+                "academic_year_id": s.ay_id,
+                "class_id": s.h6_id,
+            },
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        complete = body["complete_bands"]
+        assert complete[-1]["cumulative"] == body["denominator"]
+        assert all(b["cumulative_pct"] <= 100.0 for b in complete if b["cumulative_pct"] is not None)
+    finally:
+        if cfg is None:
+            db.query(AnalysisConfig).filter(AnalysisConfig.id == 1).delete()
+        else:
+            cfg.weak_min = old_val
+        db.commit()
+        db.close()

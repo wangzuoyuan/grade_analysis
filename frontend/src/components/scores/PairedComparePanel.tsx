@@ -124,10 +124,24 @@ export function PairedComparePanel({
     }
   }, [metricOptions, metric])
 
+  const examAOptions = useMemo(
+    () => exams.filter((e) => (e.exam_key ?? e.exam_name) !== examB),
+    [exams, examB],
+  )
+  const examBOptions = useMemo(
+    () => exams.filter((e) => (e.exam_key ?? e.exam_name) !== examA),
+    [exams, examA],
+  )
+
   useEffect(() => {
     if (!examA || !examB || !metric) {
       setData(null)
       setError(null)
+      return
+    }
+    if (examA === examB) {
+      setData(null)
+      setError('基准场与目标场不能为同一场考试，请选择两场不同考次')
       return
     }
     const req = ++reqRef.current
@@ -180,7 +194,7 @@ export function PairedComparePanel({
           <div className="space-y-1">
             <label className="text-xs font-medium text-slate-500">基准场（前）</label>
             <ExamSelect
-              exams={exams}
+              exams={examAOptions}
               value={examA}
               onChange={setExamA}
               ariaLabel="配对基准考试"
@@ -190,7 +204,7 @@ export function PairedComparePanel({
           <div className="space-y-1">
             <label className="text-xs font-medium text-slate-500">目标场（后）</label>
             <ExamSelect
-              exams={exams}
+              exams={examBOptions}
               value={examB}
               onChange={setExamB}
               ariaLabel="配对目标考试"
@@ -239,7 +253,8 @@ export function PairedComparePanel({
                   {String(data.paired_count)} 人
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  剔除 {String(data.excluded_count)} 人（仅前 {String(data.only_a_count)} / 仅后 {String(data.only_b_count)} / 均缺 {String(data.both_missing_count)}）
+                  剔除 {String(data.excluded_count)} 人（仅前 {String(data.only_a_count)} / 仅后 {String(data.only_b_count)} / 均缺 {String(data.both_missing_count)}
+                  {data.column_mismatch_count ? ` / 换列 ${String(data.column_mismatch_count)}` : ''}）
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">

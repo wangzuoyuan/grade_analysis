@@ -85,7 +85,12 @@ test('常用区间预设覆盖排名（含 81–399 其他有名次）、前百�
   assert.ok(pctPresets.some((p) => p.min === 0 && p.max === 20), '包含前 20%')
 
   const gradePresets = nav.rangePresetsForKind('subject_grade_score')
-  assert.ok(gradePresets.some((p) => p.min === 67 && p.max === 70), '包含等级分高段')
+  const byId = Object.fromEntries(gradePresets.map((p) => [p.id, p]))
+  assert.deepEqual([byId['grade-a'].min, byId['grade-a'].max], [67, 70], 'A+/A 对应 67–70')
+  assert.deepEqual([byId['grade-bplus'].min, byId['grade-bplus'].max], [64, 70], 'B+ 以上对应 64–70')
+  assert.deepEqual([byId['grade-b'].min, byId['grade-b'].max], [58, 64], 'B 段对应 B+/B/B-（58–64）')
+  assert.deepEqual([byId['grade-c'].min, byId['grade-c'].max], [49, 55], 'C 段对应 C+/C/C-（49–55）')
+  assert.deepEqual([byId['grade-de'].min, byId['grade-de'].max], [40, 46], 'D/E 段对应 D+/D/E（40–46）')
 })
 
 test('分数段标签按实际满分适配 150 分卷与 100 分卷', () => {
@@ -124,9 +129,19 @@ test('教学成绩页：固定上下文、分数段点击筛人、共享快筛�
 test('班级配对对比组件展示同人交集、剔除人数、小样本、分组中位变化与组内换位单列', () => {
   assert.match(pairedSrc, /两场可比同人/)
   assert.match(pairedSrc, /剔除 \{String\(data\.excluded_count\)\} 人/)
+  assert.match(pairedSrc, /column_mismatch_count/)
+  assert.match(pairedSrc, /examAOptions/)
+  assert.match(pairedSrc, /examBOptions/)
   assert.match(pairedSrc, /分组中位变化/)
   assert.match(pairedSrc, /组内换位单列/)
   assert.match(pairedSrc, /不判无人改善/)
+})
+
+test('作用域切换清理旧筛选且带 ?tab= 深链返回时恢复 returnPending 状态', () => {
+  assert.match(teachingSrc, /if \(!saved\) \{\s*setActiveBandFilter\(null\)/)
+  assert.match(homeroomSrc, /if \(saved\?\.returnPending\)/)
+  assert.match(homeroomSrc, /returnPending: true/)
+  assert.match(homeroomSrc, /if \(!saved\) \{\s*setActiveBandFilter\(null\)/)
 })
 
 test('旧深链重定向保留非 ws 查询参数（如 ?tab= 与 ?exam=）', () => {

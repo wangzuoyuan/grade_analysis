@@ -383,22 +383,21 @@ export function TeachingScores() {
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
   const scopeSig = useMemo(() => JSON.stringify(scopeQ), [scopeQ])
 
-  // 首次加载时恢复上一次保存的筛选、段宽、聚焦行与滚动位置
+  // 作用域变化时先重置旧范围筛选，再按目标范围恢复（无保存状态时必须保持干净，避免跨班/跨年串用）
   useEffect(() => {
     const saved = loadScoresState('teaching', scopeSig)
-    if (!saved) return
-    if (saved.bandWidth === 5 || saved.bandWidth === 10 || saved.bandWidth === 20) {
-      setBandWidth(saved.bandWidth)
+    if (!saved) {
+      setActiveBandFilter(null)
+      setFocusedPersonId(null)
+      setBandWidth(10)
+      setScoreBasis('raw')
+      pendingRestoreRef.current = null
+      return
     }
-    if (saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade') {
-      setScoreBasis(saved.scoreBasis)
-    }
-    if (saved.activeBandFilter) {
-      setActiveBandFilter(saved.activeBandFilter)
-    }
-    if (saved.focusedPersonId) {
-      setFocusedPersonId(saved.focusedPersonId)
-    }
+    setBandWidth(saved.bandWidth === 5 || saved.bandWidth === 10 || saved.bandWidth === 20 ? saved.bandWidth : 10)
+    setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
+    setActiveBandFilter(saved.activeBandFilter ?? null)
+    setFocusedPersonId(saved.focusedPersonId ?? null)
     pendingRestoreRef.current = {
       scrollY: saved.scrollY,
       tableScrollTop: saved.tableScrollTop,

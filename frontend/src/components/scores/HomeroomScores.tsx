@@ -783,36 +783,71 @@ export function HomeroomScores() {
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
   const scopeSig = useMemo(() => JSON.stringify(scopeQ), [scopeQ])
 
-  // 当 URL ?tab= 变化时同步映射；无显式 ?tab= 时从 sessionStorage 恢复上次状态
+  // 作用域或 URL ?tab= 变化时：先清理跨范围残留状态，再按返回态优先或深链映射恢复。
+  // 从深链（如 ?tab=duanwei）点进分段再跳转学生档案后返回时，returnPending=true 确保恢复
+  // 筛选后的学生页、聚焦行与滚动位置，不被 URL 上的初始 ?tab= 覆盖。
   useEffect(() => {
-    if (legacyResolved) {
-      setActiveTab(legacyResolved.tab)
-      setTabExplicit(true)
-      if (legacyResolved.distSource) setDistSource(legacyResolved.distSource)
-      if (legacyResolved.distSection) setDistSection(legacyResolved.distSection)
+    const saved = loadScoresState('homeroom', scopeSig)
+    if (saved?.returnPending) {
+      if (saved.tab && SCORES_TABS.has(saved.tab)) {
+        setActiveTab(saved.tab)
+        setTabExplicit(true)
+      }
+      setDistSource(saved.distSource === 'official' || saved.distSource === 'class' ? saved.distSource : 'class')
+      setDistSection(
+        saved.distSection === 'bands' || saved.distSection === 'range' || saved.distSection === 'frequency'
+          ? saved.distSection
+          : 'bands',
+      )
+      setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
+      setActiveBandFilter(saved.activeBandFilter ?? null)
+      setFocusedPersonId(saved.focusedPersonId ?? null)
+      pendingRestoreRef.current = {
+        scrollY: saved.scrollY,
+        tableScrollTop: saved.tableScrollTop,
+        focusedPersonId: saved.focusedPersonId ?? null,
+      }
+      saveScoresState('homeroom', scopeSig, { ...saved, returnPending: false })
       return
     }
-    const saved = loadScoresState('homeroom', scopeSig)
-    if (!saved) return
+    if (legacyResolved) {
+      setActiveBandFilter(saved?.activeBandFilter ?? null)
+      setFocusedPersonId(saved?.focusedPersonId ?? null)
+      setActiveTab(legacyResolved.tab)
+      setTabExplicit(true)
+      setDistSource(legacyResolved.distSource ?? saved?.distSource ?? 'class')
+      setDistSection(legacyResolved.distSection ?? saved?.distSection ?? 'bands')
+      pendingRestoreRef.current = saved
+        ? {
+            scrollY: saved.scrollY,
+            tableScrollTop: saved.tableScrollTop,
+            focusedPersonId: saved.focusedPersonId ?? null,
+          }
+        : null
+      return
+    }
+    if (!saved) {
+      setActiveBandFilter(null)
+      setFocusedPersonId(null)
+      setScoreBasis('raw')
+      setDistSource('class')
+      setDistSection('bands')
+      pendingRestoreRef.current = null
+      return
+    }
     if (saved.tab && SCORES_TABS.has(saved.tab)) {
       setActiveTab(saved.tab)
       setTabExplicit(true)
     }
-    if (saved.distSource === 'official' || saved.distSource === 'class') {
-      setDistSource(saved.distSource)
-    }
-    if (saved.distSection === 'bands' || saved.distSection === 'range' || saved.distSection === 'frequency') {
-      setDistSection(saved.distSection)
-    }
-    if (saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade') {
-      setScoreBasis(saved.scoreBasis)
-    }
-    if (saved.activeBandFilter) {
-      setActiveBandFilter(saved.activeBandFilter)
-    }
-    if (saved.focusedPersonId) {
-      setFocusedPersonId(saved.focusedPersonId)
-    }
+    setDistSource(saved.distSource === 'official' || saved.distSource === 'class' ? saved.distSource : 'class')
+    setDistSection(
+      saved.distSection === 'bands' || saved.distSection === 'range' || saved.distSection === 'frequency'
+        ? saved.distSection
+        : 'bands',
+    )
+    setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
+    setActiveBandFilter(saved.activeBandFilter ?? null)
+    setFocusedPersonId(saved.focusedPersonId ?? null)
     pendingRestoreRef.current = {
       scrollY: saved.scrollY,
       tableScrollTop: saved.tableScrollTop,
@@ -1123,6 +1158,7 @@ export function HomeroomScores() {
       activeBandFilter: ActiveBandFilter | null
       focusedPersonId: string | null
       exam: string | null
+      returnPending: boolean
     }>) => {
       saveScoresState('homeroom', scopeSig, {
         exam: overrides?.exam !== undefined ? overrides.exam : selectedExam,
@@ -1136,6 +1172,7 @@ export function HomeroomScores() {
           overrides?.focusedPersonId !== undefined ? overrides.focusedPersonId : focusedPersonId,
         scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
         tableScrollTop: studentsScrollElRef.current ? studentsScrollElRef.current.scrollTop : 0,
+        returnPending: overrides?.returnPending ?? false,
       })
     },
     [scopeSig, selectedExam, activeTab, distSource, distSection, scoreBasis, activeBandFilter, focusedPersonId],
@@ -1618,7 +1655,7 @@ export function HomeroomScores() {
                                       onClick={(e) => {
                                         e.stopPropagation()
                                         setFocusedPersonId(key)
-                                        persistHomeroomState({ focusedPersonId: key })
+                                        persistHomeroomState({ focusedPersonId: key, returnPending: true })
                                       }}
                                       className="text-brand-700 underline decoration-brand-200 underline-offset-4 hover:text-brand-900"
                                       title="查看学生个人档案（返回可定位原行）"
@@ -2285,7 +2322,7 @@ export function HomeroomScores() {
                           <p className="py-8 text-center text-sm text-slate-500">排名频次暂不可用：{frequencyError}</p>
                         ) : frequency == null ? (
                           <Skeleton className="h-48 w-full" />
-                        ) : frequency.students.length === 0 ? (
+                        ) : frequency.students.length === 0 && (frequency.uncounted_students ? frequency.uncounted_students.length : 0) === 0 ? (
                           <p className="py-8 text-center text-sm text-slate-500">所选考试与指标暂无可统计数据</p>
                         ) : (
                           <>
@@ -2304,11 +2341,15 @@ export function HomeroomScores() {
                                     ))}
                                     <TableHead className="sticky top-0 z-20 whitespace-nowrap text-right">有效次数</TableHead>
                                     <TableHead className="sticky top-0 z-20 whitespace-nowrap text-right">缺考数</TableHead>
+                                    <TableHead className="sticky top-0 z-20 whitespace-nowrap text-right">缺指标</TableHead>
                                   </TableRow>
                                 </TableHeader>
                                 <TableBody>
-                                  {frequency.students.map((student) => (
-                                    <TableRow key={String(student.person_id)}>
+                                  {[...frequency.students, ...(frequency.uncounted_students ?? [])].map((student) => (
+                                    <TableRow
+                                      key={String(student.person_id)}
+                                      className={student.total_count === 0 ? 'bg-slate-50/60 text-slate-500' : undefined}
+                                    >
                                       <TableCell className="whitespace-nowrap font-medium">{student.name ?? '（未命名）'}</TableCell>
                                       <TableCell className="whitespace-nowrap text-xs text-slate-500">{student.alias ?? '—'}</TableCell>
                                       {frequency.bins.map((bin) => (
@@ -2322,6 +2363,9 @@ export function HomeroomScores() {
                                       </TableCell>
                                       <TableCell className="text-right tabular-nums text-amber-700">
                                         {String(student.absent_count != null ? student.absent_count : 0)}
+                                      </TableCell>
+                                      <TableCell className="text-right tabular-nums text-slate-500">
+                                        {String(student.missing_metric_count != null ? student.missing_metric_count : 0)}
                                       </TableCell>
                                     </TableRow>
                                   ))}
@@ -2364,7 +2408,7 @@ export function HomeroomScores() {
                                         </TableRow>
                                       </TableHeader>
                                       <TableBody>
-                                        {frequency.students.map((student) => (
+                                        {[...frequency.students, ...(frequency.uncounted_students ?? [])].map((student) => (
                                           <TableRow key={String(student.person_id)}>
                                             <TableCell className="whitespace-nowrap font-medium">{student.name ?? '（未命名）'}</TableCell>
                                             {frequency.exams.map((ex) => {

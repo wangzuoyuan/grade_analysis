@@ -289,6 +289,7 @@ class HomeroomRankFrequencyResponse(BaseModel):
     exams: List[HomeroomRankFrequencyExam] = Field(default_factory=list)
     bins: List[HomeroomRankFrequencyBin] = Field(default_factory=list)
     students: List[HomeroomRankFrequencyStudent] = Field(default_factory=list)
+    uncounted_students: List[HomeroomRankFrequencyStudent] = Field(default_factory=list)
     metric_note: str
     coverage: Optional[ScoreCoverage] = None
 
@@ -442,6 +443,7 @@ class PairedCompareResponse(BaseModel):
     only_a_count: int = 0
     only_b_count: int = 0
     both_missing_count: int = 0
+    column_mismatch_count: int = 0
     small_sample: bool = False
     small_sample_note: Optional[str] = None
     median_a: Optional[float] = None

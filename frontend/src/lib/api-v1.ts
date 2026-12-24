@@ -918,6 +918,7 @@ export interface HomeroomRankFrequencyResponse {
     first_last_delta?: number | null
     exam_values?: HomeroomRankFrequencyExamValue[]
   }>
+  uncounted_students?: HomeroomRankFrequencyResponse['students']
   metric_note: string
   coverage?: ScoreCoverage | null
 }
@@ -1034,6 +1035,7 @@ export interface PairedCompareResponse {
   only_a_count: number
   only_b_count: number
   both_missing_count: number
+  column_mismatch_count?: number
   small_sample: boolean
   small_sample_note: string | null
   median_a: number | null

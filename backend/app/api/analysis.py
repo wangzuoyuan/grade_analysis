@@ -1088,42 +1088,60 @@ def homeroom_rank_frequency(
             HomeroomRankFrequencyBin(key=key, label=_rank_bin_label(key))
             for key in sorted(rank_keys, key=lambda value: int(value.split("_")[0][1:]))
         ]
-    names = q.names_for(db, person_ids)
-    aliases = q.aliases_for(db, person_ids, "homeroom", ctx.academic_year_id)
+    all_person_ids = sorted(set(rows.keys()) | set(per_exam_records.keys()))
+    names = q.names_for(db, all_person_ids)
+    aliases = q.aliases_for(db, all_person_ids, "homeroom", ctx.academic_year_id)
     selected_exam_count = len(exam_snapshots)
+    first_exam_key = exam_snapshots[0][0] if selected_exam_count >= 2 else None
+    last_exam_key = exam_snapshots[-1][0] if selected_exam_count >= 2 else None
     students = []
-    for person_id, counts in rows.items():
+    uncounted_students = []
+    for person_id in all_person_ids:
+        counts = rows.get(person_id, {})
         records = per_exam_records.get(person_id, [])
-        valid_vals = [r.value for r in records if r.status == "valid" and r.value is not None]
-        first_val = valid_vals[0] if valid_vals else None
-        last_val = valid_vals[-1] if valid_vals else None
-        first_last_delta = (
-            round(last_val - first_val, 2)
-            if len(valid_vals) >= 2 and first_val is not None and last_val is not None
+        # 首末差严格绑定所选考次的共同起止场次；任一端点缺考/缺指标时留空，不拿中间场次顶替
+        first_rec = next((r for r in records if r.exam_key == first_exam_key), None) if first_exam_key is not None else None
+        last_rec = next((r for r in records if r.exam_key == last_exam_key), None) if last_exam_key is not None else None
+        first_val = (
+            first_rec.value
+            if first_rec is not None and first_rec.status == "valid" and first_rec.value is not None
             else None
         )
-        students.append(
-            HomeroomRankFrequencyStudent(
-                person_id=person_id,
-                name=names.get(person_id),
-                alias=aliases.get(person_id),
-                counts={bin_row.key: counts.get(bin_row.key, 0) for bin_row in bins},
-                total_count=sum(counts.values()),
-                absent_count=absent_counts.get(person_id, 0),
-                missing_metric_count=missing_metric_counts.get(person_id, 0),
-                selected_exam_count=selected_exam_count,
-                first_value=first_val,
-                last_value=last_val,
-                first_last_delta=first_last_delta,
-                exam_values=records,
-            )
+        last_val = (
+            last_rec.value
+            if last_rec is not None and last_rec.status == "valid" and last_rec.value is not None
+            else None
         )
+        first_last_delta = (
+            round(last_val - first_val, 4)
+            if first_val is not None and last_val is not None
+            else None
+        )
+        row_obj = HomeroomRankFrequencyStudent(
+            person_id=person_id,
+            name=names.get(person_id),
+            alias=aliases.get(person_id),
+            counts={bin_row.key: counts.get(bin_row.key, 0) for bin_row in bins},
+            total_count=sum(counts.values()),
+            absent_count=absent_counts.get(person_id, 0),
+            missing_metric_count=missing_metric_counts.get(person_id, 0),
+            selected_exam_count=selected_exam_count,
+            first_value=first_val,
+            last_value=last_val,
+            first_last_delta=first_last_delta,
+            exam_values=records,
+        )
+        if person_id in rows:
+            students.append(row_obj)
+        else:
+            uncounted_students.append(row_obj)
     students.sort(
         key=lambda student: (
             -sum((index + 1) * student.counts.get(bin_row.key, 0) for index, bin_row in enumerate(bins)),
             student.name or "",
         )
     )
+    uncounted_students.sort(key=lambda student: (student.name or "", student.person_id))
     exam_rows.sort(key=lambda exam: (exam.exam_date is not None, exam.exam_date or "", exam.exam_name))
     return HomeroomRankFrequencyResponse(
         metadata=_analysis_metadata(ctx, "exam", fact_revisions=revisions),
@@ -1133,6 +1151,7 @@ def homeroom_rank_frequency(
         exams=exam_rows,
         bins=bins,
         students=students,
+        uncounted_students=uncounted_students,
         metric_note=(
             "单科按年级百分位五等分；选考科目按精确等级分统计；"
             "总分按名次每40名一档统计——学籍=1（闵中学籍）取学籍排名、"
@@ -1857,15 +1876,16 @@ def homeroom_bands(
         )
     complete_specs.append((f"薄弱段（{weak_min}名起）", "weak", weak_min, None))
 
+    # 累计人数按唯一 student person_id 去重，确保自定义重叠阈值下不会重复计数或超过 100%
     complete_bands: List[BandEntry] = []
-    running_cum = 0
+    seen_cum_pids: set[int] = set()
     for label, kind, r_min, r_max in complete_specs:
         members = [
             (pid, r)
             for pid, r in ranked
             if r >= r_min and (r_max is None or r <= r_max)
         ]
-        running_cum += len(members)
+        seen_cum_pids.update(pid for pid, _r in members)
         complete_bands.append(
             _entry_for(
                 label,
@@ -1873,7 +1893,7 @@ def homeroom_bands(
                 kind=kind,
                 r_min=r_min,
                 r_max=r_max,
-                cumulative=running_cum,
+                cumulative=len(seen_cum_pids),
                 denominator=denom,
             )
         )
@@ -1995,18 +2015,48 @@ def _paired_metric_spec(grade: int, metric: str) -> Dict[str, Any]:
     raise InvalidScopeParam("unsupported paired compare metric", details={"metric": metric})
 
 
-def _extract_paired_value(fv: val.FactValidity, kind: str) -> Optional[float]:
+def _extract_paired_entry(
+    fv: val.FactValidity,
+    kind: str,
+    xueji: Optional[int] = None,
+) -> Tuple[Optional[float], Optional[str]]:
+    """提取 (原始精度值, 来源列名)。
+
+    - 单科百分位保留原始精度（grade_percentile * 100），避免提前舍入把真实变化算成持平；
+    - 总分名次区分 xueji_rank 与 grade_rank，供调用方阻断跨列比较（对齐 A2 换列断线规则）。"""
     if not fv.is_valid:
-        return None
+        return None, None
     if kind in ("total_score", "subject_score"):
-        return float(fv.score) if fv.score is not None else None
+        return (float(fv.score), "score") if fv.score is not None else (None, None)
     if kind == "total_rank":
-        return float(fv.year_rank) if fv.year_rank is not None else None
+        if fv.year_rank is None:
+            return None, None
+        if xueji is not None and int(xueji) != 1:
+            if fv.grade_rank is not None:
+                return float(fv.grade_rank), "grade_rank"
+            return None, None
+        if fv.xueji_rank is not None and fv.xueji_rank == fv.year_rank:
+            return float(fv.xueji_rank), "xueji_rank"
+        if fv.grade_rank is not None and fv.grade_rank == fv.year_rank:
+            return float(fv.grade_rank), "grade_rank"
+        return float(fv.year_rank), "year_rank"
     if kind == "subject_grade_score":
-        return float(fv.grade_score) if fv.grade_score is not None else None
+        return (float(fv.grade_score), "grade_score") if fv.grade_score is not None else (None, None)
     if kind == "subject_percentile":
-        return round(fv.grade_percentile * 100, 1) if fv.grade_percentile is not None else None
-    return None
+        return (
+            (float(fv.grade_percentile) * 100.0, "grade_percentile")
+            if fv.grade_percentile is not None
+            else (None, None)
+        )
+    return None, None
+
+
+def _round_paired_value(value: Optional[float], kind: str) -> Optional[float]:
+    if value is None:
+        return None
+    if kind == "subject_percentile":
+        return round(float(value), 2)
+    return round(float(value), 2)
 
 
 def _group_ranks(pairs: Sequence[Tuple[int, float]], higher_is_better: bool) -> Dict[int, int]:
@@ -2040,10 +2090,14 @@ def homeroom_paired_compare(
     db: Session = Depends(get_db),
 ) -> PairedCompareResponse:
     """班级两场配对对比（Issue #9）：
-    - 仅取两场均存在有效可比值的同一学生交集；
-    - 公布剔除人数（仅A场/仅B场/两场均缺）与小样本限制（<5）；
+    - 解析稳定考次键后拒绝同一场考试（含考试名与 event:<id> 指向同一场）；
+    - 仅取两场均存在有效且同列口径可比值的同一学生交集（总分名次禁止学籍排名↔年级排名跨列比较）；
+    - 保留原始精度完成排序、差值与方向判定，再格式化展示；
+    - 公布剔除人数（仅A场/仅B场/两场均缺/名次换列）与小样本限制（<5）；
     - 按真实分数/指标变化计算整体与分组中位变化，组内换位单列，
       绝不因组内名次未动而误判无人改善。"""
+    from app.api import exam_events as events
+
     teacher_id = current_teacher_id(db)
     ctx = _resolve_homeroom_ctx(db, teacher_id, academic_year_id, class_id, term_id)
     for ex in (exam_a, exam_b):
@@ -2051,11 +2105,18 @@ def homeroom_paired_compare(
             raise ResourceOutOfScope(
                 "exam not found in homeroom domain", details={"exam_name": ex}
             )
+    key_a = events.resolve_stable_exam_key(db, ctx, exam_a)
+    key_b = events.resolve_stable_exam_key(db, ctx, exam_b)
+    if key_a == key_b:
+        raise InvalidScopeParam(
+            "基准场与目标场不能为同一场考试，请选择两场不同考次进行配对对比",
+            details={"exam_a": exam_a, "exam_b": exam_b, "exam_key": key_a},
+        )
     spec = _paired_metric_spec(_homeroom_grade(db, ctx), metric)
     avail_a = val.evaluate_exam_availability(
         db,
         ctx,
-        exam_a,
+        key_a,
         subject=spec["avail_subject"],
         total_type=spec["avail_total"],
         metric_kind=spec["avail_metric_kind"],
@@ -2063,7 +2124,7 @@ def homeroom_paired_compare(
     avail_b = val.evaluate_exam_availability(
         db,
         ctx,
-        exam_b,
+        key_b,
         subject=spec["avail_subject"],
         total_type=spec["avail_total"],
         metric_kind=spec["avail_metric_kind"],
@@ -2071,29 +2132,38 @@ def homeroom_paired_compare(
     union_ids = sorted(
         set(avail_a.scope.applicable_member_ids) | set(avail_b.scope.applicable_member_ids)
     )
+    xueji_map = _xueji_map(db, union_ids)
     vals_a: Dict[int, float] = {}
     vals_b: Dict[int, float] = {}
+    src_a: Dict[int, str] = {}
+    src_b: Dict[int, str] = {}
     for pid in union_ids:
         fv_a = avail_a.by_person.get(pid)
         fv_b = avail_b.by_person.get(pid)
-        va = _extract_paired_value(fv_a, spec["kind"]) if fv_a is not None else None
-        vb = _extract_paired_value(fv_b, spec["kind"]) if fv_b is not None else None
-        if va is not None:
+        px = xueji_map.get(pid)
+        va, sa = _extract_paired_entry(fv_a, spec["kind"], px) if fv_a is not None else (None, None)
+        vb, sb = _extract_paired_entry(fv_b, spec["kind"], px) if fv_b is not None else (None, None)
+        if va is not None and sa is not None:
             vals_a[pid] = va
-        if vb is not None:
+            src_a[pid] = sa
+        if vb is not None and sb is not None:
             vals_b[pid] = vb
+            src_b[pid] = sb
 
-    paired_ids = [pid for pid in union_ids if pid in vals_a and pid in vals_b]
+    both_present_ids = [pid for pid in union_ids if pid in vals_a and pid in vals_b]
+    column_mismatch_ids = [pid for pid in both_present_ids if src_a[pid] != src_b[pid]]
+    paired_ids = [pid for pid in both_present_ids if src_a[pid] == src_b[pid]]
     only_a_count = sum(1 for pid in union_ids if pid in vals_a and pid not in vals_b)
     only_b_count = sum(1 for pid in union_ids if pid not in vals_a and pid in vals_b)
     both_missing_count = sum(1 for pid in union_ids if pid not in vals_a and pid not in vals_b)
-    excluded_count = only_a_count + only_b_count + both_missing_count
+    column_mismatch_count = len(column_mismatch_ids)
+    excluded_count = only_a_count + only_b_count + both_missing_count + column_mismatch_count
 
     higher_is_better: bool = spec["higher_is_better"]
     ranks_a = _group_ranks([(pid, vals_a[pid]) for pid in paired_ids], higher_is_better)
     ranks_b = _group_ranks([(pid, vals_b[pid]) for pid in paired_ids], higher_is_better)
 
-    # 按基线（exam_a）从优到劣分三组（人数 ≥ 6 时分高/中/后三段；否则整组展示）
+    # 按基线（exam_a）原始精度从优到劣分三组（人数 ≥ 6 时分高/中/后三段；否则整组展示）
     ordered_by_a = sorted(
         paired_ids,
         key=lambda pid: (-vals_a[pid] if higher_is_better else vals_a[pid], pid),
@@ -2117,28 +2187,30 @@ def homeroom_paired_compare(
     names = q.names_for(db, paired_ids)
     aliases = q.aliases_for(db, paired_ids, "homeroom", ctx.academic_year_id)
     students: List[PairedCompareStudent] = []
+    raw_by_pid: Dict[int, Tuple[float, float, float]] = {}
     for pid in ordered_by_a:
-        va = vals_a[pid]
-        vb = vals_b[pid]
-        delta = round(vb - va, 2)
-        imp = delta if higher_is_better else round(va - vb, 2)
-        if imp > 0:
+        va_raw = vals_a[pid]
+        vb_raw = vals_b[pid]
+        delta_raw = vb_raw - va_raw
+        imp_raw = delta_raw if higher_is_better else (va_raw - vb_raw)
+        if imp_raw > 1e-12:
             direction = "improved"
-        elif imp < 0:
+        elif imp_raw < -1e-12:
             direction = "declined"
         else:
             direction = "unchanged"
         ra = ranks_a[pid]
         rb = ranks_b[pid]
+        raw_by_pid[pid] = (va_raw, vb_raw, delta_raw)
         students.append(
             PairedCompareStudent(
                 person_id=pid,
                 name=names.get(pid),
                 alias=aliases.get(pid),
-                value_a=va,
-                value_b=vb,
-                delta=delta,
-                improvement_delta=imp,
+                value_a=_round_paired_value(va_raw, spec["kind"]) or 0.0,
+                value_b=_round_paired_value(vb_raw, spec["kind"]) or 0.0,
+                delta=round(delta_raw, 4) if spec["kind"] == "subject_percentile" else round(delta_raw, 2),
+                improvement_delta=round(imp_raw, 4) if spec["kind"] == "subject_percentile" else round(imp_raw, 2),
                 direction=direction,
                 group_rank_a=ra,
                 group_rank_b=rb,
@@ -2147,10 +2219,21 @@ def homeroom_paired_compare(
             )
         )
 
-    def _median(values: Sequence[float]) -> Optional[float]:
+    def _raw_median(values: Sequence[float]) -> Optional[float]:
         if not values:
             return None
-        return ccs.compute_distribution_stats(values)["median"]
+        s_vals = sorted(values)
+        n_vals = len(s_vals)
+        mid = n_vals // 2
+        if n_vals % 2 == 1:
+            return s_vals[mid]
+        return (s_vals[mid - 1] + s_vals[mid]) / 2.0
+
+    def _fmt_median(values: Sequence[float], *, is_delta: bool = False) -> Optional[float]:
+        med = _raw_median(values)
+        if med is None:
+            return None
+        return round(med, 4) if (spec["kind"] == "subject_percentile" and is_delta) else round(med, 2)
 
     tier_defs = (
         [("high", "基线高分组"), ("mid", "基线中段组"), ("low", "基线后段组")]
@@ -2167,9 +2250,9 @@ def homeroom_paired_compare(
                 tier=tier_key,
                 label=tier_label,
                 count=len(subset),
-                median_a=_median([s.value_a for s in subset]),
-                median_b=_median([s.value_b for s in subset]),
-                median_delta=_median([s.delta for s in subset]),
+                median_a=_fmt_median([raw_by_pid[s.person_id][0] for s in subset]),
+                median_b=_fmt_median([raw_by_pid[s.person_id][1] for s in subset]),
+                median_delta=_fmt_median([raw_by_pid[s.person_id][2] for s in subset], is_delta=True),
                 improved_count=sum(1 for s in subset if s.direction == "improved"),
                 unchanged_count=sum(1 for s in subset if s.direction == "unchanged"),
                 declined_count=sum(1 for s in subset if s.direction == "declined"),
@@ -2183,9 +2266,9 @@ def homeroom_paired_compare(
         [s for s in students if s.group_rank_change != 0],
         key=lambda s: (-abs(s.group_rank_change), s.name or ""),
     )
-    median_a = _median([s.value_a for s in students])
-    median_b = _median([s.value_b for s in students])
-    median_delta = _median([s.delta for s in students])
+    median_a = _fmt_median([raw_by_pid[s.person_id][0] for s in students])
+    median_b = _fmt_median([raw_by_pid[s.person_id][1] for s in students])
+    median_delta = _fmt_median([raw_by_pid[s.person_id][2] for s in students], is_delta=True)
     small_sample = len(students) < 5
     small_sample_note = (
         "两场可比同人不足 5 人（小样本），中位变化与分组结果仅供参考。"
@@ -2193,11 +2276,22 @@ def homeroom_paired_compare(
         else None
     )
     if not students:
-        summary_note = "两场考试在该口径下没有同时有效的可比学生，无法计算配对变化。"
+        if column_mismatch_count > 0:
+            summary_note = (
+                f"两场考试有 {column_mismatch_count} 人因名次来源列切换（学籍排名 ↔ 年级排名）已断线剔除，"
+                "当前无同口径可比学生。"
+            )
+        else:
+            summary_note = "两场考试在该口径下没有同时有效的可比学生，无法计算配对变化。"
     else:
         sign = "+" if (median_delta or 0) > 0 else ""
+        mismatch_note = (
+            f"（含名次换列断线剔除 {column_mismatch_count} 人）"
+            if column_mismatch_count > 0
+            else ""
+        )
         summary_note = (
-            f"配对可比 {len(students)} 人（剔除 {excluded_count} 人），"
+            f"配对可比 {len(students)} 人（剔除 {excluded_count} 人{mismatch_note}），"
             f"中位变化 {sign}{median_delta}{spec['unit']}，"
             f"实际提升 {improved_count} 人、持平 {unchanged_count} 人、下降 {declined_count} 人；"
             f"组内换位 {len(rank_swaps)} 人（单列，不作为是否改善的判定依据）。"
@@ -2220,6 +2314,7 @@ def homeroom_paired_compare(
         only_a_count=only_a_count,
         only_b_count=only_b_count,
         both_missing_count=both_missing_count,
+        column_mismatch_count=column_mismatch_count,
         small_sample=small_sample,
         small_sample_note=small_sample_note,
         median_a=median_a,
