@@ -5,7 +5,7 @@
 #20（外部 AI 通道）、#21（应用内解析）、#22（本地统计）。本契约约定「一场考试 × 一个学科 ×
 一份卷别」的计分项标注数据如何被描述、交换与校验，作为手工录入、应用内模型、外部 AI、导入
 预览与本地统计共同遵守的单一事实来源。实现不得自行偏离；字段级约束以
-`backend/app/paper_parsing/data/result.schema.json`（JSON Schema draft 2020-12）为准，
+`backend/app/paper_parsing/result.schema.json`（JSON Schema draft 2020-12）为准，
 本文只解释语义与流程。
 
 ## 0. 定位与红线

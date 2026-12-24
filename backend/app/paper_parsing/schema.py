@@ -1,6 +1,6 @@
 """结果 Schema（draft 2020-12）的加载与结构校验。
 
-Schema 文件随包分发于 ``data/result.schema.json``，是 v1 结构约束的唯一
+Schema 文件随包分发于 ``result.schema.json``，是 v1 结构约束的唯一
 权威来源；本文档之外的语义检查由 ``validate.py`` 补充。
 """
 
@@ -14,7 +14,7 @@ from .issues import CODE_SCHEMA_INVALID, PaperParseIssue
 
 SCHEMA_VERSION = "1.0"
 
-_SCHEMA_PATH = Path(__file__).resolve().parent / "data" / "result.schema.json"
+_SCHEMA_PATH = Path(__file__).resolve().parent / "result.schema.json"
 
 
 def load_result_schema():
