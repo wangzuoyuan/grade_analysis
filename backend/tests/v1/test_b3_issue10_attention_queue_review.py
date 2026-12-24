@@ -393,7 +393,9 @@ def test_per_person_merge_reconciliation_and_manual_vs_system(b3_env):
     assert "due_pending" in multi_row["buckets"]
     assert "new_check" in multi_row["buckets"]
     assert multi_row["last_measures"] in ("每日放学前核对作业本", "每周一次错题面批")
-    assert multi_row["change_window"]["summary"]
+    assert multi_row["change_window"]["from_exam"] == "期中"
+    assert multi_row["change_window"]["to_exam"] == "期末"
+    assert "期中 → 期末" in multi_row["change_window"]["summary"]
     assert multi_row["homework_facts"]["missing_30d"] >= 3
     assert multi_row["feedback_slot"]["subject_type"] == "attention_queue_item"
 

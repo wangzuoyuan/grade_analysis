@@ -361,17 +361,34 @@ def _queue_evidence_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _homeroom_change_window(features: dict) -> dict:
+def _homeroom_change_window(features: dict, summaries: Optional[List[dict]] = None) -> dict:
     trend = ((features.get("indicators") or {}).get("trend")) or {}
     last_change = trend.get("last_change") or {}
     streak = trend.get("streak") or {}
     direction = trend.get("direction_recent")
-    from_exam = last_change.get("from_exam")
-    to_exam = last_change.get("to_exam")
+    from_exam = last_change.get("from") or last_change.get("from_exam")
+    to_exam = last_change.get("to") or last_change.get("to_exam")
+    from_key = last_change.get("from_exam_key")
+    to_key = last_change.get("to_exam_key")
     rank_change = last_change.get("rank_change")
+    by_key = {
+        (e.get("exam_key") or e.get("exam_name")): e
+        for e in (summaries or [])
+    }
+
+    def _label(name: Optional[str], key: Optional[str], need_date: bool) -> Optional[str]:
+        if not name:
+            return None
+        if need_date and key and key in by_key and by_key[key].get("exam_date"):
+            return f"{name}（{by_key[key]['exam_date']}）"
+        return name
+
     parts: List[str] = []
     if from_exam and to_exam:
-        parts.append(f"{from_exam} → {to_exam}")
+        same_name = from_exam == to_exam
+        parts.append(
+            f"{_label(from_exam, from_key, same_name)} → {_label(to_exam, to_key, same_name)}"
+        )
     if rank_change is not None:
         val_int = int(rank_change)
         if val_int < 0:
@@ -388,6 +405,8 @@ def _homeroom_change_window(features: dict) -> dict:
     return {
         "from_exam": from_exam,
         "to_exam": to_exam,
+        "from_exam_key": from_key,
+        "to_exam_key": to_key,
         "direction": direction,
         "rank_change": rank_change,
         "streak_count": streak_count,
@@ -620,7 +639,7 @@ def attention_queue(
             if not (has_risk or has_praise or pid in records_by_person or pid in actions_by_person):
                 continue
             entry = ensure_person(pid, row.get("name"))
-            entry["change_window"] = _homeroom_change_window(effective_features)
+            entry["change_window"] = _homeroom_change_window(effective_features, summaries)
             entry["homework_facts"] = _homework_facts_from_features(
                 effective_features, suppressed
             )
