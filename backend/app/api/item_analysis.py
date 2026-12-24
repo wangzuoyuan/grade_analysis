@@ -58,6 +58,26 @@ class ItemImportConfirmReq(BaseModel):
     token: str
 
 
+def _assert_paper_version_matches_exam(
+    db: Session,
+    pv: WsPaperVersion,
+    event_id: Optional[int],
+    exam_name: str,
+    exam_date: Optional[date],
+) -> None:
+    """复用目标试卷版本必须属于本次所选考试（服务端校验，不信任前端下拉）。
+
+    有考试根事件：两侧都按归并后的根事件比较；旧考试（无事件）：卷版本也须无事件，
+    且考试名称与日期逐一相同。任一不符一律拒绝，避免撤销另一场考试的成绩。
+    """
+    if event_id is not None:
+        if pv.exam_event_id is None or events.canonical_id(db, pv.exam_event_id) != events.canonical_id(db, event_id):
+            raise InvalidScopeParam("要复用的试卷版本不属于当前所选考试，请重新选择复用目标")
+        return
+    if pv.exam_event_id is not None or pv.exam_name != exam_name or pv.exam_date != exam_date:
+        raise InvalidScopeParam("要复用的试卷版本不属于当前所选考试（名称或日期不符），请重新选择复用目标")
+
+
 def _resolve_exam_selector(
     db: Session,
     ctx: Any,
@@ -422,6 +442,7 @@ async def preview_item_import(
             or target_pv.subject != ctx.subject
         ):
             raise ResourceOutOfScope("要复用的试卷版本不存在或不属于当前学科范围")
+        _assert_paper_version_matches_exam(db, target_pv, event_id, exam_name, exam_date)
         target_items = (
             db.query(WsPaperScoringItem)
             .filter(WsPaperScoringItem.paper_version_id == target_pv.id)
@@ -598,6 +619,13 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
             pv = db.get(WsPaperVersion, reuse_pv_id)
             if pv is None or pv.academic_year_id != ctx.academic_year_id or pv.subject != ctx.subject:
                 raise ResourceOutOfScope("要复用的试卷版本不存在或权限不符")
+            _assert_paper_version_matches_exam(
+                db,
+                pv,
+                payload.get("exam_event_id"),
+                payload["exam_name"],
+                date.fromisoformat(payload["exam_date"]) if payload.get("exam_date") else None,
+            )
             existing_items = (
                 db.query(WsPaperScoringItem)
                 .filter(WsPaperScoringItem.paper_version_id == pv.id)

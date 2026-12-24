@@ -662,6 +662,95 @@ def test_reuse_same_class_blocked_when_no_matched_student(client):
     assert _class_state(new_imp_id) == ("confirmed", 1, 2)
 
 
+def test_reuse_rejected_when_paper_version_belongs_to_other_exam(client):
+    """#39 复审 P1（cc8b2fe）：复用目标卷属于另一场考试时，预览与确认都必须拒绝，
+    原考试的导入、答卷与逐题得分逐位不变。覆盖：event 卷 → legacy 考试键、
+    legacy 卷 → 同名异日 legacy 键、确认时缓存被篡改指向别场考试。"""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, c1_id, c2_id = _seed_teaching_exam(db, ay_name="2033-2034")
+    finally:
+        db.close()
+    exam_key = f"event:{ev_id}"
+
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={"exam_key": exam_key, "teaching_class_id": str(c1_id),
+              "academic_year_id": str(ay_id), "paper_variant": "A卷"},
+        files={"file": ("一班小题.xlsx", _make_38_item_xlsx(), "application/octet-stream")},
+    )
+    assert resp.status_code == 200, resp.text
+    c_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": resp.json()["token"]})
+    assert c_resp.status_code == 200, c_resp.text
+    pv_id = c_resp.json()["paper_version_id"]
+    imp1_id = c_resp.json()["class_import_id"]
+    base = _class_state(imp1_id)
+    assert base == ("confirmed", 3, 114)
+
+    real = _make_reuse_xlsx(["16(3)", "17(2)"], student=("0001", "张三"))
+
+    # 1) 审核复现：event 考试的卷 + 另一场 legacy 考试键 → 预览即拒绝
+    other_key = "legacy:另一场考试|2026-01-10"
+    r = _preview_reuse_request(client, c1_id, ay_id, other_key, pv_id, real)
+    assert r.status_code == 422, r.text
+    assert "不属于当前所选考试" in r.json()["detail"]
+    assert _class_state(imp1_id) == base
+
+    # 2) 确认时服务端再核对：合法预览后把缓存里的考试篡改为别场，确认被拒且回滚
+    ok = _preview_reuse_request(client, c1_id, ay_id, exam_key, pv_id, real)
+    assert ok.status_code == 200, ok.text
+    token = ok.json()["token"]
+    db = SessionLocal()
+    try:
+        from app.db.workspace_models import ImportBatch
+        batch = db.query(ImportBatch).filter(ImportBatch.token == token).one()
+        cache_path = json.loads(batch.scope_json)["cache_path"]
+    finally:
+        db.close()
+    with open(cache_path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    payload.update(exam_event_id=None, exam_name="另一场考试", exam_date="2026-01-10")
+    with open(cache_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+    bad = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": token})
+    assert bad.status_code == 422, bad.text
+    assert _class_state(imp1_id) == base
+    db = SessionLocal()
+    try:
+        from app.db.workspace_models import ImportBatch
+        assert db.query(ImportBatch).filter(ImportBatch.token == token).one().status == "pending"
+    finally:
+        db.close()
+
+    # 3) legacy 卷：同名异日 legacy 键复用被拒，同名同日放行
+    d1 = "legacy:旧考试|2026-03-01"
+    lp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={"exam_key": d1, "teaching_class_id": str(c2_id), "academic_year_id": str(ay_id)},
+        files={"file": ("旧.xlsx", _make_reuse_xlsx(["16(3)", "17(2)"]), "application/octet-stream")},
+    )
+    assert lp.status_code == 200, lp.text
+    lc = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": lp.json()["token"]})
+    assert lc.status_code == 200, lc.text
+    legacy_pv = lc.json()["paper_version_id"]
+    legacy_imp = lc.json()["class_import_id"]
+    legacy_base = _class_state(legacy_imp)
+
+    other_day = _preview_reuse_request(client, c2_id, ay_id, "legacy:旧考试|2026-03-02", legacy_pv,
+                                       _make_reuse_xlsx(["16(3)", "17(2)"]))
+    assert other_day.status_code == 422, other_day.text
+    other_name = _preview_reuse_request(client, c2_id, ay_id, "legacy:新考试|2026-03-01", legacy_pv,
+                                        _make_reuse_xlsx(["16(3)", "17(2)"]))
+    assert other_name.status_code == 422, other_name.text
+    as_event = _preview_reuse_request(client, c2_id, ay_id, exam_key, legacy_pv,
+                                      _make_reuse_xlsx(["16(3)", "17(2)"]))
+    assert as_event.status_code == 422, as_event.text
+    assert _class_state(legacy_imp) == legacy_base
+
+    same = _preview_reuse_request(client, c2_id, ay_id, d1, legacy_pv, _make_reuse_xlsx(["16(3)", "17(2)"]))
+    assert same.status_code == 200, same.text
+
+
 def test_duplicate_resolved_identity_rows_held(client):
     """#39 复审 P2：同一学生的两行（一行有学号、一行只有姓名）都会解析到
     同一身份，提交前必须全部暂缓，防止同一人成绩被双重聚合。"""
