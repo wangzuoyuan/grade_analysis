@@ -1004,6 +1004,11 @@ def homeroom_rank_frequency(
     exam_snapshots.sort(key=lambda item: (item[2] is not None, item[2] or "", item[1]))
 
     for exam_key, exam_label, exam_date_str, avail in exam_snapshots:
+        exam_xueji_map = (
+            _xueji_map(db, list(avail.by_person.keys()))
+            if meta["kind"] == "total_rank"
+            else {}
+        )
         for pid, fv in avail.by_person.items():
             if not fv.is_valid:
                 # A1：缺考/非法原始分残留值绝不进频次分箱；记录缺考次数供多场频次展示
@@ -1037,9 +1042,12 @@ def homeroom_rank_frequency(
             distinct_valid_pids.add(pid)
             key = None
             metric_val: Optional[float] = None
+            src_col: Optional[str] = None
             if meta["kind"] == "total_rank":
                 key = _rank_bin(fv.year_rank)
-                metric_val = float(fv.year_rank) if fv.year_rank is not None else None
+                metric_val, src_col = _extract_paired_entry(
+                    fv, "total_rank", exam_xueji_map.get(pid)
+                )
                 if key:
                     rank_keys.add(key)
             elif meta["kind"] == "subject_percentile":
@@ -1049,9 +1057,11 @@ def homeroom_rank_frequency(
                     if fv.grade_percentile is not None
                     else None
                 )
+                src_col = "grade_percentile" if metric_val is not None else None
             elif meta["kind"] == "subject_grade_score":
                 key = defs.grade_score_bin(fv.grade_score)
                 metric_val = float(fv.grade_score) if fv.grade_score is not None else None
+                src_col = "grade_score" if metric_val is not None else None
             if key is None:
                 missing_metric_counts[pid] += 1
                 per_exam_records[pid].append(
@@ -1062,6 +1072,7 @@ def homeroom_rank_frequency(
                         value=metric_val,
                         score=fv.score,
                         bin_key=None,
+                        source_column=src_col,
                         status="missing_metric",
                     )
                 )
@@ -1076,6 +1087,7 @@ def homeroom_rank_frequency(
                     value=metric_val,
                     score=fv.score,
                     bin_key=key,
+                    source_column=src_col,
                     status="valid",
                 )
             )
@@ -1099,7 +1111,7 @@ def homeroom_rank_frequency(
     for person_id in all_person_ids:
         counts = rows.get(person_id, {})
         records = per_exam_records.get(person_id, [])
-        # 首末差严格绑定所选考次的共同起止场次；任一端点缺考/缺指标时留空，不拿中间场次顶替
+        # 首末差严格绑定所选考次的共同起止场次；任一端点缺考/缺指标或总分名次换列时留空
         first_rec = next((r for r in records if r.exam_key == first_exam_key), None) if first_exam_key is not None else None
         last_rec = next((r for r in records if r.exam_key == last_exam_key), None) if last_exam_key is not None else None
         first_val = (
@@ -1112,9 +1124,20 @@ def homeroom_rank_frequency(
             if last_rec is not None and last_rec.status == "valid" and last_rec.value is not None
             else None
         )
+        same_source_col = (
+            first_rec is not None
+            and last_rec is not None
+            and (
+                meta["kind"] != "total_rank"
+                or (
+                    first_rec.source_column is not None
+                    and first_rec.source_column == last_rec.source_column
+                )
+            )
+        )
         first_last_delta = (
             round(last_val - first_val, 4)
-            if first_val is not None and last_val is not None
+            if first_val is not None and last_val is not None and same_source_col
             else None
         )
         row_obj = HomeroomRankFrequencyStudent(

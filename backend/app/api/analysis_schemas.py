@@ -263,6 +263,7 @@ class HomeroomRankFrequencyExamValue(BaseModel):
     value: Optional[float] = None
     score: Optional[float] = None
     bin_key: Optional[str] = None
+    source_column: Optional[str] = None
     status: str = "valid"  # valid | absent | missing_metric | not_in_exam
 
 

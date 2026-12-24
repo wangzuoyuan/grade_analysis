@@ -374,6 +374,7 @@ export function TeachingScores() {
   const studentsTableScrollRef = useRef<HTMLDivElement | null>(null)
   const bandsCardRef = useRef<HTMLDivElement | null>(null)
   const pendingRestoreRef = useRef<{ scrollY?: number; tableScrollTop?: number; focusedPersonId?: string | null } | null>(null)
+  const returnPendingRef = useRef(false)
 
   // 请求序号按资源分离（F11）：考试清单与 stats+students各自比对各自序号，
   // 任一资源重拉绝不使另一资源的合法回包失效（否则切考试后骨架永久加载）
@@ -393,6 +394,10 @@ export function TeachingScores() {
       setScoreBasis('raw')
       pendingRestoreRef.current = null
       return
+    }
+    if (saved.returnPending) {
+      returnPendingRef.current = true
+      saveScoresState('teaching', scopeSig, { ...saved, returnPending: false })
     }
     setBandWidth(saved.bandWidth === 5 || saved.bandWidth === 10 || saved.bandWidth === 20 ? saved.bandWidth : 10)
     setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
@@ -422,18 +427,29 @@ export function TeachingScores() {
         const sorted = sortExamsDesc(r.exams ?? [])
         setExams(sorted)
         if (sorted.length > 0) {
-          const savedExam = loadScoresState('teaching', scopeSig)?.exam ?? null
+          const saved = loadScoresState('teaching', scopeSig)
+          const savedExam = saved?.exam ?? null
+          const isReturn = returnPendingRef.current || Boolean(saved?.returnPending)
+          const matchSaved = savedExam
+            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
+            : undefined
           const matchRequested = requestedExam
             ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === requestedExam || exam.exam_name === requestedExam)
             : undefined
-          const matchSaved = !matchRequested && savedExam
-            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
-            : undefined
-          setSelectedExam(
-            (matchRequested ?? matchSaved)?.exam_key ??
-              (matchRequested ?? matchSaved)?.exam_name ??
-              (sorted[0].exam_key ?? sorted[0].exam_name),
-          )
+          // 返回学生档案时优先恢复保存的考试；否则若 URL 显式指定不同考试，清理旧考试筛选
+          const chosen = isReturn ? (matchSaved ?? matchRequested) : (matchRequested ?? matchSaved)
+          const chosenKey = chosen?.exam_key ?? chosen?.exam_name ?? (sorted[0].exam_key ?? sorted[0].exam_name)
+          setSelectedExam(chosenKey)
+          const savedMatchesChosen =
+            savedExam != null &&
+            matchSaved != null &&
+            (matchSaved.exam_key ?? matchSaved.exam_name) === chosenKey
+          if (!savedMatchesChosen) {
+            setActiveBandFilter(null)
+            setFocusedPersonId(null)
+            pendingRestoreRef.current = null
+          }
+          returnPendingRef.current = false
         }
       })
       .catch((err: unknown) => {
@@ -526,7 +542,7 @@ export function TeachingScores() {
     }
   }, [filteredStudents])
 
-  function persistCurrentState(extra?: { focusedPersonId?: string | null }) {
+  function persistCurrentState(extra?: { focusedPersonId?: string | null; returnPending?: boolean }) {
     saveScoresState('teaching', scopeSig, {
       exam: selectedExam,
       bandWidth,
@@ -535,6 +551,7 @@ export function TeachingScores() {
       focusedPersonId: extra?.focusedPersonId !== undefined ? extra.focusedPersonId : focusedPersonId,
       scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
       tableScrollTop: studentsTableScrollRef.current ? studentsTableScrollRef.current.scrollTop : 0,
+      returnPending: extra?.returnPending ?? false,
     })
   }
 
@@ -580,17 +597,23 @@ export function TeachingScores() {
   }
 
   const teachingPresets = useMemo(() => {
-    if (examGrade === 1 || examGrade == null) {
-      return rangePresetsForKind('subject_percentile').map((p) => ({
+    const activeSubject = stats?.subject ?? scopeSubject
+    const isElectiveGradeSubject =
+      examGrade != null &&
+      examGrade !== 1 &&
+      activeSubject != null &&
+      !['语文', '数学', '英语'].includes(activeSubject)
+    if (isElectiveGradeSubject) {
+      return rangePresetsForKind('subject_grade_score').map((p) => ({
         ...p,
-        kind: 'subject_percentile' as const,
+        kind: 'subject_grade_score' as const,
       }))
     }
-    return rangePresetsForKind('subject_grade_score').map((p) => ({
+    return rangePresetsForKind('subject_percentile').map((p) => ({
       ...p,
-      kind: 'subject_grade_score' as const,
+      kind: 'subject_percentile' as const,
     }))
-  }, [examGrade])
+  }, [examGrade, stats?.subject, scopeSubject])
 
   function exportStudentsCsv() {
     const rowsToExport = filteredStudents ?? students
@@ -976,7 +999,7 @@ export function TeachingScores() {
                         scoreBasis={scoreBasis}
                         onSelectStudent={(pid) => {
                           setFocusedPersonId(pid)
-                          persistCurrentState({ focusedPersonId: pid })
+                          persistCurrentState({ focusedPersonId: pid, returnPending: true })
                         }}
                       />
                     </div>

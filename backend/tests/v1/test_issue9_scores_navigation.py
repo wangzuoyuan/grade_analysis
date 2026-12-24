@@ -605,3 +605,63 @@ def test_homeroom_bands_overlapping_thresholds_deduplicate_cumulative(client, is
             cfg.weak_min = old_val
         db.commit()
         db.close()
+
+
+def test_rank_frequency_suppresses_cross_column_total_rank_delta(client, issue9_seed, v1_seed):
+    """二轮审核 P2 回归：总分名次频次起止场次换列（学籍排名↔年级排名）时置空首末差。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    e1, e2 = "2025频次换列1", "2025频次换列2"
+    # 甲（学籍=1）：首场学籍排名 10，末场缺学籍排名回退年级排名 90 -> 换列，delta 必须为 None
+    # 乙（学籍=1）：两场均用学籍排名 100 -> 80 -> 同列，delta == -20
+    rows = [
+        (s.jia_h_id, e1, date(2025, 12, 3), 380.0, 10, None),
+        (s.jia_h_id, e2, date(2025, 12, 10), 340.0, None, 90),
+        (s.yi_h_id, e1, date(2025, 12, 3), 320.0, 100, None),
+        (s.yi_h_id, e2, date(2025, 12, 10), 330.0, 80, None),
+    ]
+    for pid, ex_name, ex_date, sc, xr, gr in rows:
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=s.ay_id,
+                exam_name=ex_name,
+                exam_date=ex_date,
+                class_ref_id=s.h6_id,
+                identity_id=pid,
+                subject=None,
+                total_type="主三门",
+                score=sc,
+                xueji_rank=xr,
+                grade_rank=gr,
+                source="issue9-round2-test",
+            )
+        )
+    db.commit()
+    db.close()
+
+    r = client.get(
+        f"{API}/homeroom/analysis/rank-frequency",
+        params={
+            "metric": "total:主三门",
+            "exam_names": f"{e1},{e2}",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r.status_code == 200, r.text
+    by_pid = {st["person_id"]: st for st in r.json()["students"]}
+
+    jia = by_pid[s.jia_h_id]
+    assert jia["first_value"] == 10.0
+    assert jia["last_value"] == 90.0
+    assert jia["first_last_delta"] is None
+    assert [ev["source_column"] for ev in jia["exam_values"]] == ["xueji_rank", "grade_rank"]
+
+    yi = by_pid[s.yi_h_id]
+    assert yi["first_value"] == 100.0
+    assert yi["last_value"] == 80.0
+    assert yi["first_last_delta"] == -20.0

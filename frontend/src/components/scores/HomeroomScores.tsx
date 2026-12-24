@@ -686,6 +686,7 @@ export function HomeroomScores() {
   const [focusedPersonId, setFocusedPersonId] = useState<string | null>(null)
   const studentsScrollElRef = useRef<HTMLDivElement | null>(null)
   const pendingRestoreRef = useRef<{ scrollY?: number; tableScrollTop?: number; focusedPersonId?: string | null } | null>(null)
+  const returnPendingRef = useRef(false)
 
   // 考试清单
   const [exams, setExams] = useState<ExamSummary[] | null>(null)
@@ -789,6 +790,7 @@ export function HomeroomScores() {
   useEffect(() => {
     const saved = loadScoresState('homeroom', scopeSig)
     if (saved?.returnPending) {
+      returnPendingRef.current = true
       if (saved.tab && SCORES_TABS.has(saved.tab)) {
         setActiveTab(saved.tab)
         setTabExplicit(true)
@@ -868,18 +870,30 @@ export function HomeroomScores() {
         const sorted = sortExamsDesc(r.exams ?? [])
         setExams(sorted)
         if (sorted.length > 0) {
-          const savedExam = loadScoresState('homeroom', scopeSig)?.exam ?? null
+          const saved = loadScoresState('homeroom', scopeSig)
+          const savedExam = saved?.exam ?? null
+          const isReturn = returnPendingRef.current || Boolean(saved?.returnPending)
+          const matchSaved = savedExam
+            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
+            : undefined
           const matchRequested = requestedExam
             ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === requestedExam || exam.exam_name === requestedExam)
             : undefined
-          const matchSaved = !matchRequested && savedExam
-            ? sorted.find((exam) => (exam.exam_key ?? exam.exam_name) === savedExam || exam.exam_name === savedExam)
-            : undefined
-          setSelectedExam(
-            (matchRequested ?? matchSaved)?.exam_key ??
-              (matchRequested ?? matchSaved)?.exam_name ??
-              (sorted[0].exam_key ?? sorted[0].exam_name),
-          )
+          // 从学生档案返回时优先恢复保存的考试（避免 ?exam=A 链接覆盖用户切到的 B 场）；
+          // 非返回场景若 URL 显式指向与保存不同的考试，清除旧考试的筛选与聚焦行。
+          const chosen = isReturn ? (matchSaved ?? matchRequested) : (matchRequested ?? matchSaved)
+          const chosenKey = chosen?.exam_key ?? chosen?.exam_name ?? (sorted[0].exam_key ?? sorted[0].exam_name)
+          setSelectedExam(chosenKey)
+          const savedMatchesChosen =
+            savedExam != null &&
+            matchSaved != null &&
+            (matchSaved.exam_key ?? matchSaved.exam_name) === chosenKey
+          if (!savedMatchesChosen) {
+            setActiveBandFilter(null)
+            setFocusedPersonId(null)
+            pendingRestoreRef.current = null
+          }
+          returnPendingRef.current = false
           setFrequencyExamNames(sorted.slice(0, 5).map((exam) => exam.exam_key ?? exam.exam_name))
         }
       })
@@ -1224,12 +1238,12 @@ export function HomeroomScores() {
   const frequencyScatterData = useMemo(() => {
     if (!frequency) return []
     return frequency.students
-      .filter((s) => s.first_value != null && s.last_value != null)
+      .filter((s) => s.first_value != null && s.last_value != null && s.first_last_delta != null)
       .map((s) => ({
         name: s.name ?? '（未命名）',
         first: s.first_value as number,
         last: s.last_value as number,
-        delta: s.first_last_delta != null ? s.first_last_delta : 0,
+        delta: s.first_last_delta as number,
       }))
   }, [frequency])
   const studentGroups = useMemo(

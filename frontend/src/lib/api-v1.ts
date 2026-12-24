@@ -894,6 +894,7 @@ export interface HomeroomRankFrequencyExamValue {
   value: number | null
   score: number | null
   bin_key: string | null
+  source_column?: string | null
   status: 'valid' | 'absent' | 'missing_metric' | 'not_in_exam'
 }
 

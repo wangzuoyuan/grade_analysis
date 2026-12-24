@@ -142,6 +142,11 @@ test('作用域切换清理旧筛选且带 ?tab= 深链返回时恢复 returnPen
   assert.match(homeroomSrc, /if \(saved\?\.returnPending\)/)
   assert.match(homeroomSrc, /returnPending: true/)
   assert.match(homeroomSrc, /if \(!saved\) \{\s*setActiveBandFilter\(null\)/)
+  assert.match(homeroomSrc, /if \(!savedMatchesChosen\) \{/)
+  assert.match(teachingSrc, /if \(!savedMatchesChosen\) \{/)
+  assert.match(teachingSrc, /const isElectiveGradeSubject =/)
+  assert.match(teachingSrc, /!\['语文', '数学', '英语'\]\.includes\(activeSubject\)/)
+  assert.match(homeroomSrc, /s\.first_last_delta != null/)
 })
 
 test('旧深链重定向保留非 ws 查询参数（如 ?tab= 与 ?exam=）', () => {
