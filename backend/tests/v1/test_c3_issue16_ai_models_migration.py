@@ -64,7 +64,7 @@ with engine.connect() as c:
 print("0023->head OK")
 '''
 
-SEED_0024 = r'''
+SEED_0025 = r'''
 from sqlalchemy import text
 from app.db.schema import ensure_app_schema, _alembic_config
 from app.db.models import engine
@@ -72,35 +72,48 @@ from alembic import command
 
 ensure_app_schema()
 cfg = _alembic_config()
-command.downgrade(cfg, "0024")
+command.downgrade(cfg, "0025")
 with engine.begin() as c:
-    # 0024 已就位的库：一条 #11 目标线记录（逐列核对升级前后不变）
+    # 现有 0025 库：#11 目标线 + #13 预警反馈/漏报抽查记录（逐列核对升级前后不变）
     c.execute(text("INSERT INTO ws_goal_line(lineage_key,version_no,data_domain,metric,line_value,band_width,direction,source,enabled) VALUES('synthetic-c3',1,'teaching','raw_score',90.0,2,'higher_better','teacher',1)"))
     before_goal = c.execute(text("SELECT id,lineage_key,version_no,data_domain,metric,line_value,band_width,direction,source,enabled FROM ws_goal_line ORDER BY id")).fetchall()
+    c.execute(text("INSERT INTO academic_year(id,name,start_date,end_date) VALUES(1,'合成C3学年','2030-09-01','2031-08-31')"))
+    c.execute(text("INSERT INTO ws_student_identity(id,data_domain,display_name) VALUES(1,'homeroom','合成C3学生')"))
+    c.execute(text("INSERT INTO ws_alert_feedback(id,data_domain,academic_year_id,subject_key,person_id,alert_key,alert_kind,rules_version,feedback,version_no,active) VALUES(1,'homeroom',1,'',1,'k1','score_decline','v1','helpful',1,1)"))
+    before_feedback = c.execute(text("SELECT id,data_domain,academic_year_id,subject_key,person_id,alert_key,alert_kind,rules_version,feedback,version_no,active FROM ws_alert_feedback ORDER BY id")).fetchall()
+    c.execute(text("INSERT INTO ws_missed_alert_sample(id,data_domain,academic_year_id,subject_key,person_id,batch_id,check_status) VALUES(1,'homeroom',1,'',1,'b1','pending')"))
+    before_sample = c.execute(text("SELECT id,data_domain,academic_year_id,subject_key,person_id,batch_id,check_status FROM ws_missed_alert_sample ORDER BY id")).fetchall()
 
-# 0024 -> head：仅追加本单两表
+# 0025 -> head：仅追加本单两表
 command.upgrade(cfg, "head")
 with engine.begin() as c:
     from app.db.schema import ALEMBIC_HEAD
     assert c.execute(text("SELECT COUNT(*) FROM alembic_version")).scalar() == 1
     assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD
-    # #11 记录逐列不变
+    # #11/#13 记录逐列不变（预警数据保留）
     assert c.execute(text("SELECT id,lineage_key,version_no,data_domain,metric,line_value,band_width,direction,source,enabled FROM ws_goal_line ORDER BY id")).fetchall() == before_goal
+    assert c.execute(text("SELECT id,data_domain,academic_year_id,subject_key,person_id,alert_key,alert_kind,rules_version,feedback,version_no,active FROM ws_alert_feedback ORDER BY id")).fetchall() == before_feedback
+    assert c.execute(text("SELECT id,data_domain,academic_year_id,subject_key,person_id,batch_id,check_status FROM ws_missed_alert_sample ORDER BY id")).fetchall() == before_sample
     # 本单两表可用且可写：连接 + 用途绑定（含 FK 约束生效）
     c.execute(text("INSERT INTO ws_ai_model_connection(id,name,provider,base_url,api_key,model,max_tokens,enabled) VALUES(1,'合成连接','anthropic','https://gw.example','sk-synthetic','claude-synthetic',16384,1)"))
     c.execute(text("INSERT INTO ws_ai_purpose_binding(purpose,connection_id) VALUES('chat',1)"))
     assert c.execute(text("SELECT COUNT(*) FROM ws_ai_purpose_binding WHERE purpose='chat' AND connection_id=1")).scalar() == 1
 
-# 回退演练：head -> 0024，本单两表移除、其余数据完整（迁移可恢复；
-# 0024 -> 0026 编号跳跃为有意协调——并行 PR 占用 0025，链路直连合法）
-command.downgrade(cfg, "0024")
+# 回退演练：head -> 0025，本单两表移除、其余数据完整（迁移可恢复）
+command.downgrade(cfg, "0025")
 with engine.connect() as c:
     names = {r[0] for r in c.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
     assert "ws_ai_model_connection" not in names
     assert "ws_ai_purpose_binding" not in names
     assert "ws_goal_line" in names
+    assert "ws_alert_feedback" in names
+    assert "ws_missed_alert_sample" in names
     assert c.execute(text("SELECT COUNT(*) FROM ws_goal_line")).scalar() == 1
-print("0024->head->0024 OK")
+    assert c.execute(text("SELECT COUNT(*) FROM ws_alert_feedback")).scalar() == 1
+    assert c.execute(text("SELECT COUNT(*) FROM ws_missed_alert_sample")).scalar() == 1
+    assert c.execute(text("SELECT COUNT(*) FROM ws_student_identity")).scalar() == 1
+    assert c.execute(text("SELECT COUNT(*) FROM academic_year")).scalar() == 1
+print("0025->head->0025 OK")
 '''
 
 
@@ -108,8 +121,8 @@ def test_upgrade_from_0023_to_head(tmp_path):
     _run(SEED_0023, tmp_path)
 
 
-def test_upgrade_from_0024_and_rollback(tmp_path):
-    _run(SEED_0024, tmp_path)
+def test_upgrade_from_0025_and_rollback(tmp_path):
+    _run(SEED_0025, tmp_path)
 
 
 def test_single_head_matches_constant():

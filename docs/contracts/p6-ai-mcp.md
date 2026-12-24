@@ -228,8 +228,9 @@ HTTP 端点下线（404，主守卫 tests/test_mcp.py，冒烟 tests/v1/test_p6_
   created_at/updated_at）与 `ws_ai_purpose_binding`（purpose 主键
   ('chat'|'paper_parse'|'homework_link'|'report')、connection_id FK）。
   两表均为 MCP 隐藏表（含明文密钥，绝不向 MCP / 导出暴露）。
-  迁移编号说明：0025 已被并行 PR 占用（#38/#39/#43），本单顺延为 0026，
-  down_revision 合入前随 rebase 顺延至实际 main 链头。
+  迁移编号说明：0025 曾被四个并行 PR 重复定义，按审核合并协调保留 #38
+  （B6 预警）的 0025，本单顺延为 0026 并串联 down_revision="0025"——
+  从现有 0025 库升级时 #13 预警数据逐列保留（演练覆盖）。
 - 端点（`backend/app/api/ai_models.py`，全部在登录保护之内）：
   - `GET /api/v1/ai-models` → 连接清单（密钥只回 `api_key_set` + 掩码
     `api_key_masked`）+ 四用途绑定状态 + `env_fallback` 视图；
