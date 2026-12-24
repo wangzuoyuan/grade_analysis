@@ -1,0 +1,24 @@
+{
+  "task_id": "demo-paper-v1",
+  "notes": "虚构样例，仅用于格式测试",
+  "items": [
+    {
+      "item_id": "T1",
+      "source_label": "1",
+      "hint": "1",
+      "has_answer_column": true
+    },
+    {
+      "item_id": "T2",
+      "source_label": "2-1",
+      "hint": "2-1",
+      "has_answer_column": false
+    },
+    {
+      "item_id": "T3",
+      "source_label": "2-2",
+      "hint": "2-2",
+      "has_answer_column": false
+    }
+  ]
+}
