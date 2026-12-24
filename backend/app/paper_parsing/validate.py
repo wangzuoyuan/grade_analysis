@@ -120,8 +120,8 @@ def validate_parsing_result(task, payload) -> PaperParseReport:
     rows = _index_result_items(payload)
     if rows is not None:
         issues.extend(_check_task_mapping(task, payload, rows))
-        total = _collect_points(payload, rows, issues)
-        issues, verifiable, verified = _check_total(payload, rows, issues, total)
+        total, covered = _collect_points(payload, rows, issues)
+        issues, verifiable, verified = _check_total(payload, rows, issues, total, covered)
     else:
         verifiable, verified = False, None
 
@@ -185,7 +185,8 @@ def _check_task_mapping(task, payload, rows):
 
 
 def _task_source_label(task, item_id):
-    for item in task.get("items", []) if isinstance(task, dict) else []:
+    items = task.get("items") if isinstance(task, dict) else None
+    for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and item.get("item_id") == item_id:
             label = item.get("source_label")
             return label if isinstance(label, str) else None
@@ -193,17 +194,22 @@ def _task_source_label(task, item_id):
 
 
 def _collect_points(payload, rows, issues):
-    """分组检查：未知子项、重叠组、组分值冲突；返回分项及分组合计。"""
+    """分组检查：未知子项、重叠组、组分值冲突；返回 (合计, 已分组计分项)。
+
+    item_ids 中非字符串元素已在 Schema 层报错，这里剔除后再参与集合运算，
+    确保非法输入也能返回带路径的校验报告而不抛异常。
+    """
     total = Decimal(0)
     covered = set()
     groups = payload.get("groups") if isinstance(payload, dict) else None
     if not isinstance(groups, list):
-        return total
+        return total, covered
     for gi, group in enumerate(groups):
         path = f"groups[{gi}]"
         if not isinstance(group, dict):
             continue  # 结构问题已由 Schema 层报告
-        keys = set(group.get("item_ids") or [])
+        ids = group.get("item_ids")
+        keys = {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
         if not keys:
             continue
         unknown = keys - rows.keys()
@@ -247,14 +253,14 @@ def _collect_points(payload, rows, issues):
         value = rows[item_id].get("max_points")
         if _is_number(value):
             total += _as_decimal(value)
-    return total
+    return total, covered
 
 
 def _is_regular(item) -> bool:
     return item.get("scoring_mode") == "regular" and item.get("match") == "matched"
 
 
-def _check_total(payload, rows, issues, total):
+def _check_total(payload, rows, issues, total, covered):
     """全卷总分核对：只在口径完整时执行，不硬凑、不倒推。"""
     if not rows:
         return issues, False, None
@@ -269,10 +275,7 @@ def _check_total(payload, rows, issues, total):
             value = item.get("max_points")
             if _is_number(value):
                 continue
-            if not any(
-                item_id in set(g.get("item_ids") or [])
-                for g in (payload.get("groups") or []) if isinstance(g, dict)
-            ):
+            if item_id not in covered:
                 incomplete_reason = "存在组外计分项满分未知"
                 break
     paper_max = payload.get("paper_max") if isinstance(payload, dict) else None
@@ -304,12 +307,18 @@ def _build_summary(payload, rows, ok, verifiable, verified):
         lines.append(f"结构核对{'通过' if ok else '未通过'}，共 {len(rows)} 项，{unknown_points} 项满分未知。所有候选均需教师确认。")
         for item in rows.values():
             if item.get("status") == "review":
-                joined = " / ".join(item.get("issues") or [])
+                item_issues = item.get("issues")
+                joined = " / ".join(
+                    x for x in item_issues if isinstance(x, str)
+                ) if isinstance(item_issues, list) else ""
                 if joined:
                     lines.append(f"{item.get('item_id')} {item.get('source_label')} {joined}")
         warnings = payload.get("warnings") if isinstance(payload, dict) else None
         unmatched_q = payload.get("unmatched_questions") if isinstance(payload, dict) else None
-        for note in (warnings or []) + (unmatched_q or []):
+        for note in warnings if isinstance(warnings, list) else []:
+            if isinstance(note, str):
+                lines.append(f"请核对 {note}")
+        for note in unmatched_q if isinstance(unmatched_q, list) else []:
             if isinstance(note, str):
                 lines.append(f"请核对 {note}")
     return "\n".join(lines)

@@ -258,6 +258,47 @@ def test_reject_forced_confirmed(sample_task, sample_result):
     assert "schema_invalid" in _codes(report)
 
 
+def test_malformed_payloads_return_report_not_exception(sample_task, sample_result):
+    """Schema 已收集结构错误；语义层与摘要生成不得对垃圾输入抛未捕获异常。
+
+    覆盖审核复现的 groups=[{"item_ids": [{}]}]（unhashable type）及同类
+    非法形态；所有输入都必须返回带路径的问题列表。
+    """
+    def malformed():
+        payload = copy.deepcopy(sample_result)
+        payload["groups"] = [{"item_ids": [{}]}]  # 元素非字符串（审核复现）
+        yield payload
+        payload = copy.deepcopy(sample_result)
+        payload["groups"][0]["item_ids"] = "T2T3"  # 字符串而非列表
+        yield payload
+        payload = copy.deepcopy(sample_result)
+        payload["items"][0]["issues"] = [1, {}]  # 摘要拼接遇非字符串元素
+        yield payload
+        payload = copy.deepcopy(sample_result)
+        payload["warnings"] = "不是列表"  # 顶层集合字段类型错误
+        payload["unmatched_questions"] = {"a": 1}
+        yield payload
+        payload = copy.deepcopy(sample_result)
+        payload["items"] = "不是列表"  # 结果 items 非列表
+        yield payload
+        yield [1, 2]  # 结果整体非对象
+        yield None
+
+    for payload in malformed():
+        report = _validate(sample_task, payload)
+        assert not report.ok
+        assert report.issues, "非法输入必须返回带路径的问题"
+        assert all(issue.path for issue in report.issues)
+        assert "schema_invalid" in _codes(report)
+
+    # 任务侧垃圾输入同样不得抛异常
+    task = copy.deepcopy(sample_task)
+    task["items"] = 5
+    report = _validate(task, copy.deepcopy(sample_result))
+    assert "task_invalid" in _codes(report)
+    assert "item_extra" in _codes(report)
+
+
 # ------------------------------------------------- 不硬凑全卷
 
 
@@ -464,3 +505,50 @@ def test_offline_check_script(sample_task, sample_result, tmp_path):
     failed = run(TASK_SAMPLE_PATH, broken_path)
     assert failed.returncode != 0
     assert "total_mismatch" in failed.stdout
+
+
+def test_wheel_packages_schema(tmp_path):
+    """安装包必须随包分发 Schema：脱离源码目录解包导入并校验样例。
+
+    pip wheel → 解包 → 摘除 editable 安装的 finder 后仅从解包目录导入，
+    断言 schema 模块确来自解包目录且 load_result_schema / 样例全量校验通过。
+    """
+    import zipfile
+    backend_root = REPO_ROOT / "backend"
+    dist = tmp_path / "dist"
+    build = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
+         "--wheel-dir", str(dist), str(backend_root)],
+        capture_output=True, text=True,
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    wheel_path = next(dist.glob("*.whl"))
+    unpacked = tmp_path / "unpacked"
+    with zipfile.ZipFile(wheel_path) as zf:
+        assert "app/paper_parsing/result.schema.json" in zf.namelist()
+        zf.extractall(unpacked)
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "target = sys.argv[1]\n"
+        # 摘除 PEP660 editable 安装的 finder，确保 app 只从解包目录解析
+        "sys.meta_path[:] = [f for f in sys.meta_path\n"
+        "                   if 'editable' not in type(f).__name__.lower()]\n"
+        "sys.path.insert(0, target)\n"
+        "from app.paper_parsing import schema as pp\n"
+        "assert pp.__file__.startswith(target), pp.__file__\n"
+        "assert pp.load_result_schema()['type'] == 'object'\n"
+        "from app.paper_parsing import load_json_file, validate_parsing_result\n"
+        "task, _ = load_json_file(sys.argv[2])\n"
+        "result, _ = load_json_file(sys.argv[3])\n"
+        "report = validate_parsing_result(task, result)\n"
+        "assert report.ok, report.issues\n"
+        "print('wheel-import ok')\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run(
+        [sys.executable, str(probe), str(unpacked), str(TASK_SAMPLE_PATH), str(RESULT_SAMPLE_PATH)],
+        capture_output=True, text=True,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "wheel-import ok" in run.stdout

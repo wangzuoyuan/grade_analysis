@@ -28,6 +28,11 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+# 试卷解析契约 v1 的 Schema 随包分发（backend/app/paper_parsing/result.schema.json），
+# 否则从安装包导入 app.paper_parsing 时 load_result_schema 报 FileNotFoundError。
+[tool.setuptools.package-data]
+"app.paper_parsing" = ["result.schema.json"]
+
 [tool.uvicorn]
 app = "app.main:app"
 host = "0.0.0.0"
