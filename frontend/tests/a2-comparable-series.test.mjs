@@ -217,7 +217,6 @@ test('按范围显式记忆指标 + 目标线同口径校验（供 #8/#11 复用
 test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-series，禁止混连和混算', () => {
   const dashboard = readFileSync(new URL('../src/components/dashboard/WorkspaceDataDashboard.tsx', import.meta.url), 'utf8')
   const teachingArchive = readFileSync(new URL('../src/app/student/[id]/page.tsx', import.meta.url), 'utf8')
-  const teachingReport = readFileSync(new URL('../src/app/student/[id]/report/page.tsx', import.meta.url), 'utf8')
   const homeroomProfile = readFileSync(new URL('../src/components/students/HomeroomProfileView.tsx', import.meta.url), 'utf8')
 
   // WorkspaceDataDashboard 不再混连 totals[0] 与 average(subjects)，且班主任名次卡不冒充全校分母
@@ -239,18 +238,6 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.match(teachingArchive, /formatRankProvenance/)
   assert.match(teachingArchive, /缺指标 \/ 换口径断线说明/)
   assert.doesNotMatch(teachingArchive, /safeNum\(point\.grade_score\) \?\? safeNum\(point\.score\)/, '不得再混用等级分与原始分')
-
-  // 教学打印页：与档案页同源复用 buildTeachingStudentReportSummary，保留 population_key 与 population_label 且绝不裸比名次
-  assert.match(teachingReport, /buildTeachingStudentReportSummary/)
-  assert.match(teachingReport, /population_key/)
-  assert.match(teachingReport, /populationKey:/)
-  assert.match(teachingReport, /population_label/)
-  assert.doesNotMatch(teachingReport, /latest\.grade_score \?\? latest\.score/, '打印页不得混用等级分与原始分')
-  assert.doesNotMatch(
-    teachingReport,
-    /compareComparableValues\(\s*\{\s*value:\s*firstRanked\.rank\s*\}/,
-    '打印页不得绕过 comparableKey 直接比较首末名次',
-  )
 
   // 班主任档案：复用共享比较函数、稳定 exam_key 与图B 名次列切换断线
   assert.match(homeroomProfile, /from '@\/lib\/comparable-series'/)

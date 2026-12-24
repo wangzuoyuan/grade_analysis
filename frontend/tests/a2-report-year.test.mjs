@@ -98,34 +98,19 @@ test('getStudentReport 传 termId 时请求 URL 含 academic_year_id 与 term_id
 test('HomeroomProfileView 把 scopeQ.academic_year_id 与 scopeQ.term_id 传给 getStudentReport（同页口径一致）', () => {
   assert.match(
     profileView,
-    /getStudentReport\(Number\(selectedPersonId\), scopeQ\.academic_year_id, scopeQ\.term_id\)/,
+    /getStudentReport\(Number\(selectedPersonId\), scopeQ\.academic_year_id, scopeQ\.term_id, scopeQ\.class_id\)/,
     '档案请求须复用名册/诊断卡的同一学年与学期来源',
   )
   assert.match(
     profileView,
-    /\[selectedPersonId, generation, scopeQ\.academic_year_id, scopeQ\.term_id\]/,
+    /\[mode, selectedPersonId, reportKey, retryReport, scopeQ\.academic_year_id, scopeQ\.term_id, scopeQ\.class_id\]/,
     '学年或学期变化须触发档案重拉（迟到响应仍由 reportReqRef 作废）',
   )
 })
 
-test('A2 补漏（Codex 复审 #1）：打印页档案写入（createNote/deleteNote）同样透传学年', () => {
-  const printPage = readFileSync(
-    new URL('../src/app/homeroom/students/[id]/report/page.tsx', import.meta.url),
-    'utf8',
-  )
-  assert.match(
-    printPage,
-    /createNote\('homeroom', personId, \{[\s\S]*?\}, \{ academic_year_id: academicYearId \}\)/,
-    'createNote 必须带 academic_year_id（历史学年学生档案可读也须可写）',
-  )
-  assert.match(
-    printPage,
-    /deleteNote\('homeroom', noteId, \{ academic_year_id: academicYearId \}\)/,
-    'deleteNote 必须带 academic_year_id',
-  )
-  assert.match(
-    printPage,
-    /listStudentNotes\('homeroom', personId, \{ academic_year_id: academicYearId \}\)/,
-    'listStudentNotes（页面级全量档案）保持学年透传',
-  )
+test('教师记录的读写复用当前学生档案作用域', () => {
+  const notes = readFileSync(new URL('../src/components/StudentNotes.tsx', import.meta.url), 'utf8')
+  assert.match(profileView, /<StudentNotes\s+mode="homeroom"\s+personId=\{Number\(selectedPersonId\)\}\s+scopeQ=\{scopeQ\}/)
+  assert.match(notes, /createNote\([\s\S]*?scopeQ,\s*\)/)
+  assert.match(notes, /deleteNote\(mode, note\.id, scopeQ\)/)
 })

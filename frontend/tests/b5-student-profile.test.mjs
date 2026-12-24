@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import ts from 'typescript'
+
+const read = (path) => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+const compile = (source) => ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const asModule = (source) => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')
+const followUp = asModule(compile(read('lib/follow-up-sync.ts')))
+const { profileScope, studentProfileHref, studentReportHref } = await import(asModule(
+  compile(read('lib/student-profile.ts')).replace("'@/lib/follow-up-sync'", JSON.stringify(followUp)),
+))
+const { fetchParentStudentReport, fetchTeacherStudentReport, fetchStudentProfileAttention } = await import(
+  asModule(compile(read('lib/api-v1.ts'))),
+)
+
+test('B5 深链和返回链接保留显式学年、学期、班级和任课域', () => {
+  const saved = { academic_year_id: 1, term_id: 2, teaching_class_id: 5, class_id: 6 }
+  assert.deepEqual(profileScope('teaching', saved, new URLSearchParams('academic_year_id=9')), {
+    academic_year_id: 9, term_id: undefined, teaching_class_id: undefined,
+  })
+  const query = new URLSearchParams('academic_year_id=9&term_id=7&class_id=3')
+  const scope = profileScope('homeroom', saved, query)
+  assert.deepEqual(scope, { academic_year_id: 9, term_id: 7, class_id: 3 })
+  assert.equal(studentProfileHref('homeroom', 23, scope), '/homeroom/students/23?academic_year_id=9&term_id=7&class_id=3')
+  assert.equal(studentReportHref('homeroom', 23, scope, 'teacher', 'event:12'),
+    '/homeroom/students/23/report?academic_year_id=9&term_id=7&class_id=3&audience=teacher&exam_name=event%3A12')
+  assert.equal(studentReportHref('teaching', 23, { teaching_class_id: 4 }, 'parent', 'privileged'),
+    '/student/23/report?teaching_class_id=4&ws=teaching')
+})
+
+test('B5 家长预览、教师报告与单人关注依据分别请求各自端点并禁止缓存', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  const signal = new AbortController().signal
+  globalThis.fetch = async (url, { cache, signal }) => {
+    calls.push({ url, cache, signal })
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const scope = { academic_year_id: 3, term_id: 2, teaching_class_id: 1 }
+    await fetchParentStudentReport('teaching', 12, scope, signal)
+    await fetchTeacherStudentReport('teaching', 12, scope, 'event:2', signal)
+    await fetchStudentProfileAttention('teaching', 12, scope, signal, 'event:2')
+    assert.deepEqual(calls.map(({ url }) => url), [
+      '/api/v1/teaching/diagnosis/parent-report?academic_year_id=3&term_id=2&teaching_class_id=1&person_id=12',
+      '/api/v1/teaching/diagnosis/report?academic_year_id=3&term_id=2&teaching_class_id=1&person_id=12&exam_name=event%3A2',
+      '/api/v1/teaching/diagnosis/profile-attention?academic_year_id=3&term_id=2&teaching_class_id=1&person_id=12&exam_key=event%3A2',
+    ])
+    for (const call of calls) {
+      assert.equal(call.cache, 'no-store')
+      assert.equal(call.signal, signal)
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('B5 投屏只有分数表而无教师详情，两个档案保留 B1 考试选择', () => {
+  const overview = read('components/students/StudentProfileOverview.tsx')
+  const presentation = overview.slice(overview.indexOf('export function ProfilePresentation'))
+  assert.match(presentation, /showModal\(\)/)
+  assert.match(presentation, /onCancel=\{\(event\) => event\.preventDefault\(\)/)
+  assert.match(presentation, /exam\.subjects\[subject\]\?\.score/)
+  assert.doesNotMatch(presentation, /exam\.(exam_label|exam_name|exam_date)|rank|percentile|ProfileAttention|StudentNotes/)
+  for (const page of ['app/student/[id]/page.tsx', 'components/students/HomeroomProfileView.tsx']) {
+    const src = read(page)
+    assert.match(src, /if \(presenting\) \{\s*return <ProfilePresentation/)
+    assert.match(src, /<MultiExamComparisonView/)
+    assert.match(src, /<ProfileAttention/)
+    assert.match(src, /<ProfileSection section="记录"/)
+  }
+})

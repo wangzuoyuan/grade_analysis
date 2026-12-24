@@ -1,42 +1,18 @@
 'use client'
 
-/**
- * P2-C3 诊断版学生报告（契约 docs/diagnosis-roadmap/p2-contracts.md §4）。
- *
- * 数据源 = GET /api/v1/{域}/diagnosis/report（B1 features + B2 classify_student
- * 同源生成，本组件绝不复算任何指标/类型/建议，只做契约 JSON 的展示）。
- * 响应自带三层分节标注（fact=事实 / rule_judgment=规则判断 / suggestion=建议，
- * layer_legend 图例），本页逐节渲染 layer 徽标，不自行推断层级。
- *
- * 建议编辑纪律（契约 §4）：教师编辑仅在前端本地（edit_scope=frontend_local_only，
- * 不入库）——编辑只写本组件 state，无任何 POST/PATCH 调用；打印输出跟随
- * 当前显示文本。建议措辞「值得关注：」由后端生成；免责说明（不构成因果
- * 结论或提分保证）由响应 disclaimer 提供，原样展示。
- *
- * 打印友好：沿用事实版报告页样式基线（max-w-3xl 白底、操作区 print:hidden、
- * 页脚 print:fixed print:bottom-2）+ 全局 @media print 基线（侧栏/顶栏/按钮
- * 隐藏）。缺失值显示「—」不转 0（缺失纪律）。
- *
- * 双工作台：mode 由路由页固定（/homeroom/students/[id]/diagnosis-report →
- * homeroom；/student/[id]/diagnosis-report → teaching），范围与 P1 一致
- * （班主任=本班全科+总分；教学=仅任教学科），越界 404 如实显示错误态。
- * 事实版报告页（同目录 report/page.tsx）保留不动，本页为其诊断版并列入口。
- */
-
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import {
   Activity,
-  ChevronLeft,
   Info,
   Pencil,
-  Printer,
   RotateCcw,
   Scale,
   Stethoscope,
 } from 'lucide-react'
 
-import type { WorkspaceMode } from '@/lib/api-v1'
+import { fetchTeacherStudentReport, type NoteScopeQuery, type WorkspaceMode } from '@/lib/api-v1'
+import { buildExamDetailHref } from '@/lib/multi-exam-comparison'
 import { diagnosisMissingReasonLabel } from '@/lib/diagnosis-labels'
 import {
   diagnosisFactLabel,
@@ -45,7 +21,6 @@ import {
   diagnosisThresholdRows,
   type DiagnosisFact,
 } from '@/lib/diagnosis-facts'
-import { useWorkspace } from '@/lib/workspace'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -76,6 +51,18 @@ export interface DiagnosisReportData {
   as_of: string
   exam_name: string | null
   exam_name_source: string
+  evidence: {
+    scope: { academic_year_id: number; term_id: number | null; subject: string | null }
+    exams: Array<{
+      exam_key: string
+      exam_name: string
+      exam_date: string | null
+      valid_rows: number
+      total_rows: number
+      rows: Array<{ label: string; kind: 'subject' | 'total_type'; score: number | null; grade_score: number | null; source: string }>
+    }>
+    check_questions: string[]
+  }
   layer_legend: Record<string, string>
   learning_state: {
     layer: string
@@ -219,121 +206,34 @@ function SectionHeading({
   )
 }
 
-/* ------------------------------------------------------------------ */
-/* 同源取数                                                            */
-/* ------------------------------------------------------------------ */
-
-export async function fetchDiagnosisReport(
-  mode: WorkspaceMode,
-  personId: number,
-  academicYearId?: number,
-): Promise<DiagnosisReportData> {
-  const params = new URLSearchParams()
-  params.set('person_id', String(personId))
-  if (typeof academicYearId === 'number') params.set('academic_year_id', String(academicYearId))
-  const res = await fetch(`/api/v1/${mode}/diagnosis/report?${params.toString()}`, {
-    headers: { Accept: 'application/json' },
-  })
-  const body = (await res.json().catch(() => null)) as Record<string, unknown> | null
-  if (!res.ok) {
-    throw new Error(
-      typeof body?.detail === 'string' ? body.detail : `诊断报告请求失败（HTTP ${res.status}）`,
-    )
-  }
-  return body as unknown as DiagnosisReportData
-}
-
-/* ------------------------------------------------------------------ */
-/* 报告视图                                                            */
-/* ------------------------------------------------------------------ */
-
-export function DiagnosisReportView({
-  mode,
-  personId,
-}: {
+export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
   mode: WorkspaceMode
-  personId: number | null
+  personId: number
+  scope: NoteScopeQuery
+  examKey: string | null
+  print: ReactNode
 }) {
-  const { filter, generation } = useWorkspace()
-  const academicYearId = typeof filter.academic_year_id === 'number' ? filter.academic_year_id : undefined
-
   const [report, setReport] = useState<DiagnosisReportData | null>(null)
-  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
-  // 建议本地编辑：drafts[itemId] = 教师改后的文本；绝不回传后端（不入库）
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [editing, setEditing] = useState(false)
-  const reqRef = useRef(0)
 
   useEffect(() => {
-    if (personId == null) {
-      setLoading(false)
-      setError('学生编号无效')
-      return
-    }
-    const req = ++reqRef.current
-    setLoading(true)
+    const controller = new AbortController()
     setError(null)
     setReport(null)
     setDrafts({})
     setEditing(false)
-    fetchDiagnosisReport(mode, personId, academicYearId)
-      .then((data) => {
-        if (req !== reqRef.current) return
-        setReport(data)
-        setLoading(false)
-      })
-      .catch((err: unknown) => {
-        if (req !== reqRef.current) return
-        setError(apiErrorMessage(err))
-        setLoading(false)
-      })
-    return () => {
-      reqRef.current += 1
-    }
-  }, [mode, personId, academicYearId, generation, nonce])
+    fetchTeacherStudentReport<DiagnosisReportData>(mode, personId, scope, examKey, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setReport(data) })
+      .catch((err: unknown) => { if (!controller.signal.aborted) setError(apiErrorMessage(err)) })
+    return () => controller.abort()
+  }, [mode, personId, scope, examKey, nonce])
 
-  const backHref = mode === 'homeroom' ? '/homeroom/students' : personId != null ? `/student/${personId}` : '/student'
-  const backLabel = mode === 'homeroom' ? '返回学生管理' : '返回学生页'
-
-  const factReportHref =
-    mode === 'homeroom'
-      ? personId != null
-        ? `/homeroom/students/${personId}/report`
-        : '/homeroom/students'
-      : personId != null
-        ? `/student/${personId}/report`
-        : '/student'
-
-  const actionBar = (
-    <div className="flex items-center justify-between print:hidden">
-      <Link
-        href={backHref}
-        className="inline-flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900"
-      >
-        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-        {backLabel}
-      </Link>
-      <div className="flex items-center gap-2">
-        <Link
-          href={factReportHref}
-          className="inline-flex items-center rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-        >
-          查看事实版报告
-        </Link>
-        <Button size="sm" onClick={() => window.print()}>
-          <Printer className="h-4 w-4" aria-hidden="true" />
-          打印 / 存为 PDF
-        </Button>
-      </div>
-    </div>
-  )
-
-  if (loading) {
+  if (!error && !report) {
     return (
       <div className="mx-auto max-w-3xl space-y-4 bg-white p-6 text-slate-900 print:p-0">
-        {actionBar}
         <div className="space-y-3 py-4">
           <Skeleton className="h-10 w-1/2" />
           <Skeleton className="h-32 w-full" />
@@ -347,7 +247,6 @@ export function DiagnosisReportView({
   if (error || !report) {
     return (
       <div className="mx-auto max-w-3xl space-y-4 bg-white p-6 text-slate-900 print:p-0">
-        {actionBar}
         <Card>
           <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center">
             <p className="text-sm text-slate-600">{error ?? '加载失败，请稍后重试。'}</p>
@@ -376,28 +275,75 @@ export function DiagnosisReportView({
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 bg-white p-6 text-slate-900 print:p-0">
-      {actionBar}
-
       {/* 抬头 */}
       <div className="border-b border-slate-300 pb-3">
-        <h1 className="text-xl font-bold">诊断版学生报告</h1>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-xl font-bold">教师报告</h1>
+          {print}
+        </div>
         <p className="mt-1 text-sm text-slate-600">
           {report.name ?? '（未命名）'}
-          <span className="ml-2 text-slate-400">
+          <span className="ml-2 text-slate-600">
             {mode === 'homeroom' ? '班主任工作台（本班全科+总分）' : '教学工作台（仅任教学科）'}
           </span>
-          <span className="ml-3 text-slate-400">数据截至 {report.as_of}</span>
+          <span className="ml-3 text-slate-600">数据截至 {report.as_of}</span>
         </p>
-        <p className="mt-1 text-xs text-slate-500">
+        <p className="mt-1 text-xs text-slate-600">
           各科表现锚定考试：{sp.exam_name ?? DASH}
           {sp.exam_name != null
             ? report.exam_name_source === 'explicit'
               ? '（指定）'
               : '（最近一场）'
             : ''}
-          ；学习状态与作业行为为学年窗口口径 · 与学生页诊断卡、AI 助手同一数据源
+          · 学习状态沿用当前考试范围 · 作业行为按自然日回看
         </p>
       </div>
+
+      <section aria-labelledby="report-evidence-title" className="space-y-2">
+        <h2 id="report-evidence-title" className="text-base font-semibold">考次与核查证据</h2>
+        <p className="text-sm text-slate-700">
+          {mode === 'homeroom' ? '本班全科及总分' : `任教学科 · ${report.evidence.scope.subject ?? '当前配置'}`}
+          {' · '}{report.evidence.scope.term_id != null ? '所选学期' : '所选学年'}
+          {' · '}共 {report.evidence.exams.length} 场可读考试
+        </p>
+        {report.evidence.exams.length === 0 ? <p className="text-sm text-slate-700">暂无可核查的考试记录</p> : (
+          <div className="overflow-x-auto rounded focus-visible:outline" role="region" aria-label="考试来源与成绩表" tabIndex={0}>
+            <table className="w-full text-left text-sm">
+              <thead><tr className="border-b text-slate-700">
+                <th scope="col" className="p-2">考次 / 有效记录</th>
+                <th scope="col" className="p-2">学科或总分</th>
+                <th scope="col" className="p-2">原始分</th>
+                <th scope="col" className="p-2">等级分</th>
+                <th scope="col" className="p-2">来源</th>
+              </tr></thead>
+              {report.evidence.exams.map((exam) => (
+                <tbody key={exam.exam_key} className="border-b">
+                  {exam.rows.map((row, index) => (
+                    <tr key={`${row.kind}:${row.label}`}>
+                      {index === 0 && (
+                        <th scope="rowgroup" rowSpan={exam.rows.length} className="p-2 align-top font-medium">
+                          <Link className="text-brand-700 underline"
+                            href={buildExamDetailHref(mode, exam.exam_key, { academicYearId: scope.academic_year_id })}>{exam.exam_name}</Link>
+                          <div className="mt-1 text-xs text-slate-700">
+                            {exam.exam_date ?? '日期未知'} · {exam.valid_rows}/{exam.total_rows} 条有效
+                          </div>
+                        </th>
+                      )}
+                      <th scope="row" className="p-2 font-medium">{row.label}</th>
+                      <td className="p-2 tabular-nums">{formatScore(row.score)}</td>
+                      <td className="p-2 tabular-nums">{formatScore(row.grade_score)}</td>
+                      <td className="break-all p-2 text-xs text-slate-700">{row.source}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              ))}
+            </table>
+          </div>
+        )}
+        <ul className="list-disc space-y-1 pl-5 text-sm text-slate-700" aria-label="核查问题">
+          {report.evidence.check_questions.map((question) => <li key={question}>{question}</li>)}
+        </ul>
+      </section>
 
       {/* 三层图例（事实/规则判断/建议的标注说明，随报告打印）。
           2026-11-09（遗留③拍板落地）：仅班主任域渲染——教学域无总分口径，
@@ -420,7 +366,7 @@ export function DiagnosisReportView({
       {/* 一、学习状态（规则判断层） */}
       <section>
         <SectionHeading index="一" title="学习状态" layer={ls.layer} />
-        <p className="mb-2 text-xs text-slate-400">{ls.summary_source}</p>
+        <p className="mb-2 text-xs text-slate-600">{ls.summary_source}</p>
         <div className="mb-2 flex flex-wrap items-center gap-2">
           {insufficient ? <Badge variant="secondary">数据不足，不强行归类</Badge> : null}
           {notComputable ? <Badge variant="secondary">类型不可计算（教学域无总分口径）</Badge> : null}
@@ -449,7 +395,7 @@ export function DiagnosisReportView({
             ))}
           </ul>
         ) : (
-          <p className="mb-3 text-xs text-slate-400">
+          <p className="mb-3 text-xs text-slate-600">
             {insufficient
               ? '有效考试不足 2 场（或关键指标缺失），不做趋势判定。'
               : '暂无可引用的判定事实。'}
@@ -514,7 +460,7 @@ export function DiagnosisReportView({
         <div className="mt-3 rounded-lg border border-slate-100 px-3 py-2.5 text-xs leading-5 text-slate-500">
           <p>
             <span className="font-medium text-slate-600">规则版本</span> {rulesVersion || DASH}
-            <span className="ml-2 text-slate-400">口径版本 {report.calc_version}</span>
+            <span className="ml-2 text-slate-600">口径版本 {report.calc_version}</span>
           </p>
           {thresholdRows.length > 0 ? (
             <p>{thresholdRows.map((row) => `${row.label} ${row.value}`).join('；')}</p>
@@ -531,7 +477,7 @@ export function DiagnosisReportView({
       <section>
         <SectionHeading index="二" title="各科表现" layer={sp.layer} />
         {sp.subjects.length === 0 ? (
-          <p className="text-sm text-slate-400">暂无学科成绩记录</p>
+          <p className="text-sm text-slate-600">暂无学科成绩记录</p>
         ) : (
           <table className="w-full border-collapse text-sm">
             <thead>
@@ -552,7 +498,7 @@ export function DiagnosisReportView({
             </tbody>
           </table>
         )}
-        <p className="mt-1 text-[10px] text-slate-400">
+        <p className="mt-1 text-[10px] text-slate-600">
           百分位=年级相对位置（数值越小名次越靠前）；缺考显示「—」不转 0、不计入分母。
         </p>
         <div className="mt-2 rounded-lg border border-slate-100 px-3 py-2.5">
@@ -578,12 +524,12 @@ export function DiagnosisReportView({
                 '无'
               )
             ) : (
-              <span className="text-slate-400">
+              <span className="text-slate-600">
                 偏科不可计算（{diagnosisMissingReasonLabel(sp.imbalance.missing_reason) ?? '数据不足'}）
               </span>
             )}
           </div>
-          <p className="mt-1 text-[10px] text-slate-400">
+          <p className="mt-1 text-[10px] text-slate-600">
             偏科口径：单科百分位 − 总体百分位（正值=该科更弱，单位=百分点）。
           </p>
         </div>
@@ -622,7 +568,7 @@ export function DiagnosisReportView({
               .join('；')}
           </p>
         ) : null}
-        <p className="mt-1 text-[10px] text-slate-400">{bh.window_note}</p>
+        <p className="mt-1 text-[10px] text-slate-600">{bh.window_note}</p>
       </section>
 
       {/* 四、教师观察摘录（事实层；域内可见范围） */}
@@ -635,19 +581,19 @@ export function DiagnosisReportView({
             <ul className="space-y-1.5 text-sm">
               {obs.items.map((n) => (
                 <li key={n.id} className="text-slate-700">
-                  <span className="text-slate-400">{n.date}</span>{' '}
+                  <span className="text-slate-600">{n.date}</span>{' '}
                   <span className="font-medium">[{n.category}]</span> {n.content}
                 </li>
               ))}
             </ul>
             {obs.truncated ? (
-              <p className="mt-1.5 text-xs text-slate-400">
+              <p className="mt-1.5 text-xs text-slate-600">
                 共 {obs.total} 条{obs.categories.join('/')}记录，仅显示最近 {obs.limit} 条。
               </p>
             ) : null}
           </>
         )}
-        <p className="mt-1 text-[10px] text-slate-400">
+        <p className="mt-1 text-[10px] text-slate-600">
           仅含「{obs.categories.join('」「')}」类档案（
           {obs.visible_domain === 'homeroom' ? '班主任域' : '教学域'}可见范围），系统辅助行不入摘录。
         </p>
@@ -698,11 +644,11 @@ export function DiagnosisReportView({
                       onChange={(e) => setDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))}
                     />
                     <div className="flex items-center justify-between print:hidden">
-                      <span className="text-[10px] text-slate-400">依据：{item.based_on.join('、')}</span>
+                      <span className="text-[10px] text-slate-600">依据：{item.based_on.join('、')}</span>
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-7 px-2 text-slate-400"
+                        className="h-7 px-2 text-slate-600"
                         onClick={() =>
                           setDrafts((prev) => {
                             const next = { ...prev }
@@ -719,7 +665,7 @@ export function DiagnosisReportView({
                 ) : (
                   <>
                     <p className="text-sm text-slate-800">{text}</p>
-                    <p className="mt-1 text-[10px] text-slate-400">依据：{item.based_on.join('、')}</p>
+                    <p className="mt-1 text-[10px] text-slate-600">依据：{item.based_on.join('、')}</p>
                   </>
                 )}
               </li>
@@ -744,7 +690,7 @@ export function DiagnosisReportView({
         </section>
       ) : null}
 
-      <div className="border-t border-slate-300 pt-3 text-xs text-slate-400 print:fixed print:bottom-2">
+      <div className="border-t border-slate-300 pt-3 text-xs text-slate-600">
         本报告由学情追踪系统基于数据与规则生成（口径 {report.calc_version}
         {rulesVersion ? `，规则版本 ${rulesVersion}` : ''}）；
         「规则判断」与「建议」为分节标注的非事实内容，不构成因果结论或提分保证，仅供教师参考。

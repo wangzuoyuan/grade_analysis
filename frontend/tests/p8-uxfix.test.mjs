@@ -6,7 +6,7 @@ import test from 'node:test'
 
 const studentList = readFileSync(new URL('../src/app/student/page.tsx', import.meta.url), 'utf8')
 const studentDetail = readFileSync(new URL('../src/app/student/[id]/page.tsx', import.meta.url), 'utf8')
-const studentReport = readFileSync(new URL('../src/app/student/[id]/report/page.tsx', import.meta.url), 'utf8')
+const studentReport = readFileSync(new URL('../src/components/student/StudentReportView.tsx', import.meta.url), 'utf8')
 const compare = readFileSync(new URL('../src/app/compare/page.tsx', import.meta.url), 'utf8')
 const membersManager = readFileSync(
   new URL('../src/components/teaching-members/TeachingMembersManager.tsx', import.meta.url),
@@ -49,8 +49,8 @@ test('UX02：画像与报告页改接 v1（person_id 键 + 逐场名次 + 作业
   assert.match(studentDetail, /<HomeworkCard mode="teaching" personId=\{personId\} scopeQ=\{scopeQ\}/, '作业缺交卡须以 person_id 走 v1 事件流')
   assert.match(studentDetail, /<StudentNotes mode="teaching" personId=\{personId\} scopeQ=\{scopeQ\}/, '档案须走 v1 域内档案')
   assert.doesNotMatch(studentDetail, /\/api\/(students|homework\/student|notes)\//, '不得再调用旧画像/作业/档案接口')
-  assert.match(studentReport, /listStudentNotes\('teaching', personId, scopeQ\)/, '报告页档案须走 v1')
-  assert.match(studentReport, /homeworkStudentEvents\(personId, 'teaching', scopeQ\)/, '报告页作业须走 v1 学生事件流')
+  assert.match(studentReport, /fetchParentStudentReport\(mode, personId, scope,/, '家长预览使用独立数据契约')
+  assert.doesNotMatch(studentReport, /homeworkStudentEvents|listStudentNotes|fetchTeachingStudents/, '报告预览不向浏览器读取私有档案或名单')
   assert.doesNotMatch(studentReport, /\/api\/(students|homework\/student|notes)\//, '报告页不得再调用旧接口')
   assert.match(homeworkCard, /homeworkStudentEvents\(personId, mode, scopeQ\)/, 'HomeworkCard 须按 person_id 取 v1 事件流')
   assert.match(homeworkCard, /homeworkStatusLabel\(r\.status\)/, '画像作业状态须复用全站中文标签，不得显示 submitted 等枚举值')
@@ -123,8 +123,8 @@ test('R01：对比页筛选行常驻渲染，冷启动空态也能切学年', ()
 test('R03：班主任工作台不发任何教学域业务请求（列表/画像/报告/对比）', () => {
   assert.match(studentList, /if \(mode !== 'teaching'\) return/, '列表数据 effect 须按工作台门控')
   assert.match(studentDetail, /if \(mode !== 'teaching'\) return/, '画像数据 effect 须按工作台门控')
-  assert.match(reportPage, /if \(mode !== 'teaching'\) return/, '报告数据 effect 须按工作台门控')
-  assert.match(reportPage, /if \(mode === 'homeroom'\)/, '报告页 H 模式须显示指引卡而非取数')
+  assert.match(reportPage, /if \(activeMode !== mode\)/, '报告数据按工作台门控')
+  assert.match(reportPage, /请从对应的工作台打开报告/, '异域直链显示工作台指引')
   assert.match(compare, /router\.replace\('\/homeroom\/compare'\)/, '对比页 homeroom 模式不取数直接跳转（数据 effect 门控语义）')
 })
 
@@ -137,11 +137,11 @@ test('R04：「全部所教班」部分失败显式标注 + 重试，不冒充�
   assert.match(studentList, /setRosterNonce\(\(n\) => n \+ 1\)/, '须支持重试')
 })
 
-test('R05：打印报告逐场教学班名次与画像页同口径', () => {
-  assert.match(reportPage, /fetchTeachingStudents\(name, scopeQ\)/, '报告页须逐场取名次')
-  assert.match(reportPage, /rankMap\.set\(name, students\.find\(\(s\) => s\.person_id === personId\)\?\.rank \?\? null\)/, '名次须按同人匹配')
-  assert.match(reportPage, /教学班排名/, '须有教学班排名列')
-  assert.match(reportPage, /教学班排名从/, '须有名次变化结论')
+test('R05：档案保留教学班名次及参照，家长预览不取班级名单', () => {
+  assert.match(studentDetail, /fetchTeachingStudents\(name, scopeQ\)/)
+  assert.match(studentDetail, /students\.find\(\(s\) => s\.person_id === personId\)/)
+  assert.match(studentDetail, /formatRankProvenance/)
+  assert.doesNotMatch(reportPage, /fetchTeachingStudents|rankMap|教学班排名/)
 })
 
 test('R02：迁移补齐 CLI 绑定源快照（契约镜像，实现在后端 pytest）', () => {

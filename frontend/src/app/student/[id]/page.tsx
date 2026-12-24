@@ -18,7 +18,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
-import { useParams } from 'next/navigation'
+import { useParams, useSearchParams } from 'next/navigation'
 import {
   LineChart,
   Line,
@@ -80,6 +80,9 @@ import {
   type MultiExamRecord,
   type TermWindow,
 } from '@/lib/multi-exam-comparison'
+import { ProfileActions, ProfileAttention, ProfilePresentation, ProfileSection, RecentProfileExams } from '@/components/students/StudentProfileOverview'
+import { parsePositiveInt } from '@/lib/follow-up-sync'
+import { profileScope } from '@/lib/student-profile'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -116,7 +119,7 @@ function nameInitial(name: string | null): string {
 function ComparableDeltaBadge({ delta }: { delta: ComparableDelta | null }) {
   if (delta == null || !delta.comparable) {
     return (
-      <span className="text-xs text-slate-400" title={delta?.reason ?? undefined}>
+      <span className="text-xs text-slate-600" title={delta?.reason ?? undefined}>
         {DASH}
       </span>
     )
@@ -144,7 +147,7 @@ function EmptyState({ title, hint }: { title: string; hint?: string }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50 px-6 py-10 text-center">
       <p className="text-sm font-medium text-slate-600">{title}</p>
-      {hint && <p className="mt-1 text-xs text-slate-400">{hint}</p>}
+      {hint && <p className="mt-1 text-xs text-slate-600">{hint}</p>}
     </div>
   )
 }
@@ -200,10 +203,15 @@ interface ExamRankLookup {
 
 export default function StudentPage() {
   const params = useParams<{ id: string }>()
-  const rawId = Array.isArray(params?.id) ? params?.id[0] : params?.id
-  const personId = rawId != null && /^\d+$/.test(rawId) ? Number(rawId) : null
+  const search = useSearchParams()
+  const personId = parsePositiveInt(params.id) ?? null
+  const attentionExam = search.get('exam_key') ?? undefined
   const { filter, setFilter, generation, mode } = useWorkspace()
-  const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
+  const scopeQ = useMemo(() => profileScope('teaching', analysisScopeQuery(filter), search), [filter, search])
+  const [presenting, setPresenting] = useState(false)
+  const requestKey = JSON.stringify([personId, scopeQ, generation])
+  const [loadedKey, setLoadedKey] = useState('')
+  const [retry, setRetry] = useState(0)
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
@@ -223,6 +231,7 @@ export default function StudentPage() {
     if (personId == null) {
       setLoading(false)
       setError('学生编号无效')
+      setLoadedKey(requestKey)
       return
     }
     const req = ++reqRef.current
@@ -273,6 +282,7 @@ export default function StudentPage() {
             population_label: res?.population_label ?? null,
           })
         }
+        setLoadedKey(requestKey)
         setProfile(p)
         setRanks(map)
         setGoalLines(goals)
@@ -281,9 +291,11 @@ export default function StudentPage() {
       .catch((err: unknown) => {
         if (req !== reqRef.current) return
         setError(apiErrorMessage(err))
+        setLoadedKey(requestKey)
         setLoading(false)
       })
-  }, [mode, personId, scopeQ, generation])
+    return () => { reqRef.current += 1 }
+  }, [mode, personId, requestKey, scopeQ, retry])
 
   const academicYearId =
     profile?.metadata?.scope?.academic_year_id ??
@@ -350,6 +362,11 @@ export default function StudentPage() {
 
   const handleSelectTerm = useCallback(
     (term: TermWindow | null) => {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('term_id')) {
+        url.searchParams.delete('term_id')
+        window.history.replaceState(null, '', url)
+      }
       if (term == null) {
         setLocalTermId(null)
         if (filter.term_id !== undefined) setFilter({ term_id: undefined })
@@ -676,7 +693,11 @@ export default function StudentPage() {
     )
   }
 
-  if (loading) {
+  if (presenting) {
+    return <ProfilePresentation exams={loadedKey === requestKey && !loading ? comparisonState.allExamsChronological : []}
+      subjects={teachingSubjects} onExit={() => setPresenting(false)} />
+  }
+  if (loading || loadedKey !== requestKey) {
     return <StudentDetailSkeleton />
   }
 
@@ -684,7 +705,7 @@ export default function StudentPage() {
     return (
       <div className="space-y-6">
         <Link
-          href="/student"
+          href="/student?ws=teaching"
           className="inline-flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900"
         >
           <ChevronLeft className="h-4 w-4" />
@@ -696,6 +717,7 @@ export default function StudentPage() {
               title="加载学生数据失败"
               hint={error || '请稍后重试，或确认该学生是否在当前教学班范围内。'}
             />
+            {personId != null && <Button type="button" variant="outline" size="sm" className="mt-3" onClick={() => setRetry((value) => value + 1)}>重试</Button>}
           </CardContent>
         </Card>
       </div>
@@ -718,30 +740,13 @@ export default function StudentPage() {
     inferredGrade === 1 || inferredGrade == null || scoreTrend.some((p) => p.gradePercentile != null)
 
   return (
-    <div className="space-y-6">
-      {/* 返回 + 导出 */}
-      <div className="flex items-center justify-between">
-        <Link
-          href="/student"
-          className="inline-flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900"
-        >
-          <ChevronLeft className="h-4 w-4" />
-          返回
+    <div className="space-y-4 print:hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Link href="/student?ws=teaching" className="inline-flex items-center gap-1 rounded py-2 text-sm text-slate-700 hover:underline focus-visible:outline">
+          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+          查找学生
         </Link>
-        {personId != null && (
-          <div className="flex items-center gap-2">
-            <Link href={`/student/${personId}/diagnosis-report`}>
-              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50">
-                查看诊断报告
-              </span>
-            </Link>
-            <Link href={`/student/${personId}/report`}>
-              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50">
-                导出家长会一页纸
-              </span>
-            </Link>
-          </div>
-        )}
+        {personId != null && <ProfileActions mode="teaching" personId={personId} scope={scopeQ} onPresent={() => setPresenting(true)} />}
       </div>
 
       {/* 学生卡 */}
@@ -769,6 +774,14 @@ export default function StudentPage() {
         </CardContent>
       </Card>
 
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
+        <div className="lg:order-2">
+          {personId != null && <ProfileAttention key={requestKey} mode="teaching" personId={personId} scope={scopeQ} exams={multiExamRecords} examKey={attentionExam} />}
+        </div>
+        <RecentProfileExams mode="teaching" exams={comparisonState.allExamsChronological} subjects={teachingSubjects} academicYearId={academicYearId} />
+      </div>
+
+      <ProfileSection section="成绩">
       {/* KPI 行（与下方趋势折线严格共用同一条可比序列） */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <Card>
@@ -783,7 +796,7 @@ export default function StudentPage() {
               </span>
               <ComparableDeltaBadge delta={latestRankDelta} />
             </div>
-            <p className="mt-1.5 text-[11px] text-slate-400">
+            <p className="mt-1.5 text-[11px] text-slate-600">
               {latestRankMeta
                 ? formatRankProvenance(latestRankMeta)
                 : `实际列：原始分 · ${TIE_RULE_MIN_RANK} · ${NO_GRADE_RANK_INFERENCE_NOTE}`}
@@ -803,7 +816,7 @@ export default function StudentPage() {
               </span>
               <ComparableDeltaBadge delta={latestMetricDelta} />
             </div>
-            <p className="mt-1.5 text-[11px] text-slate-400">
+            <p className="mt-1.5 text-[11px] text-slate-600">
               {latestMetricPoint?.value == null
                 ? (latestMetricPoint?.missingReason ?? '最近一场缺少该指标，不跨口径补位')
                 : latestMetricDelta && !latestMetricDelta.comparable && latestMetricDelta.reason
@@ -832,23 +845,12 @@ export default function StudentPage() {
                   : DASH}
               </span>
             </div>
-            <p className="mt-1.5 text-[11px] text-slate-400">
+            <p className="mt-1.5 text-[11px] text-slate-600">
               原始分与等级分分列保存，缺等级分时留空不混算
             </p>
           </CardContent>
         </Card>
       </div>
-
-      {/* 作业缺交（v1 学生事件流；无事件时卡片自隐藏） */}
-      {personId != null && <HomeworkCard mode="teaching" personId={personId} scopeQ={scopeQ} />}
-
-      {/* 成长 / 谈话档案 */}
-      {personId != null && <StudentNotes mode="teaching" personId={personId} scopeQ={scopeQ} />}
-
-      {/* P2-C4 干预卡（教学域：任教学科口径的干预与复查对照） */}
-      {personId != null && (
-        <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />
-      )}
 
       {/* B4（#11）目标线（可选）：未设目标或已停用时整卡不渲染，档案保持纯自然变化 */}
       {goalOverlay.lines.length > 0 && (
@@ -898,7 +900,7 @@ export default function StudentPage() {
                       {lastEvaluable?.distance_text ?? lastEvaluable?.reason ?? DASH}
                     </span>
                   </div>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <p className="mt-1 text-xs text-slate-600">
                     {line.line.source === 'school' ? '学校公布' : '教师自定'}
                     {line.line.source_note ? ` · ${line.line.source_note}` : ''}
                     {' · 有效期 '}
@@ -1081,7 +1083,7 @@ export default function StudentPage() {
                         </div>
                       )}
 
-                      <p className="text-xs text-slate-400">
+                      <p className="text-xs text-slate-600">
                         {activeMetricOption.description} 切换指标后系统会按当前学段与学科范围自动记忆。
                       </p>
                     </>
@@ -1170,7 +1172,7 @@ export default function StudentPage() {
                           {point.adjacentDelta ? (
                             <ComparableDeltaBadge delta={point.adjacentDelta} />
                           ) : (
-                            <span className="text-xs text-slate-400">首场</span>
+                            <span className="text-xs text-slate-600">首场</span>
                           )}
                         </TableCell>
                         {goalOverlay.lines.length > 0 && (
@@ -1187,7 +1189,7 @@ export default function StudentPage() {
                                   gp?.state === 'met'
                                     ? 'text-success-600'
                                     : gp?.state === 'not_comparable'
-                                      ? 'text-slate-400'
+                                      ? 'text-slate-600'
                                       : 'text-danger-600'
                                 return (
                                   <span key={line.lineage_key} className={`text-xs ${cls}`} title={gp?.reason ?? gp?.distance_text ?? ''}>
@@ -1202,7 +1204,7 @@ export default function StudentPage() {
                           {p.classLabel ? (
                             <Badge variant="secondary">{p.classLabel}</Badge>
                           ) : (
-                            <span className="text-slate-400">{DASH}</span>
+                            <span className="text-slate-600">{DASH}</span>
                           )}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
@@ -1228,6 +1230,14 @@ export default function StudentPage() {
           )}
         </CardContent>
       </Card>
+      </ProfileSection>
+      <ProfileSection section="作业">
+        {personId != null && <HomeworkCard mode="teaching" personId={personId} scopeQ={scopeQ} />}
+      </ProfileSection>
+      <ProfileSection section="记录">
+        {personId != null && <StudentNotes mode="teaching" personId={personId} scopeQ={scopeQ} />}
+        {personId != null && <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />}
+      </ProfileSection>
     </div>
   )
 }

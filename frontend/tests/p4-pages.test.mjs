@@ -110,12 +110,11 @@ test('四个 P4 页面存在、渲染组件且组件读 useWorkspace（契约 §
     [rosterTable, '学生管理页'],
     [rolloverWizard, '换届页'],
     [membersManager, '教学成员页'],
-    [reportPage, '打印画像页'],
   ]) {
     assert.match(src, /useWorkspace\(\)/, `${name}必须读工作台上下文`)
     assert.match(src, /generation/, `${name}必须响应工作台世代号`)
   }
-  assert.match(reportPage, /window\.print\(\)/, '打印画像页必须有打印按钮')
+  assert.match(reportPage, /<StudentReportView mode="homeroom"/, "班主任报告使用同域报告工作台")
 })
 
 test('名册页：新建/行内编辑/离班/追加学号齐全，且无删除、无合并入口（契约 §2.1）', () => {
@@ -338,7 +337,7 @@ test('档案页历次明细表：总分组列 + 校名次小字 + 选修等级�
   }
   assert.match(profileView, /cell\.rank != null && \(/, '校名次非空才显示')
   assert.match(profileView, / · 第\{cell\.rank\}名/, '名次小字「 · 第N名」')
-  assert.match(profileView, /text-\[10px\] text-slate-400/, '等级分小字样式')
+  assert.match(profileView, /text-\[10px\] text-slate-600/, '等级分小字需保持可读对比度')
   assert.match(profileView, /等\{fmtScore\(cell\.grade_score\)\}/, '选修等级分小字「等N」')
   assert.match(
     profileView,

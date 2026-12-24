@@ -30,10 +30,8 @@ import {
   LineChart as LineChartIcon,
   Minus,
   NotebookPen,
-  Printer,
   Radar as RadarIcon,
   Search,
-  Stethoscope,
   User,
   Users,
 } from 'lucide-react'
@@ -113,6 +111,7 @@ import {
 import StudentNotes from '@/components/StudentNotes'
 import InterventionCard from '@/components/student/InterventionCard'
 import { DiagnosisCard } from '@/components/student/DiagnosisCard'
+import { ProfileActions, ProfileAttention, ProfilePresentation, ProfileSection, RecentProfileExams } from './StudentProfileOverview'
 import { cn } from '@/lib/utils'
 
 const DASH = '—'
@@ -199,6 +198,9 @@ export function HomeroomProfileView() {
   const { filter, setFilter, scope, scopeError, generation, switching, mode } = useWorkspace()
   const urlAcademicYearId = parsePositiveInt(searchParams.get('academic_year_id'))
   const urlClassId = parsePositiveInt(searchParams.get('class_id'))
+  const urlTermId = parsePositiveInt(searchParams.get('term_id'))
+  const requestedPerson = searchParams.get('person_id') || searchParams.get('student_id')
+  const attentionExam = searchParams.get('exam_key') ?? undefined
   const resolvedUrlScope = useMemo(
     () => resolveHomeroomUrlScope(filter, urlAcademicYearId, urlClassId),
     [filter.academic_year_id, filter.class_id, filter.term_id, urlAcademicYearId, urlClassId],
@@ -221,9 +223,9 @@ export function HomeroomProfileView() {
       ...base,
       academic_year_id: resolvedUrlScope.academic_year_id,
       class_id: resolvedUrlScope.class_id,
-      term_id: resolvedUrlScope.term_id,
+      term_id: urlTermId ?? resolvedUrlScope.term_id,
     }
-  }, [filter, resolvedUrlScope])
+  }, [filter, resolvedUrlScope, urlTermId])
 
   // 名册状态
   const [students, setStudents] = useState<WorkspaceStudent[] | null>(null)
@@ -231,12 +233,16 @@ export function HomeroomProfileView() {
 
   // 选中的学生
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(() => {
-    return searchParams.get('person_id') || searchParams.get('student_id') || null
+    return requestedPerson
   })
   const [searchKw, setSearchKw] = useState('')
 
   // 档案详情数据
-  const [report, setReport] = useState<StudentReportResponse | null>(null)
+  const [loadedReport, setReport] = useState<{ key: string; data: StudentReportResponse } | null>(null)
+  const [presenting, setPresenting] = useState(false)
+  const [retryReport, setRetryReport] = useState(0)
+  const reportKey = JSON.stringify([selectedPersonId, scopeQ, generation])
+  const report = loadedReport?.key === reportKey ? loadedReport.data : null
   const [reportLoading, setReportLoading] = useState(false)
   const [reportError, setReportError] = useState<string | null>(null)
 
@@ -253,6 +259,7 @@ export function HomeroomProfileView() {
     setStudents(null)
     setRosterError(null)
 
+    if (mode !== 'homeroom') return
     if (scopeError != null) {
       setStudents([])
       setRosterError(`工作台范围解析失败：${apiErrorMessage(scopeError)}`)
@@ -285,13 +292,9 @@ export function HomeroomProfileView() {
         if (req !== rosterReqRef.current) return
         const list = r.students ?? []
         setStudents(list)
-        // 优先匹配传入的 person_id 或 student_id，否则默认选中第一个在班学生
         setSelectedPersonId((prev) => {
-          const targetId = prev || searchParams.get('person_id') || searchParams.get('student_id')
-          if (targetId && list.some((s) => String(s.person_id) === targetId)) {
-            const matched = list.find((s) => String(s.person_id) === targetId)
-            return matched ? String(matched.person_id) : targetId
-          }
+          if (requestedPerson) return requestedPerson
+          if (prev && list.some((student) => String(student.person_id) === prev)) return prev
           const activeFirst = list.find((s) => s.status === 'active' || !s.status)
           return activeFirst ? String(activeFirst.person_id) : (list[0] ? String(list[0].person_id) : null)
         })
@@ -301,19 +304,15 @@ export function HomeroomProfileView() {
         setStudents([])
         setRosterError(apiErrorMessage(err))
       })
-  }, [scope, scopeError, scopeQ, searchParams])
+  }, [mode, scope, scopeError, scopeQ, requestedPerson])
 
   useEffect(() => {
     loadRoster()
   }, [loadRoster, generation])
 
-  // 同步 URL 参数中的 person_id 或 student_id
   useEffect(() => {
-    const p = searchParams.get('person_id') || searchParams.get('student_id')
-    if (p && p !== selectedPersonId) {
-      setSelectedPersonId(p)
-    }
-  }, [searchParams, selectedPersonId])
+    if (requestedPerson) setSelectedPersonId(requestedPerson)
+  }, [requestedPerson])
 
   // 选人时替换 URL 参数
   const selectStudent = useCallback(
@@ -332,7 +331,7 @@ export function HomeroomProfileView() {
   // 解析行政班用的同一来源）；未选学年时不传参数，由后端按默认学年解析——否则后端
   // 取最新学年，历史学年的成绩事实会整页查空（A2 修复）。
   useEffect(() => {
-    if (!selectedPersonId) {
+    if (mode !== 'homeroom' || !selectedPersonId) {
       setReport(null)
       return
     }
@@ -340,10 +339,15 @@ export function HomeroomProfileView() {
     setReportLoading(true)
     setReportError(null)
 
-    getStudentReport(Number(selectedPersonId), scopeQ.academic_year_id, scopeQ.term_id)
+    if (!parsePositiveInt(selectedPersonId)) {
+      setReportError('学生编号无效')
+      setReportLoading(false)
+      return
+    }
+    getStudentReport(Number(selectedPersonId), scopeQ.academic_year_id, scopeQ.term_id, scopeQ.class_id)
       .then((data) => {
         if (req !== reportReqRef.current) return
-        setReport(data)
+        setReport({ key: reportKey, data })
         setReportLoading(false)
       })
       .catch((err: unknown) => {
@@ -352,7 +356,8 @@ export function HomeroomProfileView() {
         setReportError(apiErrorMessage(err))
         setReportLoading(false)
       })
-  }, [selectedPersonId, generation, scopeQ.academic_year_id, scopeQ.term_id])
+    return () => { reportReqRef.current += 1 }
+  }, [mode, selectedPersonId, reportKey, retryReport, scopeQ.academic_year_id, scopeQ.term_id, scopeQ.class_id])
 
   const effectiveAcademicYearId =
     report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null
@@ -418,6 +423,11 @@ export function HomeroomProfileView() {
 
   const handleSelectTerm = useCallback(
     (term: TermWindow | null) => {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('term_id')) {
+        url.searchParams.delete('term_id')
+        window.history.replaceState(null, '', url)
+      }
       if (term == null) {
         setLocalTermId(null)
         if (filter.term_id !== undefined) setFilter({ term_id: undefined })
@@ -774,32 +784,22 @@ export function HomeroomProfileView() {
     )
   }
 
+  if (presenting) {
+    return <ProfilePresentation exams={report ? comparisonState.allExamsChronological : []}
+      subjects={allSubjects} onExit={() => setPresenting(false)} />
+  }
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 print:hidden">
       {/* 顶部标题与操作栏 */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">学生档案</h1>
-          <p className="mt-1 text-sm text-slate-500">
-            行政班学情全貌：历次全科与总分、作业表现、成长记录与家长会一页纸{switching ? ' · 正在切换…' : ''}
-          </p>
+          {switching && <p role="status" className="text-sm text-slate-700">正在切换工作台范围…</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {selectedPersonId && (
-            <Button variant="outline" size="sm" asChild>
-              <Link href={`/homeroom/students/${encodeURIComponent(selectedPersonId)}/diagnosis-report`} target="_blank">
-                <Stethoscope className="h-4 w-4" aria-hidden="true" />
-                诊断报告
-              </Link>
-            </Button>
-          )}
-          {selectedPersonId && (
-            <Button variant="outline" size="sm" asChild>
-              <Link href={`/homeroom/students/${encodeURIComponent(selectedPersonId)}/report`} target="_blank">
-                <Printer className="h-4 w-4" aria-hidden="true" />
-                打印家长会一页纸
-              </Link>
-            </Button>
+          {report && selectedPersonId && (
+            <ProfileActions mode="homeroom" personId={selectedPersonId} scope={scopeQ} onPresent={() => setPresenting(true)} />
           )}
           <Button variant="outline" size="sm" asChild>
             <Link href="/homeroom/students">
@@ -815,8 +815,9 @@ export function HomeroomProfileView() {
         <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center">
             <div className="relative w-full sm:w-56">
-              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
+              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-600" />
               <Input
+                aria-label="搜索学生姓名或学号"
                 placeholder="搜索学生姓名 / 学号"
                 value={searchKw}
                 onChange={(e) => setSearchKw(e.target.value)}
@@ -829,7 +830,7 @@ export function HomeroomProfileView() {
                 onValueChange={selectStudent}
                 disabled={!students || students.length === 0}
               >
-                <SelectTrigger className="h-9 text-xs">
+                <SelectTrigger className="h-9 text-xs" aria-label="选择学生">
                   <SelectValue placeholder={students ? '选择学生' : '加载名册中…'} />
                 </SelectTrigger>
                 <SelectContent className="max-h-72">
@@ -840,7 +841,7 @@ export function HomeroomProfileView() {
                     </SelectItem>
                   ))}
                   {filteredStudents.length === 0 && (
-                    <div className="p-2 text-center text-xs text-slate-400">无匹配学生</div>
+                    <div className="p-2 text-center text-xs text-slate-600">无匹配学生</div>
                   )}
                 </SelectContent>
               </Select>
@@ -858,7 +859,7 @@ export function HomeroomProfileView() {
               className="h-8 px-2"
               onClick={goPrev}
               disabled={currentIndex <= 0}
-              title="上一位学生"
+              aria-label="上一位学生"
             >
               <ChevronLeft className="h-4 w-4" />
             </Button>
@@ -868,7 +869,7 @@ export function HomeroomProfileView() {
               className="h-8 px-2"
               onClick={goNext}
               disabled={!students || currentIndex >= students.length - 1}
-              title="下一位学生"
+              aria-label="下一位学生"
             >
               <ChevronRight className="h-4 w-4" />
             </Button>
@@ -892,7 +893,7 @@ export function HomeroomProfileView() {
           <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
             <User className="h-10 w-10 text-slate-300" />
             <p className="text-base font-medium text-slate-700">请选择学生查看档案</p>
-            <p className="text-xs text-slate-400">可在上方选择器中快速切换或按姓名查找行政班学生。</p>
+            <p className="text-xs text-slate-600">可在上方选择器中快速切换或按姓名查找行政班学生。</p>
           </CardContent>
         </Card>
       ) : reportLoading && !report ? (
@@ -913,7 +914,7 @@ export function HomeroomProfileView() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setSelectedPersonId((id) => (id ? String(id) : null))}
+              onClick={() => setRetryReport((value) => value + 1)}
             >
               重试
             </Button>
@@ -952,7 +953,7 @@ export function HomeroomProfileView() {
                     )}
                   </div>
                   {report.person.aliases && report.person.aliases.length > 1 && (
-                    <div className="mt-1 text-[11px] text-slate-400">
+                    <div className="mt-1 text-[11px] text-slate-600">
                       学号演进历史：
                       {report.person.aliases
                         .map(
@@ -967,23 +968,17 @@ export function HomeroomProfileView() {
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" asChild>
-                  <Link href={`/homeroom/students/${encodeURIComponent(selectedPersonId)}/diagnosis-report`}>
-                    <Stethoscope className="mr-1 h-3.5 w-3.5" />
-                    诊断报告
-                  </Link>
-                </Button>
-                <Button variant="outline" size="sm" asChild>
-                  <Link href={`/homeroom/students/${encodeURIComponent(selectedPersonId)}/report`}>
-                    <Printer className="mr-1 h-3.5 w-3.5" />
-                    一览打印视图
-                  </Link>
-                </Button>
-              </div>
             </CardContent>
           </Card>
 
+          <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
+            <div className="lg:order-2">
+              <ProfileAttention key={reportKey} mode="homeroom" personId={selectedPersonId} scope={scopeQ} exams={multiExamRecords} examKey={attentionExam} />
+            </div>
+            <RecentProfileExams mode="homeroom" exams={comparisonState.allExamsChronological}
+              subjects={allSubjects} academicYearId={effectiveAcademicYearId} />
+          </div>
+          <ProfileSection section="成绩">
           {/* 核心学情 KPI */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <Card>
@@ -1002,22 +997,22 @@ export function HomeroomProfileView() {
                             </span>
                             <KpiDiffBadge latest={cell?.score ?? null} prev={prevExamRow?.totals[t]?.score} />
                             {cell?.rank != null ? (
-                              <span className="text-[11px] text-slate-400" title={cell.rank_rule ?? undefined}>· 第{cell.rank}名</span>
+                              <span className="text-[11px] text-slate-600" title={cell.rank_rule ?? undefined}>· 第{cell.rank}名</span>
                             ) : PROFILE_RANKLESS_TOTALS.has(t) ? (
-                              <span className="text-[11px] text-slate-400" title={cell?.rank_rule ?? '+3总分无年级排名（不从等级分反推名次）'}>· 无排名</span>
+                              <span className="text-[11px] text-slate-600" title={cell?.rank_rule ?? '+3总分无年级排名（不从等级分反推名次）'}>· 无排名</span>
                             ) : null}
                           </span>
                         </div>
                       )
                     })}
-                    <div className="text-[11px] text-slate-400">
+                    <div className="text-[11px] text-slate-600">
                       考试：{latestExamRow.exam_label}；『第N名』为校名次（学籍=1优先学籍排名、非1取年级排名；+3 无排名，{NO_GRADE_RANK_INFERENCE_NOTE}）
                     </div>
                   </>
                 ) : (
                   <>
                     <div className="text-2xl font-bold tracking-tight text-slate-900">{DASH}</div>
-                    <div className="text-[11px] text-slate-400">暂无总分记录</div>
+                    <div className="text-[11px] text-slate-600">暂无总分记录</div>
                   </>
                 )}
               </CardContent>
@@ -1029,7 +1024,7 @@ export function HomeroomProfileView() {
                 <div className="text-2xl font-bold tracking-tight text-slate-900">
                   {examMatrix.length} <span className="text-xs font-normal text-slate-500">场</span>
                 </div>
-                <div className="text-[11px] text-slate-400">
+                <div className="text-[11px] text-slate-600">
                   涵盖 {allSubjects.length} 门学科的历次成绩
                 </div>
               </CardContent>
@@ -1042,7 +1037,7 @@ export function HomeroomProfileView() {
                   {report.notes_summary.count}{' '}
                   <span className="text-xs font-normal text-slate-500">条</span>
                 </div>
-                <div className="text-[11px] text-slate-400">谈话、家访与观察跟进记录</div>
+                <div className="text-[11px] text-slate-600">谈话、家访与观察跟进记录</div>
               </CardContent>
             </Card>
           </div>
@@ -1148,7 +1143,7 @@ export function HomeroomProfileView() {
                                 ? 'border-brand-500 bg-brand-50 font-medium text-brand-700 shadow-sm'
                                 : active
                                   ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
-                                  : 'border-slate-200 bg-slate-50 text-slate-400'
+                                  : 'border-slate-200 bg-slate-50 text-slate-600'
                             }`}
                           >
                             <span
@@ -1161,7 +1156,7 @@ export function HomeroomProfileView() {
                       })}
                     </div>
                     {visiblePercentileSubjects.length === 0 ? (
-                      <div className="flex h-44 items-center justify-center text-xs text-slate-400">
+                      <div className="flex h-44 items-center justify-center text-xs text-slate-600">
                         已隐藏全部学科，点击上方图例按钮恢复显示
                       </div>
                     ) : (
@@ -1231,7 +1226,7 @@ export function HomeroomProfileView() {
                                 ? 'border-brand-500 bg-brand-50 font-medium text-brand-700 shadow-sm'
                                 : active
                                   ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
-                                  : 'border-slate-200 bg-slate-50 text-slate-400'
+                                  : 'border-slate-200 bg-slate-50 text-slate-600'
                             }`}
                           >
                             <span
@@ -1244,7 +1239,7 @@ export function HomeroomProfileView() {
                       })}
                     </div>
                     {visibleGradeSubjects.length === 0 ? (
-                      <div className="flex h-44 items-center justify-center text-xs text-slate-400">
+                      <div className="flex h-44 items-center justify-center text-xs text-slate-600">
                         已隐藏全部学科，点击上方图例按钮恢复显示
                       </div>
                     ) : (
@@ -1305,7 +1300,7 @@ export function HomeroomProfileView() {
                             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors ${
                               active
                                 ? 'border-slate-300 bg-white text-slate-700 shadow-sm'
-                                : 'border-slate-200 bg-slate-50 text-slate-400'
+                                : 'border-slate-200 bg-slate-50 text-slate-600'
                             }`}
                           >
                             <span
@@ -1318,7 +1313,7 @@ export function HomeroomProfileView() {
                       })}
                     </div>
                     {visibleRankTotals.length === 0 ? (
-                      <div className="flex h-44 items-center justify-center text-xs text-slate-400">
+                      <div className="flex h-44 items-center justify-center text-xs text-slate-600">
                         已隐藏全部总分口径，点击上方图例按钮恢复显示
                       </div>
                     ) : (
@@ -1398,7 +1393,7 @@ export function HomeroomProfileView() {
             </CardHeader>
             <CardContent>
               {examMatrix.length === 0 ? (
-                <div className="py-8 text-center text-sm text-slate-400">暂无成绩数据</div>
+                <div className="py-8 text-center text-sm text-slate-600">暂无成绩数据</div>
               ) : (
                 <div className="overflow-x-auto">
                   <Table>
@@ -1435,7 +1430,7 @@ export function HomeroomProfileView() {
                                   <>
                                     {fmtScore(cell.score)}
                                     {cell.grade_score != null && (
-                                      <span className="ml-0.5 text-[10px] text-slate-400">
+                                      <span className="ml-0.5 text-[10px] text-slate-600">
                                         等{fmtScore(cell.grade_score)}
                                         {gradeLabelOf(cell.grade_score) ? `(${gradeLabelOf(cell.grade_score)})` : ''}
                                       </span>
@@ -1458,7 +1453,7 @@ export function HomeroomProfileView() {
                                   <>
                                     {fmtScore(cell.score)}
                                     {cell.rank != null && (
-                                      <span className="ml-0.5 text-xs text-slate-400"> · 第{cell.rank}名</span>
+                                      <span className="ml-0.5 text-xs text-slate-600"> · 第{cell.rank}名</span>
                                     )}
                                   </>
                                 ) : (
@@ -1471,7 +1466,7 @@ export function HomeroomProfileView() {
                       ))}
                     </TableBody>
                   </Table>
-                  <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+                  <p className="mt-2 text-[11px] leading-relaxed text-slate-600">
                     +3总分为选修三门等级分之和（学校导出口径），与各科原始分列不直接相加；总分行的『第N名』为校名次。
                   </p>
                 </div>
@@ -1479,6 +1474,8 @@ export function HomeroomProfileView() {
             </CardContent>
           </Card>
 
+          </ProfileSection>
+          <ProfileSection section="作业">
           {/* 个人作业与成绩分析（全科并列卡，班主任域专用，挂作业缺交卡上方） */}
           <StudentHomeworkSubjectsCard
             personId={Number(selectedPersonId)}
@@ -1489,28 +1486,25 @@ export function HomeroomProfileView() {
           <HomeworkCard
             mode="homeroom"
             personId={Number(selectedPersonId)}
-            scopeQ={{
-              academic_year_id: scopeQ.academic_year_id,
-            }}
+            scopeQ={scopeQ}
           />
 
+          </ProfileSection>
+          <ProfileSection section="记录">
           {/* 班主任专属成长档案（谈话/家访/沟通管理） */}
           <StudentNotes
             mode="homeroom"
             personId={Number(selectedPersonId)}
-            scopeQ={{
-              academic_year_id: scopeQ.academic_year_id,
-            }}
+            scopeQ={scopeQ}
           />
 
           {/* P2-C4 干预卡：轻量干预建档/复查对照/关闭（防重复录入提示） */}
           <InterventionCard
             mode="homeroom"
             personId={Number(selectedPersonId)}
-            scopeQ={{
-              academic_year_id: scopeQ.academic_year_id,
-            }}
+            scopeQ={scopeQ}
           />
+          </ProfileSection>
         </>
       ) : null}
     </div>

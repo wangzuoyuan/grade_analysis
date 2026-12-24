@@ -11,8 +11,6 @@ const weeklyFocus = readFileSync(new URL('../src/components/WeeklyFocusCard.tsx'
 const dashboard = readFileSync(new URL('../src/components/dashboard/WorkspaceDataDashboard.tsx', import.meta.url), 'utf8')
 const homeworkCard = readFileSync(new URL('../src/components/HomeworkCard.tsx', import.meta.url), 'utf8')
 const backupCard = readFileSync(new URL('../src/components/BackupCard.tsx', import.meta.url), 'utf8')
-const studentReport = readFileSync(new URL('../src/app/student/[id]/report/page.tsx', import.meta.url), 'utf8')
-const homeroomReport = readFileSync(new URL('../src/app/homeroom/students/[id]/report/page.tsx', import.meta.url), 'utf8')
 
 test('统一折叠控件 MoreToggle：print:hidden、ChevronDown/Up、展开/收起文案、hiddenCount<=0 不渲染', () => {
   assert.match(moreToggle, /'use client'/)
@@ -116,25 +114,4 @@ test('401 全局处理（2026-11-09）：api-v1 派发 dsh:auth-expired，AuthGa
   assert.match(apiV1, /new CustomEvent\(AUTH_EXPIRED_EVENT\)/, '派发 CustomEvent')
   assert.match(authGate, /addEventListener\('dsh:auth-expired'/, 'AuthGate 监听全局 401 事件')
   assert.match(authGate, /removeEventListener\('dsh:auth-expired'/, '监听随卸载清理')
-})
-
-test('教学学生报告页：沟通摘要收起 4 条，MoreToggle（条记录）', () => {
-  assert.match(studentReport, /notesExpanded \? notes : notes\.slice\(0, 4\)/, '收起默认 4 条')
-  assert.match(studentReport, /hiddenCount=\{notes\.length - 4\}/, '')
-  assert.match(studentReport, /unit="条记录"/, '')
-  assert.match(studentReport, /<MoreToggle/, '')
-})
-
-test('班主任报告页：全量档案拉取（homeroom 域）+ 摘要收起 5 条，失败回退 recent', () => {
-  const noteCalls = (homeroomReport.match(/listStudentNotes\('homeroom'/g) ?? []).length
-  assert.ok(noteCalls >= 2, `摘要须额外拉一次全量档案（现有 ${noteCalls} 处 homeroom 域调用）`)
-  assert.doesNotMatch(homeroomReport, /listStudentNotes\('teaching'/, '域隔离红线：只允许 homeroom 域')
-  assert.match(homeroomReport, /setAllNotes\(r\.notes \?\? \[\]\)/, '全量档案落入摘要数据源')
-  assert.match(homeroomReport, /\.catch\(\(\) => setAllNotes\(null\)\)/, '失败降级为 null 不阻塞报告主体')
-  assert.match(homeroomReport, /allNotes \?\? recentNotes/, '回退口径为后端 notes_summary.recent')
-  assert.match(homeroomReport, /summaryExpanded \? summaryNotes : summaryNotes\.slice\(0, 5\)/, '收起默认 5 条与后端 recent 口径一致')
-  assert.match(homeroomReport, /hiddenCount=\{summaryNotes\.length - 5\}/, '')
-  assert.match(homeroomReport, /unit="条记录"/, '')
-  assert.match(homeroomReport, /<MoreToggle/, '')
-  assert.match(homeroomReport, /暂无档案记录/, '空态保持')
 })

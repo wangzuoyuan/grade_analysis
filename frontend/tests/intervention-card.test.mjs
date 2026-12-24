@@ -76,15 +76,14 @@ test('Wave E 修复：创建与复查请求必须透传作用域（scopeQ），�
   assert.match(card, /<ContrastPanel mode=\{mode\} noteId=\{n\.id\} scopeQ=\{scopeQ\} \/>/, '对照面板接收并下传 scopeQ')
 })
 
-test('Wave E 修复：诊断报告入口（事实版 ↔ 诊断版互切 + 学生页直达）', () => {
-  const factReportHomeroom = readFileSync(new URL('../src/app/homeroom/students/[id]/report/page.tsx', import.meta.url), 'utf8')
-  const factReportTeaching = readFileSync(new URL('../src/app/student/[id]/report/page.tsx', import.meta.url), 'utf8')
-  const diagnosisReport = readFileSync(new URL('../src/components/student/DiagnosisReport.tsx', import.meta.url), 'utf8')
-  assert.match(factReportHomeroom, /diagnosis-report/, '班主任事实版报告 → 诊断版入口')
-  assert.match(factReportTeaching, /diagnosis-report/, '教学事实版报告 → 诊断版入口')
-  assert.match(diagnosisReport, /查看事实版报告/, '诊断版 → 事实版入口')
-  assert.match(profileView, /diagnosis-report/, '班主任学生档案 → 诊断报告入口')
-  assert.match(teachingStudentPage, /diagnosis-report/, '教学学生页 → 诊断报告入口')
+test('两侧档案通过共用报告入口查看教师报告', () => {
+  const overview = readFileSync(new URL('../src/components/students/StudentProfileOverview.tsx', import.meta.url), 'utf8')
+  const reports = readFileSync(new URL('../src/components/student/StudentReportView.tsx', import.meta.url), 'utf8')
+  assert.match(profileView, /<ProfileActions mode="homeroom"/)
+  assert.match(teachingStudentPage, /<ProfileActions mode="teaching"/)
+  assert.match(overview, /报告与打印/)
+  assert.match(reports, /<DiagnosisReportView/)
+  assert.match(reports, /<ParentPreview/)
 })
 
 test('P2-C4：api-v1 类型与后端契约字段逐一对齐', () => {

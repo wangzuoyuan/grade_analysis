@@ -1,7 +1,7 @@
 // A5/A6/A7 诊断展示改进契约测试（docs/diagnosis-roadmap 展示层三件套）：
 // - A5：班主任首页事实分布卡下钻——分布行行内展开该桶学生名单、姓名走本班
 //   名册映射（拿不到兜底「学生 {person_id}」绝不编造）、名单与优先关注均链接
-//   /homeroom/students/{person_id}/report（带 /report 后缀）；
+//   /homeroom/students/{person_id}；
 // - A5 / #7：诊断改为可并列的事实——事实徽章/事实句逐条展示、不强制唯一主类型、
 //   不再升级「综合风险型」；分布按事实分桶（同一学生可出现在多行）；规则版本、
 //   阈值与证据数随卡输出（共享模块 lib/diagnosis-facts 只做展示映射）；
@@ -173,7 +173,7 @@ test('A5：事实分布分桶下钻与分布计数同一口径（事实可并列
   assert.equal(rosterStudentName(new Map(), 42), '学生 42')
 })
 
-test('A5：分布行渲染可展开交互与 /report 链接（行内展开，不新开页面）', () => {
+test('A5：分布行渲染可展开交互与档案链接（行内展开，不新开页面）', () => {
   assert.match(card, /groupPersonIdsByBucket/, '事实桶→学生名单纯函数')
   assert.match(card, /toggleExpandedBucket/, '分布行点击 toggle 展开/收起')
   assert.match(card, /expandedBuckets\.has\(entry\.key\)/, '展开态按事实桶键记录')
@@ -181,15 +181,15 @@ test('A5：分布行渲染可展开交互与 /report 链接（行内展开，不
   assert.match(card, /<button[\s\S]*?onClick=\{\(\) => toggleExpandedBucket\(entry\.key\)\}/, '分布行为原生按钮可点击')
   assert.match(card, /members\.map\(\(pid\) =>/, '展开后逐生渲染名单')
   assert.match(card, /rosterStudentName\(rosterNames, pid\)/, '名单姓名走名册映射')
-  // 链接：班主任域学生事实版报告页，必须带 /report 后缀
-  assert.match(card, /\/homeroom\/students\/\$\{personId\}\/report/, '链接助手带 /report 后缀')
-  assert.match(card, /homeroomStudentReportHref\(pid\)/, '名单项链接报告页')
+  // 链接：班主任学生档案
+  assert.match(card, /\/homeroom\/students\/\$\{personId\}/, '链接助手指向学生档案')
+  assert.match(card, /homeroomStudentProfileHref\(pid\)/, '名单项链接档案')
   // 名册：既有 students 端点拉一次本班名册做映射（types 端点无姓名字段）
   assert.match(card, /fetchStudents\('homeroom', \{/, '名册走既有 fetchStudents（homeroom）')
   assert.match(card, /`学生 \$\{personId\}`/, '无名兜底「学生 {person_id}」')
   // 优先关注行补姓名并链接同上报告页；理由=事实句逐条并列（不带类型标签）
   assert.match(card, /rosterStudentName\(rosterNames, item\.person_id\)/, '优先关注补学生姓名')
-  assert.match(card, /homeroomStudentReportHref\(item\.person_id\)/, '优先关注链接报告页')
+  assert.match(card, /homeroomStudentProfileHref\(item\.person_id\)/, '优先关注链接档案')
   assert.doesNotMatch(card, /item\.main_type/, '优先关注不再渲染主类型徽章')
   // 不新增依赖：仍是 next/link + 原生 button，无新 import 的新第三方库
   assert.match(card, /import Link from 'next\/link'/, '链接用 next/link')
@@ -305,7 +305,7 @@ test('A7：副标题汉化（去口径版本号 / 去英文端点表述 / 侧栏
   )
   assert.doesNotMatch(card, /口径 p1-v1/, '副标题不得再对教师露出口径版本号')
   assert.doesNotMatch(card, /features \+ types 端点/, '不得露出英文端点技术表述')
-  assert.match(reportView, /与学生页诊断卡、AI 助手同一数据源/, '诊断报告页副标题汉化')
+  assert.match(reportView, /学习状态沿用当前考试范围/, '教师报告说明学习状态范围')
   assert.match(sidebar, /学情数据分析/, '侧栏副标题改「学情数据分析」')
   assert.doesNotMatch(sidebar, /Performance Analysis/, '不得残留英文标语')
   assert.doesNotMatch(sidebar, /uppercase/, 'uppercase 对中文无效，须去掉以免布局异常')

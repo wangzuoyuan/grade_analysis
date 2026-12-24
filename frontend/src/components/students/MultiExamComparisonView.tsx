@@ -791,7 +791,8 @@ export function MultiExamComparisonView({
         </CardHeader>
         <CardContent>
           <div
-            className="max-h-[480px] overflow-auto rounded-lg border border-slate-200"
+            className="max-h-[480px] overflow-auto rounded-lg border border-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-600"
+            role="region"
             tabIndex={0}
             aria-label="历次考试矩阵滚动区"
           >
