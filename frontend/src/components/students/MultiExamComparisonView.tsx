@@ -37,9 +37,11 @@ import {
 } from 'recharts'
 
 import {
+  allRangePresetLabel,
   buildMultiExamMatrix,
   buildMultiExamStorageKey,
   DEFAULT_MULTI_EXAM_SELECTION,
+  filterExamsByTerm,
   filterSelectedExams,
   loadMultiExamSelection,
   orderSubjectsCanonically,
@@ -54,6 +56,7 @@ import {
   type MultiExamRecord,
   type PersistedMultiExamSelection,
   type RadarDisplayMode,
+  type TermWindow,
 } from '@/lib/multi-exam-comparison'
 import { formatCleanNumber, gradeLabelOf, type ComparableDelta } from '@/lib/comparable-series'
 import {
@@ -92,20 +95,27 @@ export function useMultiExamComparisonState(params: {
   mode: 'homeroom' | 'teaching'
   personId: string | number
   academicYearId?: number | null
+  activeTerm?: TermWindow | null
   exams: ReadonlyArray<MultiExamRecord>
   subjects: ReadonlyArray<string>
 }): MultiExamComparisonContext {
-  const { mode, personId, academicYearId, exams, subjects } = params
+  const { mode, personId, academicYearId, activeTerm = null, exams, subjects } = params
   const storageKey = useMemo(
-    () => buildMultiExamStorageKey({ mode, personId, academicYearId }),
-    [mode, personId, academicYearId],
+    () =>
+      buildMultiExamStorageKey({
+        mode,
+        personId,
+        academicYearId,
+        termId: activeTerm?.id ?? null,
+      }),
+    [mode, personId, academicYearId, activeTerm?.id],
   )
 
   const [state, setState] = useState<PersistedMultiExamSelection>(() => {
     return loadMultiExamSelection(storageKey) ?? DEFAULT_MULTI_EXAM_SELECTION
   })
 
-  // 切换学生或学年时，恢复该学生已保存的选择（无则回默认近 5 场）
+  // 切换学生、学年或学期时，恢复对应范围已保存的选择（无则回默认近 5 场）
   useEffect(() => {
     const saved = loadMultiExamSelection(storageKey)
     setState(saved ?? DEFAULT_MULTI_EXAM_SELECTION)
@@ -122,7 +132,10 @@ export function useMultiExamComparisonState(params: {
     [storageKey],
   )
 
-  const allExamsChronological = useMemo(() => sortExamsChronologically(exams), [exams])
+  const allExamsChronological = useMemo(
+    () => sortExamsChronologically(filterExamsByTerm(exams, activeTerm)),
+    [exams, activeTerm],
+  )
   const orderedSubjects = useMemo(() => orderSubjectsCanonically(subjects), [subjects])
 
   const selectedExamKeys = useMemo(
@@ -548,6 +561,12 @@ export interface MultiExamComparisonViewProps {
   exams: ReadonlyArray<MultiExamRecord>
   subjects: ReadonlyArray<string>
   totalTypes?: ReadonlyArray<string>
+  /** 当前学年可选学期列表（用于切换学期并落实「全学期」边界）。 */
+  terms?: ReadonlyArray<TermWindow>
+  /** 当前生效的学期窗口；为 null/undefined 时表示未选学期（展示全学年）。 */
+  activeTerm?: TermWindow | null
+  /** 切换学期回调（null 表示全学年/不限学期）。 */
+  onSelectTerm?: (term: TermWindow | null) => void
   /** 可选外部共享状态（供父页同步其他卡片）；不传时组件自管理并持久化到 sessionStorage。 */
   state?: MultiExamComparisonContext
   /** 可选雷达插槽（不传时渲染内置雷达卡）。 */
@@ -564,6 +583,9 @@ export function MultiExamComparisonView({
   exams,
   subjects,
   totalTypes = [],
+  terms = [],
+  activeTerm = null,
+  onSelectTerm,
   state: externalState,
   renderRadarSlot,
   renderTrendSlot,
@@ -573,6 +595,7 @@ export function MultiExamComparisonView({
     mode,
     personId,
     academicYearId,
+    activeTerm,
     exams,
     subjects,
   })
@@ -592,8 +615,9 @@ export function MultiExamComparisonView({
   )
 
   const radarRows = useMemo(() => toRadarExamRows(ctx.selectedExams), [ctx.selectedExams])
+  const fullRangeLabel = allRangePresetLabel(activeTerm)
 
-  if (ctx.allExamsChronological.length === 0) {
+  if (exams.length === 0 && !activeTerm) {
     return null
   }
 
@@ -604,20 +628,35 @@ export function MultiExamComparisonView({
         <CardHeader className="pb-3">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
-              <CardTitle className="flex items-center gap-2 text-base">
+              <CardTitle className="flex flex-wrap items-center gap-2 text-base">
                 <CalendarRange className="h-4 w-4 text-brand-600" aria-hidden="true" />
                 <span>多场考试选择</span>
                 <Badge variant="secondary" className="text-xs font-normal tabular-nums">
                   已选 {ctx.selectedExams.length} / {ctx.allExamsChronological.length} 场
                 </Badge>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    'text-xs font-normal',
+                    activeTerm
+                      ? 'border-brand-200 bg-brand-50/50 text-brand-700'
+                      : 'border-slate-200 text-slate-500',
+                  )}
+                >
+                  {activeTerm ? `学期：${activeTerm.name}` : '未选学期 · 全学年'}
+                </Badge>
               </CardTitle>
               <CardDescription className="mt-1 text-xs">
+                {activeTerm
+                  ? `当前限定「${activeTerm.name}」（${activeTerm.start_date.slice(0, 10)} ~ ${activeTerm.end_date.slice(0, 10)}），`
+                  : '当前未限定学期（展示本学年全部考次），'}
                 一次选择同步联动下方「历次矩阵」「雷达图」与「单科趋势」，三视图保持相同考次且按考试时间有序；跳转原考次后返回自动保留当前选择。
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="考试范围预设">
               {PRESET_OPTIONS.map((opt) => {
                 const active = ctx.preset === opt.id
+                const label = opt.id === 'all' ? fullRangeLabel : opt.label
                 return (
                   <button
                     key={opt.id}
@@ -631,54 +670,103 @@ export function MultiExamComparisonView({
                         : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50',
                     )}
                   >
-                    {opt.label}
+                    {label}
                   </button>
                 )
               })}
             </div>
           </div>
+          {terms.length > 0 && onSelectTerm && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1" role="group" aria-label="选择学期范围">
+              <span className="text-[11px] font-medium text-slate-500">学期范围：</span>
+              <button
+                type="button"
+                aria-pressed={activeTerm == null}
+                onClick={() => onSelectTerm(null)}
+                className={cn(
+                  'rounded-md border px-2 py-0.5 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400',
+                  activeTerm == null
+                    ? 'border-brand-500 bg-brand-50 font-medium text-brand-700'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50',
+                )}
+              >
+                全学年（不限学期）
+              </button>
+              {terms.map((term) => {
+                const selected = activeTerm != null && String(activeTerm.id) === String(term.id)
+                return (
+                  <button
+                    key={String(term.id)}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => onSelectTerm(term)}
+                    title={`${term.start_date.slice(0, 10)} ~ ${term.end_date.slice(0, 10)}`}
+                    className={cn(
+                      'rounded-md border px-2 py-0.5 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400',
+                      selected
+                        ? 'border-brand-500 bg-brand-50 font-medium text-brand-700'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50',
+                    )}
+                  >
+                    {term.name}
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </CardHeader>
         <CardContent className="pt-0">
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            role="group"
-            aria-label="自选考试场次"
-          >
-            {ctx.allExamsChronological.map((exam) => {
-              const selected = ctx.selectedExamKeys.includes(exam.exam_key)
-              const onlyOneLeft = selected && ctx.selectedExamKeys.length <= 1
-              return (
-                <button
-                  key={exam.exam_key}
-                  type="button"
-                  aria-pressed={selected}
-                  disabled={onlyOneLeft}
-                  onClick={() => ctx.toggleExam(exam.exam_key)}
-                  title={
-                    onlyOneLeft
-                      ? '至少保留 1 场考试'
-                      : `${selected ? '取消选择' : '选择'} ${exam.exam_label}${exam.exam_date ? `（${exam.exam_date.slice(0, 10)}）` : ''}`
-                  }
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400',
-                    selected
-                      ? 'border-brand-500 bg-brand-600 font-medium text-white hover:bg-brand-700'
-                      : 'border-slate-200 bg-white text-slate-600 hover:border-brand-300 hover:bg-brand-50/50',
-                    onlyOneLeft && 'cursor-not-allowed opacity-85',
-                  )}
-                >
-                  <span>{exam.exam_label}</span>
-                  {exam.exam_date && (
-                    <span className={cn('text-[10px] tabular-nums', selected ? 'text-brand-100' : 'text-slate-400')}>
-                      {exam.exam_date.slice(5, 10)}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
-          </div>
+          {ctx.allExamsChronological.length === 0 ? (
+            <div className="rounded-md border border-dashed border-slate-200 bg-slate-50/70 px-3 py-4 text-center text-xs text-slate-500">
+              {activeTerm
+                ? `当前学期「${activeTerm.name}」暂无考试记录，可切换其他学期或「全学年（不限学期）」查看。`
+                : '当前范围暂无考试记录。'}
+            </div>
+          ) : (
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="自选考试场次"
+            >
+              {ctx.allExamsChronological.map((exam) => {
+                const selected = ctx.selectedExamKeys.includes(exam.exam_key)
+                const onlyOneLeft = selected && ctx.selectedExamKeys.length <= 1
+                return (
+                  <button
+                    key={exam.exam_key}
+                    type="button"
+                    aria-pressed={selected}
+                    disabled={onlyOneLeft}
+                    onClick={() => ctx.toggleExam(exam.exam_key)}
+                    title={
+                      onlyOneLeft
+                        ? '至少保留 1 场考试'
+                        : `${selected ? '取消选择' : '选择'} ${exam.exam_label}${exam.exam_date ? `（${exam.exam_date.slice(0, 10)}）` : ''}`
+                    }
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400',
+                      selected
+                        ? 'border-brand-500 bg-brand-600 font-medium text-white hover:bg-brand-700'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-brand-300 hover:bg-brand-50/50',
+                      onlyOneLeft && 'cursor-not-allowed opacity-85',
+                    )}
+                  >
+                    <span>{exam.exam_label}</span>
+                    {exam.exam_date && (
+                      <span className={cn('text-[10px] tabular-nums', selected ? 'text-brand-100' : 'text-slate-400')}>
+                        {exam.exam_date.slice(5, 10)}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </CardContent>
       </Card>
+
+      {ctx.allExamsChronological.length > 0 && (
+        <>
 
       {/* 视图 1：历次考试矩阵（学科行 × 考试时间列，固定表头和科目，精确读数） */}
       <Card>
@@ -836,6 +924,8 @@ export function MultiExamComparisonView({
           focusedSubject={ctx.focusedSubject}
           onSelectSubject={(sub) => ctx.setFocusedSubject(sub)}
         />
+      )}
+        </>
       )}
     </section>
   )

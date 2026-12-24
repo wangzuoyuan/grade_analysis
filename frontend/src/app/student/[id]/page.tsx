@@ -16,7 +16,7 @@
  * - 排名注明实际列（原始分）、参照群体、有效分母与同分规则（1、2、2、4）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import {
@@ -38,8 +38,10 @@ import {
 } from 'lucide-react'
 
 import {
+  homeworkSemesters,
   fetchStudent,
   fetchTeachingStudents,
+  listTerms,
   type StudentProfile,
   type TeachingStudentsResponse,
 } from '@/lib/api-v1'
@@ -65,7 +67,11 @@ import {
   MultiExamComparisonView,
   useMultiExamComparisonState,
 } from '@/components/students/MultiExamComparisonView'
-import { orderSubjectsCanonically, type MultiExamRecord } from '@/lib/multi-exam-comparison'
+import {
+  orderSubjectsCanonically,
+  type MultiExamRecord,
+  type TermWindow,
+} from '@/lib/multi-exam-comparison'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
@@ -188,12 +194,14 @@ export default function StudentPage() {
   const params = useParams<{ id: string }>()
   const rawId = Array.isArray(params?.id) ? params?.id[0] : params?.id
   const personId = rawId != null && /^\d+$/.test(rawId) ? Number(rawId) : null
-  const { filter, generation, mode } = useWorkspace()
+  const { filter, setFilter, generation, mode } = useWorkspace()
   const scopeQ = useMemo(() => analysisScopeQuery(filter), [filter])
 
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
   const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
+  const [terms, setTerms] = useState<TermWindow[]>([])
+  const [localTermId, setLocalTermId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -267,6 +275,83 @@ export default function StudentPage() {
   const academicYearId =
     profile?.metadata?.scope?.academic_year_id ??
     (typeof scopeQ.academic_year_id === 'number' ? scopeQ.academic_year_id : null)
+
+  // 加载当前学年学期目录（优先 /shared/terms；若为空则回退 /homework/semesters 非假期条目）
+  useEffect(() => {
+    if (academicYearId == null) {
+      setTerms([])
+      return
+    }
+    let cancelled = false
+    listTerms(academicYearId)
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.terms && res.terms.length > 0) {
+          setTerms(
+            res.terms.map((t) => ({
+              id: t.id,
+              name: t.name,
+              start_date: t.start_date,
+              end_date: t.end_date,
+              is_shared_term: true,
+            })),
+          )
+          return
+        }
+        try {
+          const hw = await homeworkSemesters(academicYearId)
+          if (cancelled) return
+          setTerms(
+            (hw.semesters ?? [])
+              .filter((s) => !/暑假|寒假|假期/.test(s.name))
+              .map((s, idx) => ({
+                id: s.id != null ? `hw:${s.id}` : `hw-auto:${idx}`,
+                name: s.name,
+                start_date: s.start_date,
+                end_date: s.end_date,
+                is_shared_term: false,
+              })),
+          )
+        } catch {
+          if (!cancelled) setTerms([])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTerms([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [academicYearId])
+
+  const activeTerm = useMemo<TermWindow | null>(() => {
+    if (scopeQ.term_id != null) {
+      const matched = terms.find((t) => t.is_shared_term && Number(t.id) === scopeQ.term_id)
+      if (matched) return matched
+    }
+    if (localTermId != null) {
+      return terms.find((t) => String(t.id) === localTermId) ?? null
+    }
+    return null
+  }, [terms, scopeQ.term_id, localTermId])
+
+  const handleSelectTerm = useCallback(
+    (term: TermWindow | null) => {
+      if (term == null) {
+        setLocalTermId(null)
+        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+        return
+      }
+      if (term.is_shared_term && typeof term.id === 'number') {
+        setLocalTermId(null)
+        setFilter({ term_id: term.id })
+      } else {
+        setLocalTermId(String(term.id))
+        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+      }
+    },
+    [filter.term_id, setFilter],
+  )
   const teachingClassId =
     typeof scopeQ.teaching_class_id === 'number'
       ? scopeQ.teaching_class_id
@@ -419,6 +504,7 @@ export default function StudentPage() {
     mode: 'teaching',
     personId: personId ?? 'none',
     academicYearId,
+    activeTerm,
     exams: multiExamRecords,
     subjects: teachingSubjects,
   })
@@ -680,13 +766,16 @@ export default function StudentPage() {
       )}
 
       {/* B1 (#8) 联动多场考试矩阵、雷达图与单科趋势（任课视角共享同一考试选择） */}
-      {multiExamRecords.length > 0 && personId != null ? (
+      {(multiExamRecords.length > 0 || activeTerm != null) && personId != null ? (
         <MultiExamComparisonView
           mode="teaching"
           personId={personId}
           academicYearId={academicYearId}
           exams={multiExamRecords}
           subjects={teachingSubjects}
+          terms={terms}
+          activeTerm={activeTerm}
+          onSelectTerm={handleSelectTerm}
           state={comparisonState}
           renderTrendSlot={() => {
             const activeSeries = selectedMetricSeries ?? metricSeries

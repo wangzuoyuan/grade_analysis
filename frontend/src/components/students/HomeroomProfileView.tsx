@@ -48,9 +48,11 @@ import {
 
 import {
   fetchClasses,
+  homeworkSemesters,
   fetchSharedConfig,
   fetchStudents,
   getStudentReport,
+  listTerms,
   type StudentReportResponse,
   type WorkspaceStudent,
 } from '@/lib/api-v1'
@@ -97,7 +99,11 @@ import {
   MultiExamComparisonView,
   useMultiExamComparisonState,
 } from '@/components/students/MultiExamComparisonView'
-import type { MultiExamRecord } from '@/lib/multi-exam-comparison'
+import {
+  syncHiddenSubjectsOnFocusChange,
+  type MultiExamRecord,
+  type TermWindow,
+} from '@/lib/multi-exam-comparison'
 import StudentNotes from '@/components/StudentNotes'
 import InterventionCard from '@/components/student/InterventionCard'
 import { DiagnosisCard } from '@/components/student/DiagnosisCard'
@@ -228,6 +234,10 @@ export function HomeroomProfileView() {
   const [reportLoading, setReportLoading] = useState(false)
   const [reportError, setReportError] = useState<string | null>(null)
 
+  // 学年学期列表（用于落实「全学期」与「全学年」边界）
+  const [terms, setTerms] = useState<TermWindow[]>([])
+  const [localTermId, setLocalTermId] = useState<string | null>(null)
+
   const rosterReqRef = useRef(0)
   const reportReqRef = useRef(0)
 
@@ -324,7 +334,7 @@ export function HomeroomProfileView() {
     setReportLoading(true)
     setReportError(null)
 
-    getStudentReport(Number(selectedPersonId), scopeQ.academic_year_id)
+    getStudentReport(Number(selectedPersonId), scopeQ.academic_year_id, scopeQ.term_id)
       .then((data) => {
         if (req !== reportReqRef.current) return
         setReport(data)
@@ -336,7 +346,87 @@ export function HomeroomProfileView() {
         setReportError(apiErrorMessage(err))
         setReportLoading(false)
       })
-  }, [selectedPersonId, generation, scopeQ.academic_year_id])
+  }, [selectedPersonId, generation, scopeQ.academic_year_id, scopeQ.term_id])
+
+  const effectiveAcademicYearId =
+    report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null
+
+  // 加载当前学年学期目录（优先 /shared/terms；若为空则回退 /homework/semesters 非假期条目）
+  useEffect(() => {
+    if (effectiveAcademicYearId == null) {
+      setTerms([])
+      return
+    }
+    let cancelled = false
+    listTerms(effectiveAcademicYearId)
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.terms && res.terms.length > 0) {
+          setTerms(
+            res.terms.map((t) => ({
+              id: t.id,
+              name: t.name,
+              start_date: t.start_date,
+              end_date: t.end_date,
+              is_shared_term: true,
+            })),
+          )
+          return
+        }
+        try {
+          const hw = await homeworkSemesters(effectiveAcademicYearId)
+          if (cancelled) return
+          setTerms(
+            (hw.semesters ?? [])
+              .filter((s) => !/暑假|寒假|假期/.test(s.name))
+              .map((s, idx) => ({
+                id: s.id != null ? `hw:${s.id}` : `hw-auto:${idx}`,
+                name: s.name,
+                start_date: s.start_date,
+                end_date: s.end_date,
+                is_shared_term: false,
+              })),
+          )
+        } catch {
+          if (!cancelled) setTerms([])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTerms([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [effectiveAcademicYearId])
+
+  const activeTerm = useMemo<TermWindow | null>(() => {
+    if (scopeQ.term_id != null) {
+      const matched = terms.find((t) => t.is_shared_term && Number(t.id) === scopeQ.term_id)
+      if (matched) return matched
+    }
+    if (localTermId != null) {
+      return terms.find((t) => String(t.id) === localTermId) ?? null
+    }
+    return null
+  }, [terms, scopeQ.term_id, localTermId])
+
+  const handleSelectTerm = useCallback(
+    (term: TermWindow | null) => {
+      if (term == null) {
+        setLocalTermId(null)
+        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+        return
+      }
+      if (term.is_shared_term && typeof term.id === 'number') {
+        setLocalTermId(null)
+        setFilter({ term_id: term.id })
+      } else {
+        setLocalTermId(String(term.id))
+        if (filter.term_id !== undefined) setFilter({ term_id: undefined })
+      }
+    },
+    [filter.term_id, setFilter],
+  )
 
   // 过滤后的学生列表（按拼音/姓名/学号）
   const filteredStudents = useMemo(() => {
@@ -443,13 +533,16 @@ export function HomeroomProfileView() {
   // 走势图例筛选：默认全显，按钮点选切换；切换学生后复位
   const [hiddenSubjects, setHiddenSubjects] = useState<Set<string>>(new Set())
   const [hiddenTotals, setHiddenTotals] = useState<Set<string>>(new Set())
+  const [soloSubjectMode, setSoloSubjectMode] = useState(false)
 
   useEffect(() => {
     setHiddenSubjects(new Set())
     setHiddenTotals(new Set())
+    setSoloSubjectMode(false)
   }, [selectedPersonId])
 
   const toggleSubject = useCallback((subject: string) => {
+    setSoloSubjectMode(false)
     setHiddenSubjects((prev) => {
       const next = new Set(prev)
       if (next.has(subject)) next.delete(subject)
@@ -508,10 +601,35 @@ export function HomeroomProfileView() {
   const comparisonState = useMultiExamComparisonState({
     mode: 'homeroom',
     personId: selectedPersonId ?? 'none',
-    academicYearId: report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null,
+    academicYearId: effectiveAcademicYearId,
+    activeTerm,
     exams: multiExamRecords,
     subjects: allSubjects,
   })
+
+  // 点击矩阵新学科时同步趋势图例：单科模式跟随切换，多科模式若目标科已隐藏则恢复显示并保留其余选择
+  const handleFocusSubject = useCallback(
+    (subject: string | null) => {
+      comparisonState.setFocusedSubject(subject)
+      setHiddenSubjects((prev) =>
+        syncHiddenSubjectsOnFocusChange({
+          allSubjects,
+          prevHidden: prev,
+          soloMode: soloSubjectMode,
+          nextFocused: subject,
+        }),
+      )
+    },
+    [comparisonState.setFocusedSubject, allSubjects, soloSubjectMode],
+  )
+
+  const syncedComparisonState = useMemo(
+    () => ({
+      ...comparisonState,
+      setFocusedSubject: handleFocusSubject,
+    }),
+    [comparisonState, handleFocusSubject],
+  )
 
   // 三视图统一按共享考试选择过滤（严格保持时间顺序）
   const selectedExamMatrix = useMemo(() => {
@@ -587,13 +705,16 @@ export function HomeroomProfileView() {
     if (!target) return
     const others = allSubjects.filter((s) => s !== target)
     const alreadySolo =
-      others.length > 0 && others.every((s) => hiddenSubjects.has(s)) && !hiddenSubjects.has(target)
+      soloSubjectMode ||
+      (others.length > 0 && others.every((s) => hiddenSubjects.has(s)) && !hiddenSubjects.has(target))
     if (alreadySolo) {
+      setSoloSubjectMode(false)
       setHiddenSubjects(new Set())
     } else {
+      setSoloSubjectMode(true)
       setHiddenSubjects(new Set(others))
     }
-  }, [allSubjects, comparisonState.focusedSubject, hiddenSubjects])
+  }, [allSubjects, comparisonState.focusedSubject, hiddenSubjects, soloSubjectMode])
 
   const visiblePercentileSubjects = percentileSubjects.filter((s) => !hiddenSubjects.has(s))
   const visibleGradeSubjects = gradeSubjects.filter((s) => !hiddenSubjects.has(s))
@@ -913,15 +1034,18 @@ export function HomeroomProfileView() {
           />
 
           {/* B1 (#8) 联动多场考试对比：共享考试选择 + 历次矩阵 + 雷达图 + 单科趋势 */}
-          {examMatrix.length > 0 && (
+          {(examMatrix.length > 0 || activeTerm != null) && (
             <MultiExamComparisonView
               mode="homeroom"
               personId={selectedPersonId}
-              academicYearId={report?.metadata?.scope?.academic_year_id ?? scopeQ.academic_year_id ?? null}
+              academicYearId={effectiveAcademicYearId}
               exams={multiExamRecords}
               subjects={allSubjects}
               totalTypes={totalTypes}
-              state={comparisonState}
+              terms={terms}
+              activeTerm={activeTerm}
+              onSelectTerm={handleSelectTerm}
+              state={syncedComparisonState}
               renderRadarSlot={() => (
                 <Card>
                   <CardHeader>
@@ -964,8 +1088,9 @@ export function HomeroomProfileView() {
                           className="h-7 shrink-0 text-xs"
                           onClick={soloFocusedSubject}
                         >
-                          {allSubjects.filter((s) => s !== comparisonState.focusedSubject).every((s) => hiddenSubjects.has(s)) &&
-                          !hiddenSubjects.has(comparisonState.focusedSubject)
+                          {soloSubjectMode ||
+                          (allSubjects.filter((s) => s !== comparisonState.focusedSubject).every((s) => hiddenSubjects.has(s)) &&
+                            !hiddenSubjects.has(comparisonState.focusedSubject))
                             ? '恢复全科显示'
                             : `仅看「${comparisonState.focusedSubject}」`}
                         </Button>

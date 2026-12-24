@@ -370,7 +370,7 @@ test('SSR 渲染：MultiExamComparisonView 独立嵌入视图（班主任 + 任�
   assert.match(homeroomHtml, /多场考试选择/)
   assert.match(homeroomHtml, /近 3 场/)
   assert.match(homeroomHtml, /近 5 场/)
-  assert.match(homeroomHtml, /全学期/)
+  assert.match(homeroomHtml, /全学年/)
   assert.match(homeroomHtml, /自选多场/)
   assert.match(homeroomHtml, /历次考试矩阵/)
   assert.match(homeroomHtml, /sticky left-0/)
@@ -402,9 +402,193 @@ test('双视角接线契约：HomeroomProfileView 与 student/[id] 均接入独�
   assert.match(homeroomView, /useMultiExamComparisonState/)
   assert.match(homeroomView, /selectedExamMatrix/)
   assert.match(homeroomView, /buildHomeroomTotalRankChart\(selectedExamMatrix/)
+  assert.match(homeroomView, /syncHiddenSubjectsOnFocusChange/)
+  assert.match(homeroomView, /listTerms\(effectiveAcademicYearId\)/)
 
   assert.match(teachingPage, /MultiExamComparisonView/)
   assert.match(teachingPage, /useMultiExamComparisonState/)
   assert.match(teachingPage, /selectedScoreTrend/)
   assert.match(teachingPage, /selectedMetricSeries/)
+  assert.match(teachingPage, /listTerms\(academicYearId\)/)
+})
+
+test('审核回归 P1：叠加雷达悬停按当前轴列出全部可见考次与突出标记，切换突出或隐藏第一场后读数仍准确对应', () => {
+  const rows = [
+    {
+      exam_key: 'event:1',
+      exam_name: '第一次月考',
+      exam_date: '2026-09-20',
+      subjects: { 语文: { percentile: 80, grade_score: null } },
+      totals: {},
+    },
+    {
+      exam_key: 'event:2',
+      exam_name: '第二次月考',
+      exam_date: '2026-10-20',
+      subjects: { 语文: { percentile: 10, grade_score: null } },
+      totals: {},
+    },
+  ]
+  const axes = [{ key: '语文', standard: 'percentile', hasValue: true }]
+
+  // 叠加两场、突出第二场、悬停语文轴：第二场置顶标「已突出」且两场均显示各自真实前%
+  const tooltipHighlighted2 = renderToStaticMarkup(
+    React.createElement(radarMod.RadarTooltipContent, {
+      active: true,
+      label: '语文',
+      payload: [
+        { dataKey: 'event:1', payload: { axis: '语文' } },
+        { dataKey: 'event:2', payload: { axis: '语文' } },
+      ],
+      rows,
+      axes,
+      highlightedExamKey: 'event:2',
+      hiddenExams: new Set(),
+    }),
+  )
+  assert.match(tooltipHighlighted2, /第二次月考[\s\S]*已突出[\s\S]*前 10%/)
+  assert.match(tooltipHighlighted2, /第一次月考[\s\S]*前 80%/)
+  assert.ok(
+    tooltipHighlighted2.indexOf('第二次月考') < tooltipHighlighted2.indexOf('第一次月考'),
+    '突出场次应置顶显示',
+  )
+
+  // 切换突出到第一场
+  const resHighlight1 = radarMod.buildRadarTooltipEntries({
+    hoveredAxisKey: '语文',
+    payloadDataKeys: ['event:1', 'event:2'],
+    rows,
+    axes,
+    highlightedExamKey: 'event:1',
+    hiddenExams: new Set(),
+  })
+  assert.equal(resHighlight1.entries[0].examKey, 'event:1')
+  assert.equal(resHighlight1.entries[0].isHighlighted, true)
+  assert.equal(resHighlight1.entries[0].readout.rawLabel, '前 80%')
+
+  // 隐藏第一场后，悬停只保留第二场的前 10%，绝不残留第一场
+  const tooltipHidden1 = renderToStaticMarkup(
+    React.createElement(radarMod.RadarTooltipContent, {
+      active: true,
+      label: '语文',
+      payload: [
+        { dataKey: 'event:1', payload: { axis: '语文' } },
+        { dataKey: 'event:2', payload: { axis: '语文' } },
+      ],
+      rows,
+      axes,
+      highlightedExamKey: 'event:2',
+      hiddenExams: new Set(['event:1']),
+    }),
+  )
+  assert.doesNotMatch(tooltipHidden1, /第一次月考/)
+  assert.doesNotMatch(tooltipHidden1, /前 80%/)
+  assert.match(tooltipHidden1, /第二次月考[\s\S]*前 10%/)
+})
+
+test('审核回归 P2 #1：班主任单科模式点击新学科跟随切换唯一曲线，多科模式点击已隐藏学科仅恢复该科', () => {
+  const allSubjects = ['语文', '数学', '英语', '物理']
+
+  // 单科模式（仅看语文）→ 点击矩阵中的「数学」→ 唯一可见曲线切换为数学，语文被隐藏
+  const afterSoloSwitch = multiExam.syncHiddenSubjectsOnFocusChange({
+    allSubjects,
+    prevHidden: new Set(['数学', '英语', '物理']),
+    soloMode: true,
+    nextFocused: '数学',
+  })
+  assert.deepEqual(
+    allSubjects.filter((s) => !afterSoloSwitch.has(s)),
+    ['数学'],
+    '单科模式下点击新学科后，唯一可见学科应为数学',
+  )
+
+  // 多科模式（用户手动隐藏了数学和物理）→ 点击矩阵中的「数学」→ 恢复数学显示，物理仍保持隐藏
+  const afterMultiSwitch = multiExam.syncHiddenSubjectsOnFocusChange({
+    allSubjects,
+    prevHidden: new Set(['数学', '物理']),
+    soloMode: false,
+    nextFocused: '数学',
+  })
+  assert.equal(afterMultiSwitch.has('数学'), false, '多科模式点击已隐藏学科应恢复显示')
+  assert.equal(afterMultiSwitch.has('物理'), true, '其余图例隐藏状态应保留')
+  assert.deepEqual(
+    allSubjects.filter((s) => !afterMultiSwitch.has(s)),
+    ['语文', '数学', '英语'],
+  )
+})
+
+test('审核回归 P2 #2：同学年上下学期按所选学期过滤考试，未选学期明确标「全学年」，选定学期标「全学期」', () => {
+  const term1 = { id: 1, name: '第一学期', start_date: '2026-09-01', end_date: '2027-01-31', is_shared_term: true }
+  const term2 = { id: 2, name: '第二学期', start_date: '2027-02-15', end_date: '2027-07-15', is_shared_term: true }
+  const yearExams = [
+    { exam_key: 't1-1', exam_name: '上学期期中', exam_label: '上学期期中', exam_date: '2026-11-10', subjects: { 语文: { present: true, score: 85, grade_score: null, percentile: 20 } }, totals: {} },
+    { exam_key: 't1-2', exam_name: '上学期期末', exam_label: '上学期期末', exam_date: '2027-01-15', subjects: { 语文: { present: true, score: 88, grade_score: null, percentile: 15 } }, totals: {} },
+    { exam_key: 't2-1', exam_name: '下学期期中', exam_label: '下学期期中', exam_date: '2027-04-20', subjects: { 语文: { present: true, score: 90, grade_score: null, percentile: 12 } }, totals: {} },
+    { exam_key: 't2-2', exam_name: '下学期期末', exam_label: '下学期期末', exam_date: '2027-06-28', subjects: { 语文: { present: true, score: 92, grade_score: null, percentile: 10 } }, totals: {} },
+  ]
+
+  assert.equal(multiExam.allRangePresetLabel(null), '全学年')
+  assert.equal(multiExam.allRangePresetLabel(term1), '全学期')
+
+  const onlyTerm1 = multiExam.filterExamsByTerm(yearExams, term1)
+  const onlyTerm2 = multiExam.filterExamsByTerm(yearExams, term2)
+  assert.deepEqual(onlyTerm1.map((e) => e.exam_key), ['t1-1', 't1-2'])
+  assert.deepEqual(onlyTerm2.map((e) => e.exam_key), ['t2-1', 't2-2'])
+
+  // 未选学期 SSR 展示「全学年」与「未选学期 · 全学年」
+  const noTermHtml = renderToStaticMarkup(
+    React.createElement(viewMod.MultiExamComparisonView, {
+      mode: 'homeroom',
+      personId: 101,
+      academicYearId: 1,
+      exams: yearExams,
+      subjects: ['语文'],
+      terms: [term1, term2],
+      activeTerm: null,
+      onSelectTerm: () => {},
+    }),
+  )
+  assert.match(noTermHtml, /未选学期 · 全学年/)
+  assert.match(noTermHtml, />全学年</)
+  assert.match(noTermHtml, /上学期期中/)
+  assert.match(noTermHtml, /下学期期末/)
+
+  // 选定第一学期 SSR 仅展示上学期 2 场且按钮显示「全学期」
+  const term1Html = renderToStaticMarkup(
+    React.createElement(viewMod.MultiExamComparisonView, {
+      mode: 'homeroom',
+      personId: 101,
+      academicYearId: 1,
+      exams: yearExams,
+      subjects: ['语文'],
+      terms: [term1, term2],
+      activeTerm: term1,
+      onSelectTerm: () => {},
+    }),
+  )
+  assert.match(term1Html, /学期：第一学期/)
+  assert.match(term1Html, />全学期</)
+  assert.match(term1Html, /上学期期中/)
+  assert.match(term1Html, /上学期期末/)
+  assert.doesNotMatch(term1Html, /下学期期中/)
+  assert.doesNotMatch(term1Html, /下学期期末/)
+
+  // 选定第二学期 SSR 仅展示下学期 2 场
+  const term2Html = renderToStaticMarkup(
+    React.createElement(viewMod.MultiExamComparisonView, {
+      mode: 'teaching',
+      personId: 201,
+      academicYearId: 1,
+      exams: yearExams,
+      subjects: ['语文'],
+      terms: [term1, term2],
+      activeTerm: term2,
+      onSelectTerm: () => {},
+    }),
+  )
+  assert.match(term2Html, /学期：第二学期/)
+  assert.match(term2Html, /下学期期中/)
+  assert.match(term2Html, /下学期期末/)
+  assert.doesNotMatch(term2Html, /上学期期中/)
+  assert.doesNotMatch(term2Html, /上学期期末/)
 })

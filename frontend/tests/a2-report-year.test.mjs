@@ -80,16 +80,31 @@ test('getStudentReport 不传 academicYearId 时请求 URL 不含该参数（无
   }
 })
 
-test('HomeroomProfileView 把 scopeQ.academic_year_id 传给 getStudentReport（同页口径一致）', () => {
+test('getStudentReport 传 termId 时请求 URL 含 academic_year_id 与 term_id', async () => {
+  const urls = stubFetch()
+  try {
+    await getStudentReport(101, 1, 2)
+    assert.equal(urls.length, 1)
+    assert.match(
+      urls[0],
+      /\/api\/v1\/homeroom\/students\/101\/report\?academic_year_id=1&term_id=2$/,
+      '传入 termId 时应透传 term_id=2',
+    )
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('HomeroomProfileView 把 scopeQ.academic_year_id 与 scopeQ.term_id 传给 getStudentReport（同页口径一致）', () => {
   assert.match(
     profileView,
-    /getStudentReport\(Number\(selectedPersonId\), scopeQ\.academic_year_id\)/,
-    '档案请求须复用名册/诊断卡的同一学年来源',
+    /getStudentReport\(Number\(selectedPersonId\), scopeQ\.academic_year_id, scopeQ\.term_id\)/,
+    '档案请求须复用名册/诊断卡的同一学年与学期来源',
   )
   assert.match(
     profileView,
-    /\[selectedPersonId, generation, scopeQ\.academic_year_id\]/,
-    '学年变化须触发档案重拉（迟到响应仍由 reportReqRef 作废）',
+    /\[selectedPersonId, generation, scopeQ\.academic_year_id, scopeQ\.term_id\]/,
+    '学年或学期变化须触发档案重拉（迟到响应仍由 reportReqRef 作废）',
   )
 })
 

@@ -205,45 +205,132 @@ export function buildAxisReadout(axis: AxisDef, row: RadarExamRow): RadarAxisRea
   }
 }
 
-/** 自定义悬浮：列出该场考试在各轴的原值（前% / 等级分 / 第 N 名），注明绘图坐标非年级中位。 */
-function RadarTooltipContent({
+export interface RadarTooltipEntry {
+  examKey: string
+  examName: string
+  examDate: string | null
+  color: string
+  isHighlighted: boolean
+  readout: RadarAxisReadout
+}
+
+/**
+ * 构建悬浮提示条目（按当前悬停轴列出所有可见考次的名称与原值，标明突出场次）：
+ * 解决多场叠加时只读 payload[0] 导致悬停第二场却误显示第一场成绩的问题。
+ */
+export function buildRadarTooltipEntries(params: {
+  hoveredAxisKey: string | null
+  payloadDataKeys?: ReadonlyArray<string>
+  rows: ReadonlyArray<RadarExamRow>
+  axes: ReadonlyArray<AxisDef>
+  highlightedExamKey?: string | null
+  hiddenExams?: ReadonlySet<string>
+}): { axis: AxisDef | null; entries: RadarTooltipEntry[] } {
+  const { hoveredAxisKey, payloadDataKeys, rows, axes, highlightedExamKey, hiddenExams } = params
+  const axis = hoveredAxisKey ? axes.find((a) => a.key === hoveredAxisKey) ?? null : null
+  if (!axis) return { axis: null, entries: [] }
+
+  const payloadSet =
+    payloadDataKeys && payloadDataKeys.length > 0 ? new Set(payloadDataKeys) : null
+
+  const entries: RadarTooltipEntry[] = []
+  rows.forEach((row, index) => {
+    if (hiddenExams?.has(row.exam_key)) return
+    if (payloadSet && !payloadSet.has(row.exam_key)) return
+    entries.push({
+      examKey: row.exam_key,
+      examName: row.exam_name,
+      examDate: row.exam_date,
+      color: radarColor(index),
+      isHighlighted: highlightedExamKey != null && highlightedExamKey === row.exam_key,
+      readout: buildAxisReadout(axis, row),
+    })
+  })
+
+  // 突出场次置顶，便于多场叠加悬停时一眼定位突出考次
+  entries.sort((a, b) => Number(b.isHighlighted) - Number(a.isHighlighted))
+  return { axis, entries }
+}
+
+/** 自定义悬浮：按当前悬停轴列出所有可见考次的名称与真实单位原值，并标明突出场次。 */
+export function RadarTooltipContent({
   active,
   payload,
+  label,
   rows,
   axes,
+  highlightedExamKey,
+  hiddenExams,
 }: {
   active?: boolean
-  payload?: Array<{ dataKey?: string | number }>
+  payload?: Array<{ dataKey?: string | number; payload?: { axis?: string } }>
+  label?: string | number
   rows: RadarExamRow[]
   axes: AxisDef[]
+  highlightedExamKey?: string | null
+  hiddenExams?: ReadonlySet<string>
 }) {
   if (!active || !payload?.length) return null
-  const dataKey = String(payload[0]?.dataKey ?? '')
-  const row = rows.find((r) => r.exam_key === dataKey)
-  if (!row) return null
+  const hoveredAxisKey =
+    (label != null && String(label) !== '' ? String(label) : null) ??
+    (payload[0]?.payload?.axis ? String(payload[0].payload.axis) : null)
+  const payloadDataKeys = payload
+    .map((p) => (p.dataKey != null ? String(p.dataKey) : ''))
+    .filter((k) => k !== '')
+
+  const { axis, entries } = buildRadarTooltipEntries({
+    hoveredAxisKey,
+    payloadDataKeys,
+    rows,
+    axes,
+    highlightedExamKey,
+    hiddenExams,
+  })
+
+  if (!axis || entries.length === 0) return null
+
   return (
-    <div className="rounded-md border border-slate-200 bg-white/95 px-3 py-2 text-xs shadow-sm">
-      <p className="mb-1 font-semibold text-slate-700">
-        {row.exam_name}
-        {row.exam_date ? `（${row.exam_date.slice(0, 7)}）` : ''}
+    <div className="min-w-[210px] rounded-md border border-slate-200 bg-white/95 px-3 py-2 text-xs shadow-sm">
+      <p className="mb-1.5 flex items-center justify-between gap-2 font-semibold text-slate-800">
+        <span>{axis.key}</span>
+        <span className="text-[10px] font-normal text-slate-400">
+          {entries.length > 1 ? `可见 ${entries.length} 场` : '单场读数'}
+        </span>
       </p>
-      <ul className="space-y-0.5">
-        {axes.map((axis) => {
-          const readout = buildAxisReadout(axis, row)
-          return (
-            <li key={axis.key} className="flex items-center justify-between gap-4">
-              <span className="text-slate-500">{axis.key}</span>
-              <span className="font-medium text-slate-700">
-                {readout.rawLabel}
-                {readout.plotCoord != null && (
-                  <span className="ml-1 text-[10px] font-normal text-slate-400">
-                    (坐标 {readout.plotCoord})
-                  </span>
-                )}
+      <ul className="space-y-1">
+        {entries.map((entry) => (
+          <li
+            key={entry.examKey}
+            className={cn(
+              'flex items-center justify-between gap-3 rounded px-1.5 py-0.5',
+              entry.isHighlighted && 'bg-brand-50/90 ring-1 ring-brand-200',
+            )}
+          >
+            <span className="flex items-center gap-1.5 text-slate-600">
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: entry.color }}
+              />
+              <span className={cn(entry.isHighlighted && 'font-semibold text-brand-800')}>
+                {entry.examName}
               </span>
-            </li>
-          )
-        })}
+              {entry.isHighlighted && (
+                <span className="rounded bg-brand-600 px-1 py-0 text-[9px] font-medium text-white">
+                  已突出
+                </span>
+              )}
+            </span>
+            <span className={cn('font-medium tabular-nums text-slate-800', entry.readout.isMissing && 'text-slate-400')}>
+              {entry.readout.rawLabel}
+              {entry.readout.plotCoord != null && (
+                <span className="ml-1 text-[10px] font-normal text-slate-400">
+                  (坐标 {entry.readout.plotCoord})
+                </span>
+              )}
+            </span>
+          </li>
+        ))}
       </ul>
       <p className="mt-1.5 border-t border-slate-100 pt-1 text-[10px] text-slate-400">
         坐标仅为绘图位置，不代表年级中位；请以原值单位为准。
@@ -530,7 +617,14 @@ export function StudentScoreRadar({
                               axisLine={false}
                             />
                             <Tooltip
-                              content={<RadarTooltipContent rows={[row]} axes={group.axes} />}
+                              content={
+                                <RadarTooltipContent
+                                  rows={[row]}
+                                  axes={group.axes}
+                                  highlightedExamKey={row.exam_key}
+                                  hiddenExams={hiddenExams}
+                                />
+                              }
                               isAnimationActive={false}
                             />
                             <Radar
@@ -578,7 +672,14 @@ export function StudentScoreRadar({
                         axisLine={false}
                       />
                       <Tooltip
-                        content={<RadarTooltipContent rows={rows} axes={group.axes} />}
+                        content={
+                          <RadarTooltipContent
+                            rows={rows}
+                            axes={group.axes}
+                            highlightedExamKey={highlightedExamKey}
+                            hiddenExams={hiddenExams}
+                          />
+                        }
                         isAnimationActive={false}
                       />
                       {rows.map((row, index) => {

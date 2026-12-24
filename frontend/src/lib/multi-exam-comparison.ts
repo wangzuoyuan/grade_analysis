@@ -23,6 +23,15 @@ import {
 export type ExamSelectionPreset = 'recent_3' | 'recent_5' | 'all' | 'custom'
 export type RadarDisplayMode = 'overlay' | 'side_by_side'
 
+export interface TermWindow {
+  id: number | string
+  name: string
+  start_date: string
+  end_date: string
+  /** 是否对应后端 /shared/terms 中的真实 term_id（支持直接作为 scope term_id 透传）。 */
+  is_shared_term?: boolean
+}
+
 export interface MultiExamSubjectCell {
   /** 该场考试是否包含该学科记录（false=未录入/未考；true 且分数均空=缺考）。 */
   present: boolean
@@ -123,8 +132,9 @@ export function buildMultiExamStorageKey(scope: {
   mode: 'homeroom' | 'teaching'
   personId: string | number
   academicYearId?: number | string | null
+  termId?: number | string | null
 }): string {
-  return `${SELECTION_STORAGE_PREFIX}${scope.mode}:${String(scope.personId)}:ay=${scope.academicYearId ?? 'default'}`
+  return `${SELECTION_STORAGE_PREFIX}${scope.mode}:${String(scope.personId)}:ay=${scope.academicYearId ?? 'default'}:term=${scope.termId ?? 'all'}`
 }
 
 export function loadMultiExamSelection(
@@ -176,6 +186,60 @@ export function saveMultiExamSelection(
   } catch {
     // 隐私模式或存储受限时降级为内存态
   }
+}
+
+/** 按所选学期日期窗口过滤考试（未选学期时返回全学年；支持 YYYY-MM-DD 与 YYYY-MM）。 */
+export function filterExamsByTerm<T extends Pick<MultiExamRecord, 'exam_date'>>(
+  exams: ReadonlyArray<T>,
+  term: TermWindow | null | undefined,
+): T[] {
+  if (!term) return [...exams]
+  const startDay = term.start_date.slice(0, 10)
+  const endDay = term.end_date.slice(0, 10)
+  const startMonth = startDay.slice(0, 7)
+  const endMonth = endDay.slice(0, 7)
+  return exams.filter((exam) => {
+    const raw = exam.exam_date?.trim()
+    if (!raw) return false
+    if (raw.length >= 10) {
+      const day = raw.slice(0, 10)
+      return day >= startDay && day <= endDay
+    }
+    if (raw.length >= 7) {
+      const ym = raw.slice(0, 7)
+      return ym >= startMonth && ym <= endMonth
+    }
+    return false
+  })
+}
+
+/** 全部范围预设文案：选定具体学期时显示「全学期」，未选学期时明确显示「全学年」。 */
+export function allRangePresetLabel(activeTerm: TermWindow | null | undefined): string {
+  return activeTerm ? '全学期' : '全学年'
+}
+
+/**
+ * 班主任趋势图例与矩阵点击学科联动同步：
+ * - 单科模式（soloMode=true）：点击新学科后，唯一可见曲线立即跟随切换至新学科；
+ * - 多科模式（soloMode=false）：点击已隐藏学科时恢复该科显示，其余图例显隐保持不变。
+ */
+export function syncHiddenSubjectsOnFocusChange(params: {
+  allSubjects: ReadonlyArray<string>
+  prevHidden: ReadonlySet<string>
+  soloMode: boolean
+  nextFocused: string | null
+}): Set<string> {
+  const { allSubjects, prevHidden, soloMode, nextFocused } = params
+  if (!nextFocused) return new Set(prevHidden)
+  if (soloMode) {
+    return new Set(allSubjects.filter((s) => s !== nextFocused))
+  }
+  if (prevHidden.has(nextFocused)) {
+    const next = new Set(prevHidden)
+    next.delete(nextFocused)
+    return next
+  }
+  return new Set(prevHidden)
 }
 
 /** 严格按考试日期升序、名称升序、exam_key 升序排列。 */
