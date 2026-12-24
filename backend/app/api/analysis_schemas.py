@@ -268,12 +268,30 @@ class HomeroomRankFrequencyBin(BaseModel):
     separator_after: bool = False
 
 
+class HomeroomRankFrequencyExamValue(BaseModel):
+    exam_key: str
+    exam_name: str
+    exam_date: Optional[str] = None
+    value: Optional[float] = None
+    score: Optional[float] = None
+    bin_key: Optional[str] = None
+    source_column: Optional[str] = None
+    status: str = "valid"  # valid | absent | missing_metric | not_in_exam
+
+
 class HomeroomRankFrequencyStudent(BaseModel):
     person_id: int
     name: Optional[str] = None
     alias: Optional[str] = None
     counts: Dict[str, int] = Field(default_factory=dict)
     total_count: int = 0
+    absent_count: int = 0
+    missing_metric_count: int = 0
+    selected_exam_count: int = 0
+    first_value: Optional[float] = None
+    last_value: Optional[float] = None
+    first_last_delta: Optional[float] = None
+    exam_values: List[HomeroomRankFrequencyExamValue] = Field(default_factory=list)
 
 
 class HomeroomRankFrequencyResponse(BaseModel):
@@ -284,6 +302,7 @@ class HomeroomRankFrequencyResponse(BaseModel):
     exams: List[HomeroomRankFrequencyExam] = Field(default_factory=list)
     bins: List[HomeroomRankFrequencyBin] = Field(default_factory=list)
     students: List[HomeroomRankFrequencyStudent] = Field(default_factory=list)
+    uncounted_students: List[HomeroomRankFrequencyStudent] = Field(default_factory=list)
     metric_note: str
     coverage: Optional[ScoreCoverage] = None
 
@@ -316,6 +335,7 @@ class HomeroomRankRangeResponse(BaseModel):
 class HomeroomRankDistributionSeries(BaseModel):
     total_type: str
     counts: Dict[str, int] = Field(default_factory=dict)
+    students_by_bin: Dict[str, List[int]] = Field(default_factory=dict)
 
 
 class HomeroomRankDistributionResponse(BaseModel):
@@ -366,23 +386,93 @@ class BandEntry(BaseModel):
 
     2026-10-23：新增 names（段内学生姓名，按名次升序、与 students 一一对应，
     供前端悬浮展示名单；display_name 缺失者跳过）。
+    Issue #9：新增 kind/rank_min/rank_max/cumulative/cumulative_pct，用于完整覆盖
+    区间（含 81–399 等其他有名次区间与无名次）及累计统计。
     """
 
     label: str
     count: int = 0
     students: List[int] = Field(default_factory=list)
     names: List[str] = Field(default_factory=list)
+    kind: Optional[str] = None
+    rank_min: Optional[int] = None
+    rank_max: Optional[int] = None
+    cumulative: Optional[int] = None
+    cumulative_pct: Optional[float] = None
 
 
 class BandsResponse(BaseModel):
     metadata: AnalysisMetadata
     bands: List[BandEntry] = Field(default_factory=list)
+    complete_bands: List[BandEntry] = Field(default_factory=list)
+    other_ranked: Optional[BandEntry] = None
+    unranked: Optional[BandEntry] = None
     # metric=total 时回显所统计的 total_type；score 模式恒 null
     total_type: Optional[str] = None
     cutline_source: str = "系统分析配置段位切线（AnalysisConfig，按本班明细有效名次计算）"
     denominator: Optional[int] = None
     cohort_size: Optional[int] = None
     coverage: Optional[ScoreCoverage] = None
+
+
+class PairedCompareStudent(BaseModel):
+    person_id: int
+    name: Optional[str] = None
+    alias: Optional[str] = None
+    value_a: float
+    value_b: float
+    delta: float
+    improvement_delta: float
+    direction: str  # improved | unchanged | declined
+    group_rank_a: int
+    group_rank_b: int
+    group_rank_change: int
+    tier: str = "all"  # high | mid | low | all
+
+
+class PairedCompareGroupSummary(BaseModel):
+    tier: str
+    label: str
+    count: int
+    median_a: Optional[float] = None
+    median_b: Optional[float] = None
+    median_delta: Optional[float] = None
+    improved_count: int = 0
+    unchanged_count: int = 0
+    declined_count: int = 0
+
+
+class PairedCompareResponse(BaseModel):
+    metadata: AnalysisMetadata
+    exam_a: str
+    exam_b: str
+    metric: str
+    metric_label: str
+    metric_kind: str
+    higher_is_better: bool = True
+    unit: str = "分"
+    paired_count: int = 0
+    excluded_count: int = 0
+    only_a_count: int = 0
+    only_b_count: int = 0
+    both_missing_count: int = 0
+    column_mismatch_count: int = 0
+    small_sample: bool = False
+    small_sample_note: Optional[str] = None
+    median_a: Optional[float] = None
+    median_b: Optional[float] = None
+    median_delta: Optional[float] = None
+    improved_count: int = 0
+    unchanged_count: int = 0
+    declined_count: int = 0
+    rank_swap_count: int = 0
+    rank_swap_note: str = (
+        "组内换位仅反映两场可比同人内部的相对位次变化，不代表绝对成绩未改善（例如全员同步提分时组内换位为 0）。"
+    )
+    groups: List[PairedCompareGroupSummary] = Field(default_factory=list)
+    students: List[PairedCompareStudent] = Field(default_factory=list)
+    rank_swaps: List[PairedCompareStudent] = Field(default_factory=list)
+    summary_note: str = ""
 
 
 # ────────────────────── teaching（§2.2） ──────────────────────
@@ -488,15 +578,16 @@ class ClassCompareResponse(BaseModel):
 
 
 class TeachingScoreBand(BaseModel):
-    """单个分数段（左闭右开，90 入顶段、89.5 入 [80,90)）：顶段
-    high=None 表示 [low,+∞)；count 为本段人数，cumulative 自高分段
-    向下累计，cumulative_pct 为累计比例（%），valid_count=0 时 None。"""
+    """单个分数段（左闭右开，顶段左闭）：顶段 high=None 表示 [low,+∞)；
+    count 为本段人数，cumulative 自高分段向下累计，cumulative_pct 为
+    累计比例（%），valid_count=0 时 None；students 为本段学生 person_id。"""
 
     low: float
     high: Optional[float] = None
     count: int = 0
     cumulative: int = 0
     cumulative_pct: Optional[float] = None
+    students: List[int] = Field(default_factory=list)
 
 
 class TeachingScoreBandClass(BaseModel):
@@ -523,11 +614,13 @@ class TeachingScoreBandClass(BaseModel):
 class TeachingScoreBandsResponse(BaseModel):
     """分数段分析（2026-10-18，官方《分数段分析》表同构的本班口径）：
     仅当前范围所教教学班，不做年级/官方口径（官方班级均分表走
-    class-compare/班级对比页）。"""
+    class-compare/班级对比页）。Issue #9：按实际满分适配 5/10/20 分段。"""
 
     metadata: AnalysisMetadata
     subject: str
     band_width: int = 10
+    full_score: Optional[float] = None
+    band_ceiling: float = 100.0
     score_basis: str = "raw"
     classes: List[TeachingScoreBandClass] = Field(default_factory=list)
     merged: TeachingScoreBandClass

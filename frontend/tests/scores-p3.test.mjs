@@ -111,11 +111,12 @@ test('成绩页可切换历史学年且切年清理陈旧班级范围（P8-D）'
   assert.match(teachingScores, /<ScoreYearPicker \/>/, '教学成绩页应显示学年选择器')
 })
 
-test('班主任成绩页支持 URL ?tab= 直达（2026-10-22：白名单作初始 tab，非法回退默认）', () => {
+test('班主任成绩页支持 URL ?tab= 直达并映射旧 7 页签到 4 主入口（Issue #9）', () => {
   assert.match(homeroomScores, /searchParams\.get\('tab'\)/, '读取 ?tab= 参数')
-  assert.match(homeroomScores, /const SCORES_TABS = new Set\(\['averages', 'students', 'bands', 'duanwei', 'frequency', 'range', 'focus'\]/, '七个板块白名单')
-  assert.match(homeroomScores, /SCORES_TABS\.has\(requestedTab\) \? requestedTab : 'averages'/, '非法/缺省回退班级均分表')
-  assert.match(homeroomScores, /<Tabs defaultValue=\{initialTab\}/, '白名单值仅作初始值（非受控，页内切换照旧）')
+  assert.match(homeroomScores, /const SCORES_TABS = new Set<string>\(HOMEROOM_PRIMARY_TABS\)/, '收敛为 4 个主入口白名单')
+  assert.match(homeroomScores, /resolveLegacyHomeroomTab\(requestedTab\)/, '旧地址自动映射到新入口')
+  assert.match(homeroomScores, /resolveDefaultHomeroomTab\(/, '无显式 tab 时按是否有成绩/质量表选择默认入口')
+  assert.match(homeroomScores, /<Tabs[\s\S]{0,120}value=\{activeTab\}/, '受控页签支持状态恢复与返回定位')
 })
 
 test('缺考一律显示「—」，展示层绝不转 0（契约 §2.3）', () => {

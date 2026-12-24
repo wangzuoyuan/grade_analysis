@@ -899,6 +899,17 @@ export interface HomeroomRankMetricsResponse {
   metrics: HomeroomRankMetric[]
 }
 
+export interface HomeroomRankFrequencyExamValue {
+  exam_key: string
+  exam_name: string
+  exam_date: string | null
+  value: number | null
+  score: number | null
+  bin_key: string | null
+  source_column?: string | null
+  status: 'valid' | 'absent' | 'missing_metric' | 'not_in_exam'
+}
+
 export interface HomeroomRankFrequencyResponse {
   metadata: ResponseMetadata
   metric: string
@@ -912,7 +923,15 @@ export interface HomeroomRankFrequencyResponse {
     alias: string | null
     counts: Record<string, number>
     total_count: number
+    absent_count?: number
+    missing_metric_count?: number
+    selected_exam_count?: number
+    first_value?: number | null
+    last_value?: number | null
+    first_last_delta?: number | null
+    exam_values?: HomeroomRankFrequencyExamValue[]
   }>
+  uncounted_students?: HomeroomRankFrequencyResponse['students']
   metric_note: string
   coverage?: ScoreCoverage | null
 }
@@ -945,7 +964,11 @@ export interface HomeroomRankDistributionResponse {
   exam_name: string
   grade: number
   bins: Array<{ key: string; label: string }>
-  series: Array<{ total_type: string; counts: Record<string, number> }>
+  series: Array<{
+    total_type: string
+    counts: Record<string, number>
+    students_by_bin?: Record<string, PersonId[]>
+  }>
   metric_note: string
   coverage_by_total?: Record<string, ScoreCoverage> | null
 }
@@ -957,21 +980,89 @@ export interface HomeroomBandsQuery extends AnalysisScopeQuery {
   subject?: string
 }
 
-/** 单个段位；students 为该段位 person_id 清单（前端仅用 count 画条形）。
- *  names 为段内学生姓名（按名次升序、与 students 一一对应，2026-10-23 起后端返回，
- *  悬浮分段条时展示）；旧后端无此字段，故可选。 */
+/** 单个段位；students 为该段位 person_id 清单。
+ *  names 为段内学生姓名（按名次升序、与 students 一一对应）。
+ *  Issue #9：新增 kind/rank_min/rank_max/cumulative/cumulative_pct 支持完整区间与累计。 */
 export interface HomeroomBand {
   label: string
   count: number
   students: PersonId[]
   names?: string[]
+  kind?: string | null
+  rank_min?: number | null
+  rank_max?: number | null
+  cumulative?: number | null
+  cumulative_pct?: number | null
 }
 
 /** GET /api/v1/homeroom/analysis/bands 的响应。 */
 export interface HomeroomBandsResponse {
   bands: HomeroomBand[]
+  complete_bands?: HomeroomBand[]
+  other_ranked?: HomeroomBand | null
+  unranked?: HomeroomBand | null
   total_type?: string | null
+  denominator?: number | null
+  cohort_size?: number | null
   coverage?: ScoreCoverage | null
+}
+
+export interface PairedCompareStudent {
+  person_id: PersonId
+  name: string | null
+  alias: string | null
+  value_a: number
+  value_b: number
+  delta: number
+  improvement_delta: number
+  direction: 'improved' | 'unchanged' | 'declined'
+  group_rank_a: number
+  group_rank_b: number
+  group_rank_change: number
+  tier: 'high' | 'mid' | 'low' | 'all'
+}
+
+export interface PairedCompareGroupSummary {
+  tier: string
+  label: string
+  count: number
+  median_a: number | null
+  median_b: number | null
+  median_delta: number | null
+  improved_count: number
+  unchanged_count: number
+  declined_count: number
+}
+
+export interface PairedCompareResponse {
+  metadata: ResponseMetadata
+  exam_a: string
+  exam_b: string
+  metric: string
+  metric_label: string
+  metric_kind: string
+  higher_is_better: boolean
+  unit: string
+  paired_count: number
+  excluded_count: number
+  only_a_count: number
+  only_b_count: number
+  both_missing_count: number
+  column_mismatch_count?: number
+  small_sample: boolean
+  small_sample_note: string | null
+  median_a: number | null
+  median_b: number | null
+  median_delta: number | null
+  improved_count: number
+  unchanged_count: number
+  declined_count: number
+  rank_swap_count: number
+  rank_swap_note: string
+  groups: PairedCompareGroupSummary[]
+  students: PairedCompareStudent[]
+  rank_swaps: PairedCompareStudent[]
+  summary_note: string
 }
 
 /** 趋势单场数据点（契约 §2.1 trends；E03 等级分可选）。 */
@@ -1111,6 +1202,8 @@ export interface TeachingScoreBand {
   cumulative: number
   /** 累计比例（%）；valid_count=0 时为 null（不编造）。 */
   cumulative_pct: number | null
+  /** 本段学生 person_id 清单（Issue #9：支持区间点击筛人）。 */
+  students?: PersonId[]
 }
 
 /** 分数段分析的班级列；merged 合并列 teaching_class_id=null。stddev 为总体标准差 σ。 */
@@ -1136,6 +1229,8 @@ export interface TeachingScoreBandsResponse {
   metadata: ResponseMetadata
   subject: string
   band_width: number
+  full_score?: number | null
+  band_ceiling?: number
   score_basis: 'raw' | 'grade'
   classes: TeachingScoreBandClass[]
   merged: TeachingScoreBandClass
@@ -1560,6 +1655,23 @@ export function fetchHomeroomRankDistribution(
 /** GET /api/v1/homeroom/analysis/bands（契约 p3 §2.1；阈值读既有 AnalysisConfig 口径） */
 export function fetchHomeroomBands(q: HomeroomBandsQuery): Promise<HomeroomBandsResponse> {
   return request<HomeroomBandsResponse>(withQuery(`${API_V1_BASE}/homeroom/analysis/bands`, { ...q }))
+}
+
+/** GET /api/v1/homeroom/analysis/paired-compare（Issue #9：两场可比同人配对对比） */
+export function fetchHomeroomPairedCompare(
+  examA: string,
+  examB: string,
+  metric: string,
+  q: AnalysisScopeQuery = {},
+): Promise<PairedCompareResponse> {
+  return request<PairedCompareResponse>(
+    withQuery(`${API_V1_BASE}/homeroom/analysis/paired-compare`, {
+      exam_a: examA,
+      exam_b: examB,
+      metric,
+      ...q,
+    }),
+  )
 }
 
 /** GET /api/v1/homeroom/analysis/trends?person_id=（契约 p3 §2.1；按学年分组，不跨年连算） */

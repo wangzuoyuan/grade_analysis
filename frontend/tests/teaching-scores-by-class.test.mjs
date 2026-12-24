@@ -214,7 +214,7 @@ test('趋势仅使用导入百分比，0分及0%有效，缺考和无百分比�
 
 test('成绩页去除分班计算与重复对比，对比页不再读取或显示学生明细',()=>{
   const page=readFileSync(path.join(root,'components/scores/TeachingScores.tsx'),'utf8')
-  assert.match(page,/<TeachingStudentDetails rows=\{students\} grade=\{examGrade\}/)
+  assert.match(page,/<TeachingStudentDetails[\s\S]{0,120}rows=\{(?:students|filteredStudents)\}[\s\S]{0,120}grade=\{examGrade\}/)
   assert.doesNotMatch(page,/classGroups|fetchTeachingClassCompare|ClassComparePanel/)
   const compare=readFileSync(path.join(root,'components/scores/TeachingPlatformCompare.tsx'),'utf8')
   assert.doesNotMatch(compare,/platformStudents|学生成绩明细|TeachingQualitySupplement/)
