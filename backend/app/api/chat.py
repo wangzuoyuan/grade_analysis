@@ -256,7 +256,7 @@ def build_system_prompt(snapshot: dict, time_anchor: Optional[dict] = None) -> s
         "8. 工具用量（2026-11-15）：全班或多学生的汇总问题（缺交/预警/分布等）"
         "优先一次调用覆盖全班的汇总类工具（get_homework_warnings / "
         "get_exam_students / get_diagnosis_summary 等），按学科细分用 subject / "
-        "homework_type 参数或在汇总结果上自行分组，**不要**对每个学生逐一调用"
+        "作业内容（homework_type 参数，#14 起按批次内容匹配）或在汇总结果上自行分组，**不要**对每个学生逐一调用"
         "单人工具（get_homework_student / get_homework_student_subjects）——逐人"
         "批量调用会耗尽回答长度上限，导致最终回答被截断。\n"
     )

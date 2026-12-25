@@ -2969,14 +2969,20 @@ export interface HomeworkInputSpec {
   exceptions?: HomeworkRowInput[]
 }
 
-/** POST /homework/preview 的请求体（零写入解析）。 */
+/** POST /homework/preview 的请求体（零写入解析）。
+ * #14（2026-12-24）起按内容录入：content 可空（无内容批次合法）；
+ * homework_type 为废弃兼容别名（旧客户端），服务端映射为 content。 */
 export interface HomeworkPreviewRequest {
   mode: WorkspaceMode
   class_id?: number
   teaching_class_id?: number
   academic_year_id?: number
   subject: string
-  homework_type: string
+  content?: string
+  /** @deprecated 作业种类已废弃；等效于 content 的兼容别名。 */
+  homework_type?: string
+  /** 批次来源（UI 不采集；默认 teacher）。 */
+  source?: string
   /** ISO 日期（YYYY-MM-DD）。 */
   assigned_date: string
   due_date?: string
@@ -3007,7 +3013,9 @@ export interface HomeworkExistingBatch {
 
 export interface HomeworkPreviewAssignment {
   subject: string
+  /** @deprecated 兼容保留：值 = content 或旧种类（历史说明）；新消费方读 content。 */
   homework_type: string
+  content?: string | null
   assigned_date: string
   due_date?: string | null
   expected_members: HomeworkPersonBrief[]
@@ -3031,11 +3039,14 @@ export interface HomeworkConfirmResponse {
   excused: number
 }
 
-/** PATCH /homework/assignments/{id} 的请求体（revision 乐观锁必带）。 */
+/** PATCH /homework/assignments/{id} 的请求体（revision 乐观锁必带）。
+ * #14 起内容写 content（显式空串 = 清除内容）；homework_type 为废弃别名。 */
 export interface HomeworkPatchRequest {
   revision: number
   rows?: HomeworkRowInput[]
   due_date?: string | null
+  content?: string
+  /** @deprecated 作业种类已废弃；等效于 content 的兼容别名。 */
   homework_type?: string
   assigned_date?: string
   subject?: string
@@ -3071,7 +3082,9 @@ export interface HomeworkAssignmentListItem extends HomeworkRateStats {
   assignment_id: number
   data_domain: DataDomain
   subject: string
+  /** @deprecated 兼容保留：值 = content 或旧种类（历史说明）；新消费方读 content。 */
   homework_type: string
+  content?: string | null
   assigned_date: string
   due_date?: string | null
   revision: number
@@ -3100,7 +3113,9 @@ export interface HomeworkAssignmentDetail extends HomeworkRateStats {
   data_domain: DataDomain
   academic_year_id: number
   subject: string
+  /** @deprecated 兼容保留：值 = content 或旧种类（历史说明）；新消费方读 content。 */
   homework_type: string
+  content?: string | null
   assigned_date: string
   due_date?: string | null
   revision: number
@@ -3129,7 +3144,9 @@ export interface HomeworkStudentEvent {
   assignment_id: number
   assigned_date: string
   subject: string
+  /** @deprecated 兼容保留：值 = content 或旧种类（历史说明）；新消费方读 content。 */
   homework_type: string
+  content?: string | null
   status: string
   evaluation?: string | null
   /** 批次归属域（'homeroom' | 'teaching'）；与当前工作台域不同 =
@@ -3148,7 +3165,9 @@ export interface HomeworkStudentStreaks {
  * 连缺按已交处理并单列提示人工核实）。 */
 export interface HomeworkConflictBatch {
   assignment_id: number
+  /** @deprecated 兼容保留：值 = content 或旧种类（历史说明）；新消费方读 content。 */
   homework_type: string
+  content?: string | null
   data_domain: string
   status: string
 }
@@ -3172,7 +3191,22 @@ export interface HomeworkRecentMissing {
   assignment_id: number
   assigned_date: string
   subject: string
+  /** @deprecated 兼容保留：值 = content 或旧种类（历史说明）；新消费方读 content。 */
   homework_type: string
+  content?: string | null
+}
+
+/** C2/#15：近 N 天窗口统计（按批口径；无登记与零缺交分开）。 */
+export interface HomeworkWindowStats {
+  days: number
+  missing_count: number
+  /** 应交且未豁免的批次数（分母）；0 = 窗口内无应交登记。 */
+  opportunities: number
+  /** 缺交率 = 缺交批次 / 机会批次；无登记（opportunities=0）时为 null。 */
+  missing_rate: number | null
+  /** 窗口内最近一次有应交批次的日期；无登记为 null。 */
+  last_record_date: string | null
+  registered: boolean
 }
 
 export interface HomeworkWarningStudent {
@@ -3187,6 +3221,9 @@ export interface HomeworkWarningStudent {
   recent_missing: HomeworkRecentMissing[]
   /** 2026-10-24：两侧同日同学科登记打架的冲突日（已按已交处理）。 */
   conflicts?: { date: string; subject: string }[]
+  /** C2/#15：近 7/30 天次数、机会数、比例与最近记录日期（按批，与全期口径一致）。 */
+  recent_7d?: HomeworkWindowStats | null
+  recent_30d?: HomeworkWindowStats | null
 }
 
 export interface HomeworkAuxWarningStudent {
@@ -3206,6 +3243,8 @@ export interface HomeworkWarningsResponse {
   students: HomeworkWarningStudent[]
   quality: HomeworkAuxWarningStudent[]
   forgot: HomeworkAuxWarningStudent[]
+  /** C2/#15：窗口统计口径说明（按批、无登记与零缺交分开）。 */
+  window_note?: string
 }
 
 export interface HomeworkWarningDismissPayload {
@@ -3522,7 +3561,9 @@ export function homeworkCorrelation(
 export function studentHomeworkAnalysis(
   mode: WorkspaceMode,
   q: HomeworkScopeQuery & { subject?: string; window_days: 14 | 30; grade?: number;
-    person_id?: number; end_exam_name?: string; homework_type?: string },
+    person_id?: number; end_exam_name?: string; homework_type?: string;
+    /** C2/#15：fixed（默认，考前 N 天）| between_exams（上一次考试次日至本次考试前）。 */
+    window_mode?: 'fixed' | 'between_exams' },
 ): Promise<import('./student-homework').StudentHomeworkResponse> {
   return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/homework-students`, { ...q }))
 }

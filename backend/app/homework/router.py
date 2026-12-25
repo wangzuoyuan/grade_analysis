@@ -163,19 +163,6 @@ async def hw_correlation(class_num: Optional[int] = None, exam_id: Optional[int]
         db.close()
 
 
-@router.get("/homework/correlation/subjects")
-async def hw_correlation_subjects(class_num: Optional[int] = None, exam_id: Optional[int] = None):
-    db = next(get_db())
-    try:
-        class_num = _validated_scope_class_num(db, class_num)
-        try:
-            return service.subject_correlation_ranking(db, class_num, exam_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-    finally:
-        db.close()
-
-
 @router.get("/homework/student/{student_id}")
 async def hw_student_summary(student_id: str, class_num: Optional[int] = None):
     """单个学生作业概况（供学生画像页作业卡片）。"""

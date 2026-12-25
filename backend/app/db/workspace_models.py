@@ -686,10 +686,13 @@ class ImportBatch(Base):
 class HomeworkAssignment(Base):
     """作业布置批次（契约 §2.1，R10 冻结最小契约；完整录入/预警规则属 P5）。
 
-    subject（学科）与 homework_type（作业种类）分列，绝不混用；
-    batch_token 为幂等键：重试同 token 不新增批次，一天同科同种类多份
-    作业各自持不同 token。expected_members_json 为应交成员快照（提交率
-    分母以此为准，不取当天班级人数）。"""
+    #14（2026-12-24）起作业按**内容**录入：content 为新内容字段（长文本，
+    可空——班主任侧常只登记收交不写内容）；homework_type（作业种类）废弃
+    为兼容列，仅历史批次保留旧分类值、且只在缺 content 时作历史说明，
+    新批次恒 NULL。同日同科多份作业靠批次 ID（batch_token 幂等键）区别，
+    不再依赖种类。expected_members_json 为应交成员快照（提交率分母以此
+    为准，不取当天班级人数）。source 记录批次来源（teacher=教师录入；
+    E2 订正布置等后续来源经 preview 请求 source 字段扩展）。"""
     __tablename__ = "homework_assignment"
     id = Column(Integer, primary_key=True)
     data_domain = Column(String(16), nullable=False)
@@ -699,13 +702,20 @@ class HomeworkAssignment(Base):
     class_ref_id = Column(Integer, nullable=False)
     academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
     subject = Column(String(32), nullable=False)
-    homework_type = Column(String(32), nullable=False)
+    # 旧种类列：NOT NULL 约束已解除（迁移 0027），停止新写入，仅历史值兼容读取
+    homework_type = Column(String(32), nullable=True)
+    # 作业内容（长文本，可空）；展示与筛选口径见 api/homework.py 的 _effective_content
+    content = Column(Text, nullable=True)
     assigned_date = Column(Date, nullable=False)
     due_date = Column(Date, nullable=True)
     batch_token = Column(String(64), nullable=False, unique=True)
     expected_members_json = Column(Text, nullable=False)
     revision = Column(Integer, nullable=False, default=1)
     status = Column(String(16), nullable=False, default="active")
+    # 批次来源（#14 为 E2 保留）：teacher=教师工作台录入；后续来源（如
+    # E2 订正布置）经 preview 请求 source 字段持久化，UI 不采集。
+    # server_default 保证裸 SQL 写入方（迁移/备份恢复脚本）不受影响（同 0010 惯例）
+    source = Column(String(32), nullable=False, default="teacher", server_default="teacher")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -1206,4 +1216,294 @@ class WsAiPurposeBinding(Base):
             "purpose IN ('chat', 'paper_parse', 'homework_link', 'report')",
             name="ck_ai_purpose",
         ),
+    )
+
+
+# ─────────────────────────────────────────────────────────────
+# 按卷存储与动态小题分（D2 / #18，对齐 D1 / #17 契约）
+# ─────────────────────────────────────────────────────────────
+
+class WsPaperVersion(Base):
+    """试卷版本：按考试根事件、学科与卷别（如 main/A/B）版本化存储。
+
+    D3（#19）确认与修订：
+    - revision_counter 单调整卷修订计数（确认/修订/撤销各 +1），核对页提交
+      base_revision 必须等于当前值，防错版本与并发写互相覆盖。
+    - stats_stale 在已确认分值被修订后置 1，通知统计（#22/D6）刷新既有结果；
+      统计刷新后由消费方清 0。
+    - paper_max_source/evidence 记录全卷总分的依据（official/rubric/paper/
+      shared_rule/teacher），绝不从最高分或合计倒推。
+    """
+    __tablename__ = "ws_paper_version"
+    id = Column(Integer, primary_key=True)
+    academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
+    exam_event_id = Column(Integer, ForeignKey("workspace_exam_event.id"), nullable=True)
+    exam_name = Column(String(128), nullable=False)
+    exam_date = Column(Date, nullable=True)
+    subject = Column(String(32), nullable=False)
+    paper_variant = Column(String(32), nullable=False, default="main", server_default="main")
+    version_no = Column(Integer, nullable=False, default=1, server_default="1")
+    status = Column(String(16), nullable=False, default="draft", server_default="draft")
+    paper_max = Column(Float, nullable=True)
+    paper_max_source = Column(String(32), nullable=True)
+    paper_max_evidence = Column(Text, nullable=True)
+    answer_layout = Column(String(32), nullable=True)
+    source_label = Column(String(128), nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    revision_counter = Column(Integer, nullable=False, default=1, server_default="1")
+    stats_stale = Column(Integer, nullable=False, default=0, server_default="0")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft', 'confirmed', 'archived')",
+            name="ck_paper_version_status",
+        ),
+        Index(
+            "idx_paper_version_scope",
+            "academic_year_id",
+            "exam_event_id",
+            "subject",
+            "paper_variant",
+        ),
+    )
+
+
+class WsPaperSourceColumn(Base):
+    """原始表格列坐标、表头文本及解析角色（含人工纠正覆盖）。"""
+    __tablename__ = "ws_paper_source_column"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    sheet_name = Column(String(128), nullable=True)
+    col_index = Column(Integer, nullable=False)
+    col_letter = Column(String(16), nullable=False)
+    header_row_start = Column(Integer, nullable=False, default=1)
+    header_row_end = Column(Integer, nullable=False, default=1)
+    header_top = Column(Text, nullable=True)
+    header_bottom = Column(Text, nullable=True)
+    raw_header = Column(Text, nullable=False)
+    col_role = Column(String(32), nullable=False)
+    override_role = Column(String(32), nullable=True)
+    paired_col_index = Column(Integer, nullable=True)
+    group_key = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("paper_version_id", "col_index", name="uq_paper_source_col"),
+        Index("idx_paper_source_col_version", "paper_version_id"),
+    )
+
+
+class WsPaperScoringItem(Base):
+    """计分项：与原列对应，绝不从最高分猜满分（max_points 默认 NULL）。
+
+    D3（#19）确认与修订：
+    - 确认动作把 review_status 置 confirmed 并 confirm_seq +1；再确认即修订，
+      旧值保存在 ws_paper_revision_log（来源与版本可追溯）。
+    - reference_answer 可空：无参考答案也能确认分值与考点。
+    - conflict_json 存未裁定冲突（如实得分超满分：候选满分 vs 观察最高分），
+      教师裁定（调整满分或修正分数）后随下次确认清除。
+    """
+    __tablename__ = "ws_paper_scoring_item"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    item_id = Column(String(64), nullable=False)
+    col_key = Column(String(64), nullable=False)
+    source_col_index = Column(Integer, nullable=False)
+    answer_col_index = Column(Integer, nullable=True)
+    source_label = Column(Text, nullable=False)
+    question_no = Column(String(32), nullable=True)
+    sub_no = Column(String(32), nullable=True)
+    group_key = Column(String(64), nullable=True)
+    group_label = Column(String(128), nullable=True)
+    has_answer_col = Column(Integer, nullable=False, default=0, server_default="0")
+    is_optional = Column(Integer, nullable=False, default=0, server_default="0")
+    max_points = Column(Float, nullable=True)
+    max_points_evidence = Column(Text, nullable=True)
+    max_points_source = Column(
+        String(32), nullable=False, default="unknown", server_default="unknown"
+    )
+    question_type = Column(String(32), nullable=True)
+    # regular 必做 / optional 选做 / bonus 加分 / excluded 不计分（契约 §4 枚举；
+    # 全卷合计只取 regular，导入的 is_optional 与此联动）
+    scoring_mode = Column(String(16), nullable=False, default="regular", server_default="regular")
+    reference_answer = Column(Text, nullable=True)
+    answer_evidence = Column(Text, nullable=True)
+    answer_source = Column(String(32), nullable=True)
+    paper_path = Column(String(128), nullable=True)
+    primary_kp = Column(String(128), nullable=True)
+    secondary_kps = Column(JSON, nullable=True)
+    review_status = Column(String(16), nullable=False, default="draft", server_default="draft")
+    confirm_seq = Column(Integer, nullable=False, default=0, server_default="0")
+    confirmed_by = Column(Integer, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    conflict_json = Column(JSON, nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "review_status IN ('draft', 'candidate', 'review', 'confirmed')",
+            name="ck_paper_item_review_status",
+        ),
+        UniqueConstraint("paper_version_id", "item_id", name="uq_paper_item_id"),
+        UniqueConstraint("paper_version_id", "col_key", name="uq_paper_item_col_key"),
+        Index("idx_paper_item_version", "paper_version_id"),
+    )
+
+
+class WsPaperItemGroup(Base):
+    """题组 / 跨题汇总关系（如组 8 或混合组 9、16、17），用于核对且防重计。
+
+    D3（#19）：组满分可只知整组总分（如整题 8 分、两问无明细），确认时记录
+    来源与证据；与子项满分核对——齐全必须相等、部分已知必须小于（绝不倒推
+    缺失满分）。
+    """
+    __tablename__ = "ws_paper_item_group"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    group_key = Column(String(64), nullable=False)
+    group_label = Column(String(128), nullable=False)
+    parent_header = Column(Text, nullable=True)
+    max_points = Column(Float, nullable=True)
+    max_points_source = Column(String(32), nullable=True)
+    max_points_evidence = Column(Text, nullable=True)
+    member_item_ids = Column(JSON, nullable=False)
+    source_col_index = Column(Integer, nullable=True)
+    is_mixed = Column(Integer, nullable=False, default=0, server_default="0")
+    confirm_seq = Column(Integer, nullable=False, default=0, server_default="0")
+    confirmed_by = Column(Integer, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("paper_version_id", "group_key", name="uq_paper_group_key"),
+        Index("idx_paper_group_version", "paper_version_id"),
+    )
+
+
+class WsPaperClassImport(Base):
+    """单个教学班的小题分导入记录，支持复用同卷标注与撤销重导。"""
+    __tablename__ = "ws_paper_class_import"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
+    exam_event_id = Column(Integer, ForeignKey("workspace_exam_event.id"), nullable=True)
+    teaching_class_id = Column(Integer, ForeignKey("teaching_class.id"), nullable=False)
+    filename = Column(String(256), nullable=False)
+    file_format = Column(String(16), nullable=False)
+    content_digest = Column(String(128), nullable=False)
+    status = Column(String(16), nullable=False, default="confirmed", server_default="confirmed")
+    column_mapping_json = Column(JSON, nullable=True)
+    summary_json = Column(JSON, nullable=True)
+    reverted_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('confirmed', 'reverted')",
+            name="ck_paper_class_import_status",
+        ),
+        Index(
+            "idx_paper_class_import_scope",
+            "paper_version_id",
+            "teaching_class_id",
+            "status",
+        ),
+    )
+
+
+class WsPaperStudentResponse(Base):
+    """单班单学生的逐卷作答头信息：学号保留文本前导零，冲突行暂缓。"""
+    __tablename__ = "ws_paper_student_response"
+    id = Column(Integer, primary_key=True)
+    class_import_id = Column(
+        Integer, ForeignKey("ws_paper_class_import.id", ondelete="CASCADE"), nullable=False
+    )
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    teaching_class_id = Column(Integer, ForeignKey("teaching_class.id"), nullable=False)
+    identity_id = Column(Integer, ForeignKey("ws_student_identity.id"), nullable=True)
+    row_index = Column(Integer, nullable=False)
+    student_id_text = Column(Text, nullable=True)
+    student_name = Column(String(64), nullable=True)
+    match_status = Column(String(32), nullable=False)
+    row_status = Column(String(16), nullable=False, default="committed", server_default="committed")
+    reported_total = Column(Float, nullable=True)
+    computed_total = Column(Float, nullable=True)
+    total_diff = Column(Float, nullable=True)
+    has_rounding_diff = Column(Integer, nullable=False, default=0, server_default="0")
+    check_notes = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "match_status IN ('matched', 'duplicate_name', 'conflict', 'unmatched', 'absent')",
+            name="ck_paper_resp_match_status",
+        ),
+        CheckConstraint(
+            "row_status IN ('committed', 'held')",
+            name="ck_paper_resp_row_status",
+        ),
+        Index("idx_paper_resp_import", "class_import_id"),
+        Index("idx_paper_resp_identity", "paper_version_id", "identity_id"),
+    )
+
+
+class WsPaperItemScore(Base):
+    """逐人逐题实得分与作答：缺考/空卷/选做未选存 NULL，真实零分存 0.0。"""
+    __tablename__ = "ws_paper_item_score"
+    id = Column(Integer, primary_key=True)
+    response_id = Column(
+        Integer, ForeignKey("ws_paper_student_response.id", ondelete="CASCADE"), nullable=False
+    )
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    scoring_item_id = Column(
+        Integer, ForeignKey("ws_paper_scoring_item.id", ondelete="CASCADE"), nullable=False
+    )
+    identity_id = Column(Integer, ForeignKey("ws_student_identity.id"), nullable=True)
+    score = Column(Float, nullable=True)
+    score_status = Column(String(24), nullable=False)
+    raw_answer = Column(Text, nullable=True)
+    raw_score_text = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "score_status IN ('scored', 'zero', 'absent', 'blank', 'optional_unselected', 'invalid')",
+            name="ck_paper_item_score_status",
+        ),
+        UniqueConstraint("response_id", "scoring_item_id", name="uq_paper_resp_item"),
+        Index("idx_paper_item_score_item", "scoring_item_id"),
+        Index("idx_paper_item_score_version", "paper_version_id"),
+    )
+
+
+class WsPaperRevisionLog(Base):
+    """试卷与小题导入的修订/撤销/复用审计日志。"""
+    __tablename__ = "ws_paper_revision_log"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    action = Column(String(32), nullable=False)
+    actor_teacher_id = Column(Integer, nullable=True)
+    detail_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_paper_revision_version", "paper_version_id"),
     )

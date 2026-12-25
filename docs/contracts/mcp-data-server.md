@@ -25,7 +25,7 @@
 | `execute_readonly_sql` | 自由多维分析 | 执行任意单条只读 `SELECT` / `WITH (CTE)` 查询，支持参数绑定、多表 JOIN、窗口函数与 `json_each`/`json_extract`（重名输出列自动消歧） |
 | `get_students_dataset` | 原始数据集 | 导出学生身份（含学籍代码 `xueji`）、历史学号别名演进、行政班/教学班历次在籍记录及显式跨域映射 |
 | `get_scores_dataset` | 原始数据集 | 导出扁平化逐条成绩事实（原始分、等级分、年级百分位、学籍/年级名次、`is_absent` 标记、班级/学年/考试事件维度，`YYYY-MM` 截止日期覆盖整月） |
-| `get_homework_dataset` | 原始数据集 | 导出作业批次（兼容 `[id,...]` 与 `{"person_ids":[...]}` 快照及 `migration:` 迁移批次名册还原）、逐人例外与评价、统计排除标记，支持 `expand_implicit_submitted=true` 展开隐式已交行 |
+| `get_homework_dataset` | 原始数据集 | 导出作业批次（兼容 `[id,...]` 与 `{"person_ids":[...]}` 快照及 `migration:` 迁移批次名册还原）、逐人例外与评价、统计排除标记，支持 `expand_implicit_submitted=true` 展开隐式已交行。#14（2026-12-24）起作业按 `content` 内容录入（可空）；`homework_type` 为废弃种类列（仅历史批次有值，缺 content 时作历史说明），`homework_types` 筛选参数按内容匹配（content 优先、历史种类回退） |
 | `get_notes_and_interventions_dataset` | 原始数据集 | 导出成长/谈话/家访/奖惩档案及多指标干预目标（`ws_intervention_target`）与基线 |
 | `get_official_benchmarks_dataset` | 原始数据集 | 导出全年级班级均分表、名次段人数表、教学单科官方质量表、对照名册与系统参考阈值（支持稳定排序、`offset` 翻页、`total_count`、`truncated`、`next_offset` 与分区 `pagination` 信息） |
 

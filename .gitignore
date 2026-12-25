@@ -29,3 +29,6 @@ docs/planning/06-collaboration.md
 # 本地 AI 工具产物（效果图/浏览器会话），不入库
 .zcode/
 .playwright-mcp/
+
+# Python 打包构建副产物（#40 wheel 测试生成）
+backend/build/

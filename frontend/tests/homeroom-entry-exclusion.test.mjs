@@ -144,16 +144,16 @@ test('用户真实用例：姓名：学科作业，学科（如 秦一：语文�
 
   const chiGroup = split.subjectGroups.find((g) => g.subject === '语文')
   assert.ok(chiGroup)
-  assert.equal(chiGroup.homeworkType, '作文', '剥离学科名后提取作业内容为 作文')
+  assert.equal(chiGroup.content, '作文', '剥离学科名后提取作业内容为 作文')
   assert.equal(chiGroup.input.kind, 'detailed')
   assert.equal(chiGroup.input.rows.length, 1)
   assert.equal(chiGroup.input.rows[0].name_or_alias, '秦一')
   assert.equal(chiGroup.input.rows[0].status, 'missing')
-  assert.equal(chiGroup.input.rows[0].evaluation, undefined, '作业内容只存批次 homeworkType，绝不写入 evaluation')
+  assert.equal(chiGroup.input.rows[0].evaluation, undefined, '作业内容只存批次 content，绝不写入 evaluation')
 
   const mathGroup = split.subjectGroups.find((g) => g.subject === '数学')
   assert.ok(mathGroup)
-  assert.equal(mathGroup.homeworkType, null, '只有学科信息录入时作业内容为 null')
+  assert.equal(mathGroup.content, null, '只有学科信息录入时作业内容为 null')
   assert.equal(mathGroup.input.kind, 'detailed')
   assert.equal(mathGroup.input.rows.length, 1)
   assert.equal(mathGroup.input.rows[0].name_or_alias, '秦一')
@@ -162,7 +162,7 @@ test('用户真实用例：姓名：学科作业，学科（如 秦一：语文�
 
   const chemGroup = split.subjectGroups.find((g) => g.subject === '化学')
   assert.ok(chemGroup)
-  assert.equal(chemGroup.homeworkType, null)
+  assert.equal(chemGroup.content, null)
   assert.equal(chemGroup.input.kind, 'detailed')
   assert.equal(chemGroup.input.rows.length, 1)
   assert.equal(chemGroup.input.rows[0].name_or_alias, '秦四')
@@ -250,7 +250,7 @@ test('方案A：同学生录入多项作业时拆分为独立批次，缺交记�
   // 拆分为：数学、英语(练习册)、英语(听力) 共 3 个独立批次
   assert.equal(split.subjectGroups.length, 3)
 
-  const engWorkbook = split.subjectGroups.find((g) => g.subject === '英语' && g.homeworkType === '练习册')
+  const engWorkbook = split.subjectGroups.find((g) => g.subject === '英语' && g.content === '练习册')
   assert.ok(engWorkbook, '应生成【英语 · 练习册】独立批次')
   assert.equal(engWorkbook.input.rows.length, 2)
   const gWorkbook = engWorkbook.input.rows.find((r) => r.name_or_alias === '秦十九')
@@ -260,7 +260,7 @@ test('方案A：同学生录入多项作业时拆分为独立批次，缺交记�
   assert.ok(wWorkbook)
   assert.equal(wWorkbook.evaluation, undefined, '作业内容不再塞入 evaluation（ADR-031 分家）')
 
-  const engListening = split.subjectGroups.find((g) => g.subject === '英语' && g.homeworkType === '听力')
+  const engListening = split.subjectGroups.find((g) => g.subject === '英语' && g.content === '听力')
   assert.ok(engListening, '应生成【英语 · 听力】独立批次')
   assert.equal(engListening.input.rows.length, 2)
   const gListening = engListening.input.rows.find((r) => r.name_or_alias === '秦十九')
@@ -269,7 +269,7 @@ test('方案A：同学生录入多项作业时拆分为独立批次，缺交记�
 
   const mathGroup = split.subjectGroups.find((g) => g.subject === '数学')
   assert.ok(mathGroup)
-  assert.equal(mathGroup.homeworkType, null)
+  assert.equal(mathGroup.content, null)
   assert.equal(mathGroup.input.rows.length, 1)
   assert.equal(mathGroup.input.rows[0].name_or_alias, '秦十九')
   assert.equal(mathGroup.input.rows[0].evaluation, undefined)
@@ -291,20 +291,20 @@ test('用户真实 8 行整段粘贴：「学科+作业名：名单」前缀全�
   assert.equal(split.plainLines.length, 0, '8 行全部应带学科前缀，不得落入 plainLines 报「未标注学科」')
   assert.equal(split.subjectGroups.length, 8, '应拆为 8 个批次')
 
-  const findGroup = (subject, homeworkType) =>
-    split.subjectGroups.find((g) => g.subject === subject && (g.homeworkType ?? null) === homeworkType)
+  const findGroup = (subject, content) =>
+    split.subjectGroups.find((g) => g.subject === subject && (g.content ?? null) === content)
 
-  // 纯学科前缀：homeworkType 均为 null
+  // 纯学科前缀：content 均为 null
   for (const [subject, n] of [['物理', 3], ['地理', 2], ['英语', 1], ['生物', 1]]) {
     const group = findGroup(subject, null)
     assert.ok(group, `应生成【${subject}】批次`)
-    assert.equal(group.homeworkType, null, `${subject} 无作业内容`)
+    assert.equal(group.content, null, `${subject} 无作业内容`)
     assert.equal(group.input.kind, 'detailed')
     assert.equal(group.input.rows.length, n, `${subject} 名单人数`)
     assert.ok(group.input.rows.every((r) => r.status === 'missing'), `${subject} 裸姓名应为缺交`)
   }
 
-  // 学科+作业名前缀：剥离学科名后残留作为 homeworkType，拆为独立批次
+  // 学科+作业名前缀：剥离学科名后残留作为 content，拆为独立批次
   const mathZhengli = findGroup('数学', '订正')
   assert.ok(mathZhengli, '应生成【数学 · 订正】批次')
   assert.equal(mathZhengli.input.kind, 'detailed')
@@ -313,22 +313,22 @@ test('用户真实 8 行整段粘贴：「学科+作业名：名单」前缀全�
   for (const name of ['秦一', '秦十五', '秦十一']) {
     assert.ok(mathZhengli.input.rows.some((r) => r.name_or_alias === name), `数学·订正 名单应含 ${name}`)
   }
-  assert.equal(mathZhengli.input.rows[0].evaluation, undefined, '作业内容只存批次 homeworkType，绝不写入 evaluation')
+  assert.equal(mathZhengli.input.rows[0].evaluation, undefined, '作业内容只存批次 content，绝不写入 evaluation')
 
   const mathJuanzi = findGroup('数学', '卷子')
   assert.ok(mathJuanzi, '应生成【数学 · 卷子】批次')
-  assert.equal(mathJuanzi.homeworkType, '卷子')
+  assert.equal(mathJuanzi.content, '卷子')
   assert.equal(mathJuanzi.input.rows.length, 1)
   assert.equal(mathJuanzi.input.rows[0].name_or_alias, '秦二十七')
 
   const chemLianxi = findGroup('化学', '练习册')
   assert.ok(chemLianxi, '应生成【化学 · 练习册】批次')
-  assert.equal(chemLianxi.homeworkType, '练习册')
+  assert.equal(chemLianxi.content, '练习册')
   assert.equal(chemLianxi.input.rows.length, 2)
 
   const chemJuanzi = findGroup('化学', '卷子')
   assert.ok(chemJuanzi, '应生成【化学 · 卷子】批次')
-  assert.equal(chemJuanzi.homeworkType, '卷子')
+  assert.equal(chemJuanzi.content, '卷子')
   assert.equal(chemJuanzi.input.rows.length, 5)
 })
 
@@ -346,7 +346,7 @@ test('防呆：左侧无学科词（如「听力第四周：张三」）绝不�
   assert.equal(split.subjectGroups.length, 0, '绝无 subject=「听力第四周」的假学科批次')
   assert.equal(split.unmarkedGroups.length, 1, '应归入待定学科组')
   const unmarked = split.unmarkedGroups[0]
-  assert.equal(unmarked.homeworkType, '听力第四周', '作业名保留')
+  assert.equal(unmarked.content, '听力第四周', '作业名保留')
   assert.equal(unmarked.line, '听力第四周：张三，李四', '原始整行供报错文案引用')
   assert.equal(unmarked.input.kind, 'detailed')
   // 右侧名单语义与学科分支完全一致：裸姓名=缺交
@@ -380,7 +380,7 @@ test('防呆：待定学科组按作业名归并——同作业名多行合并�
   assert.equal(two.subjectGroups.length, 0)
   assert.equal(two.unmarkedGroups.length, 2, '不同作业名应分列 2 组')
   assert.deepEqual(
-    [...two.unmarkedGroups.map((g) => g.homeworkType)],
+    [...two.unmarkedGroups.map((g) => g.content)],
     ['听力第四周', '听力第五周'],
   )
 })
@@ -393,7 +393,7 @@ test('防呆回归：含学科词的「英语听力第一周：张三」照旧�
   assert.equal(split.subjectGroups.length, 1)
   const eng = split.subjectGroups[0]
   assert.equal(eng.subject, '英语')
-  assert.equal(eng.homeworkType, '听力第一周', '剥离学科名后残留作为作业名')
+  assert.equal(eng.content, '听力第一周', '剥离学科名后残留作为作业名')
   assert.equal(eng.input.rows[0].name_or_alias, '张三')
   assert.equal(eng.input.rows[0].status, 'missing')
 })
@@ -419,7 +419,7 @@ test('录入面板：buildGroups 处理待定学科组——默认学科空报�
   )
   assert.match(
     entryPanel,
-    /subject: form\.subject\.trim\(\), homeworkType: g\.homeworkType, input: g\.input/,
+    /subject: form\.subject\.trim\(\), content: g\.content, input: g\.input/,
     '填了默认学科则产出「默认学科 + 作业名」批次（如 英语·听力第四周）',
   )
   assert.match(
@@ -533,7 +533,7 @@ test('反向行待定学科：「听力第四周 已交：名单」保留作业�
   assert.equal(split.error, null)
   assert.equal(split.unmarkedGroups.length, 1)
   const g = split.unmarkedGroups[0]
-  assert.equal(g.homeworkType, '听力第四周')
+  assert.equal(g.content, '听力第四周')
   assert.equal(g.input.kind, 'submitted_only')
   assert.ok(g.input.exceptions.every((r) => r.status === 'submitted'))
 })
@@ -629,7 +629,7 @@ test('冒号回归（教学端）：作业：姓名：未交 → 不再反转为
   // P1 核心：修复前「校本作业：张三：未交」右侧只剩「张三」→ names 形态=已交
   const r1 = parseSmart('校本作业：张三：未交')
   assert.equal(r1.error, null)
-  assert.equal(r1.homeworkType, '校本作业')
+  assert.equal(r1.content, '校本作业')
   assert.equal(r1.input.kind, 'detailed')
   assert.equal(r1.input.rows[0].name_or_alias, '张三')
   assert.equal(r1.input.rows[0].status, 'missing', '「未交」不得丢失，更不得反转为已交')

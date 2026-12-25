@@ -19,7 +19,8 @@ from app.core.errors import DomainError, InvalidScopeParam, ResourceOutOfScope, 
 from app.db.models import get_db
 from app.db.workspace_models import (AcademicYear, AdministrativeClass, TeachingClass, ScoreFact,
     WorkspaceClassAverage, TeachingExamScope, TeachingClassQuality, TeachingComparisonRoster,
-    ImportBatch, SourceMap, SourceProjectionMap, WorkspaceExamEvent)
+    ImportBatch, SourceMap, SourceProjectionMap, WorkspaceExamEvent,
+    WsPaperVersion, WsPaperRevisionLog)
 from app.api import exam_events as events
 
 router = APIRouter(tags=['exam-management'])
@@ -310,6 +311,11 @@ def _pending_imports(db, ctx, g):
         if s.get('kind') == 'teaching_platform':
             if s.get('exam_name') == g['exam_name'] and s.get('subject') == ctx.subject and s.get('grade') == g['grade']:
                 result.append(batch)
+        elif s.get('kind') == 'item_score_import':
+            # 小题分预览凭据同样随考试删除一并失效：否则删除考试清掉试卷
+            # 版本后，幸存的 token 仍可确认并重建已删考试的试卷与成绩（#39 复审）
+            if s.get('subject') == ctx.subject and s.get('exam_name') == g['exam_name']:
+                result.append(batch)
         elif s.get('kind') == 'import_preview':
             if ctx.mode == 'homeroom' and not set(s.get('class_ids') or []).intersection(ctx.class_ids):
                 continue
@@ -509,6 +515,20 @@ def delete_confirm(mode: str, req: DeleteConfirm, db: Session = Depends(get_db))
             row.status, row.reason = 'deleted', 'exam_management_delete'
         for row in [*g['facts'], *g['averages'], *g['quality']]:
             db.delete(row)
+        if mode == 'teaching':
+            paper_q = db.query(WsPaperVersion).filter(
+                WsPaperVersion.academic_year_id == ctx.academic_year_id,
+                WsPaperVersion.subject == ctx.subject,
+            )
+            if g['event_id']:
+                paper_q = paper_q.filter(WsPaperVersion.exam_event_id.in_(events.event_ids(db, g['event_id'])))
+            else:
+                paper_q = paper_q.filter(
+                    WsPaperVersion.exam_event_id.is_(None),
+                    WsPaperVersion.exam_name == g['exam_name'],
+                )
+            for pv in paper_q.all():
+                db.delete(pv)
         db.flush()  # FK children first, then the platform exam.
         for exam in g['exams']:
             db.delete(exam)

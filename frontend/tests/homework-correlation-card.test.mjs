@@ -22,18 +22,42 @@ const homeroomScores = readFileSync(
   new URL('../src/components/scores/HomeroomScores.tsx', import.meta.url), 'utf8')
 const teachingScores = readFileSync(
   new URL('../src/components/scores/TeachingScores.tsx', import.meta.url), 'utf8')
+const researchView = readFileSync(
+  new URL('../src/components/research/ResearchView.tsx', import.meta.url), 'utf8')
+const classCorrelationCard = readFileSync(
+  new URL('../src/components/homework/ClassCorrelationCard.tsx', import.meta.url), 'utf8')
+const warningsPanel = readFileSync(
+  new URL('../src/components/homework/WarningsPanel.tsx', import.meta.url), 'utf8')
 const chatTools = readFileSync(
   new URL('../../backend/app/api/chat_tools.py', import.meta.url), 'utf8')
 
-test('CorrelationCard 仅挂入教学工作台成绩页（2026-10-22 班主任成绩页移除，个人作业与成绩分析并入学生档案）', () => {
+test('相关性分析移入教研页按需展开（C2/#15），成绩页保留明细直达入口', () => {
   assert.doesNotMatch(homeroomScores, /CorrelationCard/,
     'HomeroomScores 不再挂载相关性卡（「个人作业与成绩分析」并入学生档案页）')
   assert.doesNotMatch(homeroomScores, /homeworkScopeQuery/,
     '随卡卸载作业域作用域映射（班主任成绩页不再需要）')
-  assert.match(teachingScores, /import \{ CorrelationCard \} from '@\/components\/homework\/CorrelationCard'/,
-    'TeachingScores 应导入 CorrelationCard')
-  assert.match(teachingScores, /<CorrelationCard mode="teaching" scopeQ=\{hwScopeQ\} scopeSubject=\{scopeSubject\} generation=\{generation\} preferredExamName=\{selectedExam\} \/>/,
-    '教学成绩页应挂载 CorrelationCard（作业域作用域+考试跟随顶部选择）')
+  assert.doesNotMatch(teachingScores, /CorrelationCard/,
+    'C2/#15：教学成绩页不再挂载 CorrelationCard（统计关联移入教研详情）')
+  assert.match(teachingScores, /teaching\/research\?tab=correlation/,
+    '教学成绩页保留「前往作业相关分析」直达入口（日常页仍能到达明细）')
+  assert.match(researchView, /'correlation'/,
+    '教研页提供「作业相关分析」页签')
+  assert.match(researchView, /tab === 'correlation' && scopeQ && scope && !scopeError/,
+    '相关分析按需展开（切到页签才挂载请求）')
+  assert.match(researchView, /<CorrelationCard mode=\{mode\}/,
+    '个人纵向分析挂入教研页')
+  assert.match(researchView, /<ClassCorrelationCard mode=\{mode\}/,
+    '班级横向分层相关挂入教研页')
+  assert.match(classCorrelationCard, /diagnosisCorrelation\(/,
+    '班级横向卡消费 P2-C1 分层端点')
+  assert.match(classCorrelationCard, /n_too_small/,
+    '小样本保护（覆盖分层少于 8 对不输出系数）如实展示')
+  assert.match(classCorrelationCard, /不表示缺交拖了成绩/,
+    '观察性限制说明（取消因果排名与剂量建议）')
+  assert.match(warningsPanel, /recent_7d[\s\S]*recent_30d|recent_30d[\s\S]*recent_7d/,
+    '预警名单并列近 7/30 天窗口统计')
+  assert.match(warningsPanel, /不当作全交/,
+    '无登记与零缺交分开（空周不作全交）')
   assert.doesNotMatch(workspace, /CorrelationCard/, '作业跟进页不再挂载相关性卡')
   // 两域路由都渲染同一容器（mode 由路径注入），作业域作用域映射不变
   assert.match(homeroomPage, /HomeworkWorkspace mode="homeroom"/)

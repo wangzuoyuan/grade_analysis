@@ -2532,7 +2532,7 @@ TOOL_REGISTRY: List[WsToolSpec] = [
                 },
                 "homework_type": {
                     "type": "string",
-                    "description": "可选，按作业种类过滤提交率（如 练习册）",
+                    "description": "可选，按作业内容过滤提交率（如 练习册；#14 起作业种类废弃，此参数匹配批次内容，历史批次回退旧种类值）",
                 },
                 "total_type": {
                     "type": "string",
@@ -2735,7 +2735,7 @@ TOOL_REGISTRY: List[WsToolSpec] = [
                 },
                 "homework_type": {
                     "type": "string",
-                    "description": "可选，按作业种类过滤",
+                    "description": "可选，按作业内容过滤（历史批次回退旧种类值）",
                 },
                 "min_missing": {"type": "integer", "description": "可选，最少缺交次数（默认 2）"},
                 "min_streak": {"type": "integer", "description": "可选，最小连续缺交次数"},
@@ -2761,7 +2761,7 @@ TOOL_REGISTRY: List[WsToolSpec] = [
                 },
                 "homework_type": {
                     "type": "string",
-                    "description": "可选，按作业种类/名称过滤（如 练习册）",
+                    "description": "可选，按作业内容过滤（如 练习册；历史批次回退旧种类值）",
                 },
                 "from": {"type": "string", "description": "起始日期 YYYY-MM-DD"},
                 "to": {"type": "string", "description": "结束日期 YYYY-MM-DD"},

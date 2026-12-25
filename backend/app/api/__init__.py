@@ -97,6 +97,8 @@ def create_api_router() -> APIRouter:
     from app.diagnosis import research_router  # P3-D1 教研统计（仅追加本行 include）
     from app.diagnosis import goals_router  # B4 目标线（#11，仅追加本行 include）
     from app.diagnosis import feedback_router  # B6 预警有效性反馈（#13，仅追加本行 include）
+    from app.api import item_analysis  # D2 小题分动态导入与按卷存储（#18）
+    from app.api import item_confirmation  # D3 题目核对确认/修订（#19）
     from app.api import paper_channel  # D4 外部 AI 通道（#20，仅追加本行 include）
 
     router = APIRouter(prefix="/api/v1")
@@ -123,5 +125,7 @@ def create_api_router() -> APIRouter:
     router.include_router(research_router.router)
     router.include_router(goals_router.router)
     router.include_router(feedback_router.router)
+    router.include_router(item_analysis.router)
+    router.include_router(item_confirmation.router)
     router.include_router(paper_channel.router)
     return router

@@ -73,7 +73,6 @@ import {
 import { cn } from '@/lib/utils'
 import { pureEvaluation } from './homework-vocab'
 import {
-  HOMEROOM_HOMEWORK_TYPE,
   HOMEWORK_STATUS_OPTIONS,
   assignmentStatusLabel,
   homeworkStatusLabel,
@@ -81,12 +80,12 @@ import {
 
 interface AppliedFilters {
   subject: string
-  homeworkType: string
+  content: string
   fromDate: string
   toDate: string
 }
 
-const EMPTY_FILTERS: AppliedFilters = { subject: '', homeworkType: '', fromDate: '', toDate: '' }
+const EMPTY_FILTERS: AppliedFilters = { subject: '', content: '', fromDate: '', toDate: '' }
 
 /** 行内编辑的未保存修改（key = 读域 person_id）。 */
 interface RowEdit {
@@ -95,16 +94,22 @@ interface RowEdit {
   attendance: string
 }
 
-/** 批次作业内容的展示口径：班主任占位种类与迁移批次不显示，记为「—」。 */
-function displayHomeworkContent(homeworkType: string | null | undefined): string {
-  const t = (homeworkType ?? '').trim()
-  if (!t || t === HOMEROOM_HOMEWORK_TYPE || t === 'legacy') return '—'
+/** 批次作业内容的展示口径（#14）：content 优先、旧种类仅作历史说明回退；
+ * 班主任代填种类「日常作业」与迁移批次 'legacy' 不显示，记为「—」。 */
+function displayHomeworkContent(value: string | null | undefined): string {
+  const t = (value ?? '').trim()
+  if (!t || t === '日常作业' || t === 'legacy') return '—'
   return t
 }
 
-/** 学科展示标签：同科多批次时带上具体作业名区分（如「英语 · 练习册」）。 */
-function subjectWithContent(subject: string, homeworkType: string | null | undefined): string {
-  const content = displayHomeworkContent(homeworkType)
+/** 批次内容统一读取：新 content 字段优先，历史批次回退旧种类列。 */
+function batchContent(item: { content?: string | null; homework_type?: string | null }): string | null {
+  return (item.content ?? item.homework_type ?? '') || null
+}
+
+/** 学科展示标签：同科多批次时带上具体作业内容区分（如「英语 · 练习册」）。 */
+function subjectWithContent(subject: string, value: string | null | undefined): string {
+  const content = displayHomeworkContent(value)
   if (subject === '考勤' || content === '—') return subject
   return `${subject} · ${content}`
 }
@@ -116,10 +121,10 @@ function subjectWithContent(subject: string, homeworkType: string | null | undef
 function evaluationDraftText(
   evaluation: string | null | undefined,
   attendance: string | null | undefined,
-  homeworkType: string | null | undefined,
+  contentValue: string | null | undefined,
 ): string {
   const q = pureEvaluation(evaluation, attendance)
-  if (q && q === (homeworkType ?? '').trim()) return ''
+  if (q && q === (contentValue ?? '').trim()) return ''
   return q
 }
 
@@ -319,7 +324,7 @@ function EditAssignmentModal({
   onSuccess: () => void
 }) {
   const [assignedDate, setAssignedDate] = useState('')
-  const [homeworkType, setHomeworkType] = useState('')
+  const [content, setContent] = useState('')
   const [subject, setSubject] = useState('')
   const [dueDate, setDueDate] = useState('')
   const [saving, setSaving] = useState(false)
@@ -328,7 +333,8 @@ function EditAssignmentModal({
   useEffect(() => {
     if (item && open) {
       setAssignedDate(item.assigned_date || '')
-      setHomeworkType(item.homework_type || '')
+      // 旧批次（content 空）不把历史种类预填进内容框——旧分类仅作历史说明
+      setContent(item.content ?? '')
       setSubject(item.subject || '')
       setDueDate(item.due_date || '')
       setError(null)
@@ -341,10 +347,6 @@ function EditAssignmentModal({
     e.preventDefault()
     if (!assignedDate) {
       setError('布置日期不能为空')
-      return
-    }
-    if (!homeworkType.trim()) {
-      setError('作业种类/名称不能为空')
       return
     }
     if (mode === 'homeroom' && !subject.trim()) {
@@ -360,7 +362,7 @@ function EditAssignmentModal({
         {
           revision: item.revision,
           assigned_date: assignedDate,
-          homework_type: homeworkType.trim(),
+          content: content.trim(),
           subject: mode === 'homeroom' ? subject.trim() : undefined,
           due_date: dueDate.trim() ? dueDate.trim() : null,
         },
@@ -386,7 +388,7 @@ function EditAssignmentModal({
           <DialogHeader>
             <DialogTitle>编辑作业批次</DialogTitle>
             <DialogDescription>
-              修改当前批次的布置日期或作业种类/名称（如修正误录的名称）。
+              修改当前批次的布置日期或作业内容（如修正误录的内容）。
             </DialogDescription>
           </DialogHeader>
 
@@ -434,14 +436,13 @@ function EditAssignmentModal({
 
             <div className="space-y-1.5">
               <label htmlFor="edit-homework-type" className="text-xs font-medium text-slate-600">
-                作业种类 / 名称 <span className="text-rose-500">*</span>
+                作业内容（可选）
               </label>
               <Input
                 id="edit-homework-type"
-                value={homeworkType}
-                onChange={(e) => setHomeworkType(e.target.value)}
-                placeholder="如：日常作业、习题集、实验报告"
-                required
+                value={content}
+                onChange={(e) => setContent(e.target.value)}
+                placeholder="如 练习册第 42 页 / 期中试卷订正"
               />
             </div>
 
@@ -511,9 +512,6 @@ export function AssignmentTable({
   const [viewMode, setViewMode] = useState<'by_date' | 'flat'>(mode === 'homeroom' ? 'by_date' : 'flat')
   const [expandedDate, setExpandedDate] = useState<string | null>(null)
   const [activeDaySubject, setActiveDaySubject] = useState<string | number>('overview')
-
-  // 班主任工作台不展示/不筛选作业种类（含迁移批次 'legacy'，见 HOMEROOM_HOMEWORK_TYPE 注记）
-  const showType = mode !== 'homeroom'
 
   // 按期看板（day/week/month）
   const [groupBy, setGroupBy] = useState<'day' | 'week' | 'month'>('month')
@@ -683,7 +681,7 @@ export function AssignmentTable({
     homeworkAssignmentsList(mode, {
       ...scopeQ,
       subject: applied.subject !== '' ? applied.subject : undefined,
-      homework_type: showType && applied.homeworkType !== '' ? applied.homeworkType : undefined,
+      homework_type: applied.content !== '' ? applied.content : undefined,
       from_date: applied.fromDate !== '' ? applied.fromDate : undefined,
       to_date: applied.toDate !== '' ? applied.toDate : undefined,
       limit: 200,
@@ -717,7 +715,7 @@ export function AssignmentTable({
       {
         ...scopeQ,
         subject: applied.subject !== '' ? applied.subject : undefined,
-        homework_type: showType && applied.homeworkType !== '' ? applied.homeworkType : undefined,
+        homework_type: applied.content !== '' ? applied.content : undefined,
       },
       groupBy,
     )
@@ -781,7 +779,7 @@ export function AssignmentTable({
     const changed = detail.submissions
       .map((s) => {
         const edit = edits[String(s.person_id)]
-        const evaluation = edit?.evaluation ?? evaluationDraftText(s.evaluation, s.attendance, detail.homework_type)
+        const evaluation = edit?.evaluation ?? evaluationDraftText(s.evaluation, s.attendance, batchContent(detail))
         const attendance = edit?.attendance ?? s.attendance ?? ''
         const selectedStatus = edit?.status ?? (s.status as HomeworkStatus)
         return {
@@ -793,7 +791,7 @@ export function AssignmentTable({
       })
       .filter((row, i) => {
         const orig = detail.submissions[i]
-        return row.status !== orig.status || row.evaluation !== (evaluationDraftText(orig.evaluation, orig.attendance, detail.homework_type) || null) || row.attendance !== (orig.attendance ?? null)
+        return row.status !== orig.status || row.evaluation !== (evaluationDraftText(orig.evaluation, orig.attendance, batchContent(detail)) || null) || row.attendance !== (orig.attendance ?? null)
       })
     if (changed.length === 0) {
       setPatchError('没有需要保存的修改')
@@ -818,9 +816,10 @@ export function AssignmentTable({
     }
   }
   async function revoke(a: HomeworkAssignmentListItem) {
+    const contentLabel = displayHomeworkContent(batchContent(a))
     if (
       !window.confirm(
-        `确认删除批次「${a.subject}${showType ? ` ${a.homework_type}` : ''} ${a.assigned_date}」？删除后记录连同逐人收交明细一起彻底移除，不可恢复。`,
+        `确认删除批次「${a.subject}${contentLabel === '—' ? '' : ` ${contentLabel}`} ${a.assigned_date}」？删除后记录连同逐人收交明细一起彻底移除，不可恢复。`,
       )
     ) {
       return
@@ -864,7 +863,7 @@ export function AssignmentTable({
 
   const appliedNote =
     applied.subject !== '' ||
-    (showType && applied.homeworkType !== '') ||
+    applied.content !== '' ||
     applied.fromDate !== '' ||
     applied.toDate !== ''
 
@@ -885,19 +884,17 @@ export function AssignmentTable({
                 placeholder="全部学科"
               />
             </div>
-            {showType ? (
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-500" htmlFor="hw-f-type">
-                  作业种类
-                </label>
-                <Input
-                  id="hw-f-type"
-                  value={draft.homeworkType}
-                  onChange={(e) => setDraft({ ...draft, homeworkType: e.target.value })}
-                  placeholder="全部种类"
-                />
-              </div>
-            ) : null}
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-500" htmlFor="hw-f-type">
+                作业内容
+              </label>
+              <Input
+                id="hw-f-type"
+                value={draft.content}
+                onChange={(e) => setDraft({ ...draft, content: e.target.value })}
+                placeholder="全部内容"
+              />
+            </div>
             <div className="space-y-1">
               <label className="text-xs font-medium text-slate-500" htmlFor="hw-f-from">
                 布置日期从
@@ -1149,7 +1146,7 @@ export function AssignmentTable({
                   <TableRow>
                     <TableHead className="text-xs">布置日期</TableHead>
                     <TableHead className="text-xs">{mode === 'homeroom' && viewMode === 'by_date' ? '涵盖学科与收交状态' : '学科'}</TableHead>
-                    {showType && viewMode === 'flat' ? <TableHead className="text-xs">种类</TableHead> : null}
+                    {viewMode === 'flat' ? <TableHead className="text-xs">内容</TableHead> : null}
                     {viewMode === 'flat' ? <TableHead className="text-xs">状态</TableHead> : null}
                     <TableHead className="text-right text-xs">已交</TableHead>
                     <TableHead className="text-right text-xs">缺交</TableHead>
@@ -1191,7 +1188,6 @@ export function AssignmentTable({
                           key={a.assignment_id}
                           mode={mode}
                           item={a}
-                          showType={showType}
                           expanded={expandedId === a.assignment_id}
                           activeFilter={activeFilter}
                           onToggle={() => {
@@ -1250,7 +1246,6 @@ function AssignmentDetailView({
   item,
   detail,
   detailError,
-  showType,
   activeFilter,
   onFilterChange,
   edits,
@@ -1264,7 +1259,6 @@ function AssignmentDetailView({
   item: HomeworkAssignmentListItem
   detail: HomeworkAssignmentDetail | null
   detailError: string | null
-  showType: boolean
   activeFilter: HomeworkDetailFilter
   onFilterChange: (filter: HomeworkDetailFilter) => void
   edits: Record<string, RowEdit>
@@ -1384,7 +1378,7 @@ function AssignmentDetailView({
             </button>
           ) : null}
           <span className="font-medium text-slate-800">
-            {showType ? `${detail.subject} · ${detail.homework_type}` : subjectWithContent(detail.subject, detail.homework_type)}
+            {subjectWithContent(detail.subject, batchContent(detail))}
             {' · '}{detail.assigned_date}
           </span>
           {onEditAssignment && item.status === 'active' ? (
@@ -1447,14 +1441,14 @@ function AssignmentDetailView({
               {filteredSubmissions.map((s) => {
                 const edit = edits[String(s.person_id)]
                 const currentStatus = edit?.status ?? (s.status as HomeworkStatus)
-                const currentEvaluation = edit?.evaluation ?? evaluationDraftText(s.evaluation, s.attendance, item.homework_type)
+                const currentEvaluation = edit?.evaluation ?? evaluationDraftText(s.evaluation, s.attendance, batchContent(item))
                 const currentAttendance = edit?.attendance ?? s.attendance ?? ''
                 const isForgot = Boolean(
                   (s.special_note && /(?:忘带|没带|未带)/.test(s.special_note)) ||
                   /(?:忘带|没带|未带)/.test(edit?.evaluation ?? s.evaluation ?? '')
                 )
                 const dirty =
-                  currentStatus !== s.status || currentEvaluation !== evaluationDraftText(s.evaluation, s.attendance, item.homework_type) || currentAttendance !== (s.attendance ?? '')
+                  currentStatus !== s.status || currentEvaluation !== evaluationDraftText(s.evaluation, s.attendance, batchContent(item)) || currentAttendance !== (s.attendance ?? '')
                 // 出勤异常/备注输入（考勤批次与常规批次共用同一组受控输入）
                 const attendanceInput = (
                   <Input
@@ -1521,7 +1515,7 @@ function AssignmentDetailView({
                     </TableCell>
                     <TableCell>
                       <span className="text-sm text-slate-600" title="作业内容来自批次信息，可用「✏️ 编辑批次」修改">
-                        {displayHomeworkContent(item.homework_type)}
+                        {displayHomeworkContent(batchContent(item))}
                       </span>
                     </TableCell>
                     <TableCell>
@@ -2367,7 +2361,6 @@ function DayGroupRow({
                   item={activeAssignment}
                   detail={detail}
                   detailError={detailError}
-                  showType={false}
                   activeFilter={activeFilter}
                   onFilterChange={onFilterChange}
                   edits={edits}
@@ -2391,7 +2384,6 @@ function DayGroupRow({
 function FragmentRow({
   mode,
   item,
-  showType,
   expanded,
   activeFilter,
   onToggle,
@@ -2410,8 +2402,6 @@ function FragmentRow({
 }: {
   mode: WorkspaceMode
   item: HomeworkAssignmentListItem
-  /** 教学工作台展示作业种类；班主任工作台整列隐藏（含迁移批次 'legacy'）。 */
-  showType: boolean
   expanded: boolean
   activeFilter: HomeworkDetailFilter
   onToggle: () => void
@@ -2435,9 +2425,7 @@ function FragmentRow({
       <TableRow className="cursor-pointer" aria-expanded={expanded} onClick={onToggle}>
         <TableCell className="whitespace-nowrap text-sm">{item.assigned_date}</TableCell>
         <TableCell className="whitespace-nowrap text-sm">{item.subject}</TableCell>
-        {showType ? (
-          <TableCell className="whitespace-nowrap text-sm">{item.homework_type}</TableCell>
-        ) : null}
+        <TableCell className="whitespace-nowrap text-sm">{displayHomeworkContent(batchContent(item))}</TableCell>
         <TableCell className="whitespace-nowrap text-sm">
           <Badge variant={item.status === 'active' ? 'secondary' : 'outline'}>
             {assignmentStatusLabel(item.status)}
@@ -2517,12 +2505,11 @@ function FragmentRow({
       </TableRow>
       {expanded ? (
         <TableRow className="hover:bg-transparent">
-          <TableCell colSpan={showType ? 10 : 9} className="bg-slate-50/70 p-4">
+          <TableCell colSpan={10} className="bg-slate-50/70 p-4">
             <AssignmentDetailView
               item={item}
               detail={detail}
               detailError={detailError}
-              showType={showType}
               activeFilter={activeFilter}
               onFilterChange={onFilterChange}
               edits={edits}

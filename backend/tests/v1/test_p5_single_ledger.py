@@ -1,14 +1,15 @@
-"""P5 作业两域单账本（2026-10-24 引入，2026-10-25 收紧冲突配对口径）：
+"""P5 作业两域单账本（2026-10-24 引入，2026-10-25 收紧冲突配对口径，
+#14（2026-12-24）起判定键从作业种类平移到批次内容）：
 录入跨侧冲突阻断 + 连缺/展示跨域合并。
 
 - 录入阻断：current_subject_homework 共享开启时，对侧关联班同日同学科
-  **同作业种类**已有 active 批次 → preview 422（details.conflict_batches），
-  confirm 对已签发 token 复查（关掉 preview TTL 竞态）；不同种类 = 两份
+  **同内容**已有 active 批次 → preview 422（details.conflict_batches），
+  confirm 对已签发 token 复查（关掉 preview TTL 竞态）；不同内容 = 两份
   不同作业（同日两份作业的真实案例（匿名）：班主任侧《日常作业》+ 教学侧《周末卷订正》），
   放行不阻断；同侧同日重复维持软警告；共享关闭时两侧互不可见，不阻断。
-- 连缺合并：班主任按学科、教学按单线，跨域批次并成一条线；同日**同种类**
+- 连缺合并：班主任按学科、教学按单线，跨域批次并成一条线；同日**同内容**
   一侧 missing + 另一侧 submitted = 冲突日 → 按已交处理（打断连缺）、缺交行
-  不进 missing_count/recent_missing、单列 conflicts；不同种类 = 真实缺交
+  不进 missing_count/recent_missing、单列 conflicts；不同内容 = 真实缺交
   照实计数、不判冲突；两侧都缺 = missing；其他学科不受同学科冲突影响。
 - 存量两本账经直插库造（API 已被阻断造不出来），对应生产先于本口径
   落库的历史数据。
@@ -145,14 +146,14 @@ def test_preview_passes_different_day_and_other_subject(client, v1_seed):
 
 
 def test_same_side_same_day_duplicate_stays_soft_warning(client, v1_seed):
-    """同侧同日同科同种类重复：维持既有软警告（warnings 列表），不 422。"""
+    """同侧同日同科重复（同内容）：维持既有软警告（warnings 列表），不 422。"""
     first = _preview(client, v1_seed, mode="homeroom", day="2025-10-23")
     assert first.status_code == 200, first.text
     _confirm(client, first.json()["token"])
 
     second = _preview(client, v1_seed, mode="homeroom", day="2025-10-23")
     assert second.status_code == 200, second.text
-    assert any("同日同科同种类" in w for w in second.json()["assignment"]["warnings"])
+    assert any("同日同科已有" in w for w in second.json()["assignment"]["warnings"])
 
 
 def test_confirm_rejects_cross_side_appeared_after_preview(client, v1_seed):

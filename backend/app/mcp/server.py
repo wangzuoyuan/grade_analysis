@@ -424,7 +424,7 @@ TOOL_SPECS: tuple[DataToolSpec, ...] = (
                 "academic_year_id": {"type": "integer"},
                 "class_id": {"type": "integer"},
                 "subjects": {"type": "array", "items": {"type": "string"}},
-                "homework_types": {"type": "array", "items": {"type": "string"}},
+                "homework_types": {"type": "array", "items": {"type": "string"}, "description": "按作业内容过滤（#14 起作业种类废弃，此参数匹配 content，历史批次回退旧种类值）。"},
                 "person_ids": {"type": "array", "items": {"type": "integer"}},
                 "date_from": {"type": "string", "description": "布置日期起（YYYY-MM-DD 或 YYYY-MM）。"},
                 "date_to": {"type": "string", "description": "布置日期止（YYYY-MM-DD 或 YYYY-MM；YYYY-MM 自动包含整月）。"},

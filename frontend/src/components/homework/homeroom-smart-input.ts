@@ -41,14 +41,14 @@ import {
 
 export interface HomeroomSubjectGroup {
   subject: string
-  homeworkType?: string | null
+  content?: string | null
   input: HomeworkInputSpec
 }
 
 /** 待定学科组：冒号左侧不含学科词的行（如「听力第四周：张三」），作业名保留、学科由面板默认学科补。 */
 export interface HomeroomUnmarkedGroup {
   /** 清理后的作业名（冒号左侧，去首尾分隔符）。 */
-  homeworkType: string
+  content: string
   /** 原始整行，供报错文案引用。 */
   line: string
   input: HomeworkInputSpec
@@ -182,7 +182,7 @@ function tokenToRow(token: string, submittedBase = false): HomeworkRowInput | nu
  */
 interface ParsedSubjectItem {
   subject: string
-  homeworkType?: string | null
+  content?: string | null
   status: HomeworkRowInput['status']
   attendance?: string | null
   evaluation?: string | null
@@ -230,29 +230,29 @@ function parseStudentSubjectItem(token: string): ParsedSubjectItem | null {
 
   if (!subjectPart) {
     // 纯状态词（如「请假」、「迟到」）归入全科
-    return { subject: '全科', homeworkType: null, status, attendance, evaluation }
+    return { subject: '全科', content: null, status, attendance, evaluation }
   }
 
   const canonical = matchCanonicalSubject(subjectPart)
   const finalSubject = canonical ?? subjectPart
 
   // 5. 提取具体作业内容：剥离学科名（如"英语练习册"剥离"英语"得到"练习册"；"英语听力"剥离得到"听力"）
-  let homeworkType: string | null = null
+  let content: string | null = null
   if (canonical) {
     const residue = subjectPart.replace(canonical, '').replace(/^[:：\s-]+|[:：\s-]+$/g, '').trim()
     if (residue) {
-      homeworkType = residue
+      content = residue
     }
   } else if (subjectPart !== finalSubject) {
-    homeworkType = subjectPart
+    content = subjectPart
   }
 
-  // 作业内容只存在于批次的 homework_type（学科：练习册 → 批次作业名），
+  // 作业内容只存批次的 content 列（学科：练习册 → 批次作业内容），
   // 绝不写入 evaluation；evaluation 仅承载真正的质量评价（ADR-031）。
 
   return {
     subject: finalSubject,
-    homeworkType,
+    content,
     status,
     attendance,
     evaluation,
@@ -275,21 +275,21 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
 
   interface SubjectBucket {
     subject: string
-    homeworkType: string | null
+    content: string | null
     full: boolean
     /** 反向行（已交：名单）：列出的=已交、其余=缺交（submitted_only 台账）。 */
     submittedBase: boolean
     rows: HomeworkRowInput[]
   }
 
-  function makeGroupKey(subject: string, homeworkType?: string | null): string {
-    return homeworkType ? `${subject}::${homeworkType}` : subject
+  function makeGroupKey(subject: string, content?: string | null): string {
+    return content ? `${subject}::${content}` : subject
   }
 
   const grouped = new Map<string, SubjectBucket>()
   const plainLines: string[] = []
   // 待定学科组：按作业名归并（同作业名多行合并为一组），学科由面板默认学科补
-  const unmarkedBuckets = new Map<string, { homeworkType: string; line: string; full: boolean; submittedBase: boolean; rows: HomeworkRowInput[] }>()
+  const unmarkedBuckets = new Map<string, { content: string; line: string; full: boolean; submittedBase: boolean; rows: HomeworkRowInput[] }>()
   const globalStudentExceptions: Array<{ name: string; status: HomeworkRowInput['status']; attendance?: string | null; evaluation?: string | null }> = []
   const attendanceRows: HomeworkRowInput[] = []
 
@@ -398,11 +398,11 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
               evaluation: parsed.evaluation,
             })
           } else {
-            // 方案 A：不同具体作业内容（homeworkType）拆分为独立批次（如英语练习册与英语听力分列）
-            const key = makeGroupKey(parsed.subject, parsed.homeworkType)
+            // 方案 A：不同具体作业内容（content）拆分为独立批次（如英语练习册与英语听力分列）
+            const key = makeGroupKey(parsed.subject, parsed.content)
             const bucket = grouped.get(key) ?? {
               subject: parsed.subject,
-              homeworkType: parsed.homeworkType ?? null,
+              content: parsed.content ?? null,
               full: false,
               submittedBase: false,
               rows: [],
@@ -433,7 +433,7 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
       } else if (!handled) {
         // 判定 2：学科在前（学科：姓名 姓名... 或 学科：全交）
         // 左侧含已知学科词（如「数学订正」「化学练习册」）即按学科行处理（剥离学科名后
-        // 残留作为 homeworkType）；TYPE_KEYWORD 只拦「无学科的纯种类前缀」（如「练习册：张三」）。
+        // 残留作为 content）；TYPE_KEYWORD 只拦「无学科的纯内容前缀」（如「练习册：张三」）。
         // 反向行（已交台账）先检：「数学 已交：名单」（左尾缀标记）或「数学：已交 名单」
         // （右侧打头标记）——列出的裸姓名记已交、其余应交学生记缺交。
         let effectiveLeft = left
@@ -467,7 +467,7 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
             // 学科分支完全一致（全交/反向/裸姓名=缺交/带状态 token），学科由面板默认学科补。
             const unmarkedType = effectiveLeft.replace(/^[:：\s-]+|[:：\s-]+$/g, '').trim() || left
             const bucket = unmarkedBuckets.get(unmarkedType) ?? {
-              homeworkType: unmarkedType,
+              content: unmarkedType,
               line,
               full: false,
               submittedBase: false,
@@ -488,13 +488,13 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
           } else {
             // 若包含标准学科词，规范为标准名（如"语文作文"归入"语文"）
             const finalSubject = canonical
-            let homeworkType: string | null = null
+            let content: string | null = null
             const residue = effectiveLeft.replace(canonical, '').replace(/^[:：\s-]+|[:：\s-]+$/g, '').trim()
-            if (residue) homeworkType = residue
-            const key = makeGroupKey(finalSubject, homeworkType)
+            if (residue) content = residue
+            const key = makeGroupKey(finalSubject, content)
             const bucket = grouped.get(key) ?? {
               subject: finalSubject,
-              homeworkType,
+              content,
               full: false,
               submittedBase: false,
               rows: [],
@@ -537,7 +537,7 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
 
   // 考勤独立单列：归入「考勤」独立批次，全员全勤已到，例外行登记迟到/请假
   if (attendanceRows.length > 0) {
-    const bucket = grouped.get('考勤') ?? { subject: '考勤', homeworkType: null, full: true, submittedBase: false, rows: [] }
+    const bucket = grouped.get('考勤') ?? { subject: '考勤', content: null, full: true, submittedBase: false, rows: [] }
     for (const row of attendanceRows) {
       const existingIdx = bucket.rows.findIndex((r) => r.name_or_alias === row.name_or_alias)
       if (existingIdx >= 0) {
@@ -572,20 +572,20 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
     if (bucket.full) {
       subjectGroups.push({
         subject: bucket.subject,
-        homeworkType: bucket.homeworkType,
+        content: bucket.content,
         input: { kind: 'full', exceptions: bucket.rows },
       })
     } else if (bucket.submittedBase && bucket.rows.length > 0) {
       // 已交台账（反向）：列出的=已交、其余=缺交（服务端展开，行顺序不影响结果）
       subjectGroups.push({
         subject: bucket.subject,
-        homeworkType: bucket.homeworkType,
+        content: bucket.content,
         input: { kind: 'submitted_only', exceptions: bucket.rows },
       })
     } else if (bucket.rows.length > 0) {
       subjectGroups.push({
         subject: bucket.subject,
-        homeworkType: bucket.homeworkType,
+        content: bucket.content,
         input: { kind: 'detailed', rows: bucket.rows },
       })
     }
@@ -596,19 +596,19 @@ export function splitHomeroomHomeworkText(text: string): HomeroomSmartSplit {
   for (const bucket of unmarkedBuckets.values()) {
     if (bucket.full) {
       unmarkedGroups.push({
-        homeworkType: bucket.homeworkType,
+        content: bucket.content,
         line: bucket.line,
         input: { kind: 'full', exceptions: bucket.rows },
       })
     } else if (bucket.submittedBase && bucket.rows.length > 0) {
       unmarkedGroups.push({
-        homeworkType: bucket.homeworkType,
+        content: bucket.content,
         line: bucket.line,
         input: { kind: 'submitted_only', exceptions: bucket.rows },
       })
     } else if (bucket.rows.length > 0) {
       unmarkedGroups.push({
-        homeworkType: bucket.homeworkType,
+        content: bucket.content,
         line: bucket.line,
         input: { kind: 'detailed', rows: bucket.rows },
       })

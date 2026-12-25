@@ -11,6 +11,8 @@
 
 编号说明：0025 已被并行 PR 占用（#38/#39/#43），本单顺延为 0026（审核
 合并协调）；down_revision 暂指 0024，合入前随 rebase 顺延至实际 main 链头。
+后续 #14（PR #43）迁移 0027 串到本单之后（0026→0027），链头演进见
+test_single_head_matches_constant 的动态一致性断言。
 """
 import os
 import subprocess
@@ -126,18 +128,21 @@ def test_upgrade_from_0025_and_rollback(tmp_path):
 
 
 def test_single_head_matches_constant():
-    """迁移链单一 head，且与 ALEMBIC_HEAD 内置常量一致（漂移防御）。"""
+    """迁移链单一 head，且与 ALEMBIC_HEAD 内置常量一致（漂移防御）。
+
+    #14（PR #43）迁移 0027 串入后链头演进为 0027：head 与常量的一致性
+    断言改为动态比对（后续链头演进不再破本测试），具体值断言兜底防常量
+    意外漂移。"""
     from pathlib import Path
 
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
+    from app.db.schema import ALEMBIC_HEAD
+
     root = Path(__file__).resolve().parents[2]
     cfg = Config(str(root / "alembic.ini"))
     cfg.set_main_option("script_location", str(root / "alembic"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["0026"], heads
-
-    from app.db.schema import ALEMBIC_HEAD
-
-    assert ALEMBIC_HEAD == "0026"
+    assert heads == [ALEMBIC_HEAD], heads
+    assert ALEMBIC_HEAD == "0029"

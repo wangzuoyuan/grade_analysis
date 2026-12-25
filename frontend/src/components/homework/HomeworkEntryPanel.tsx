@@ -5,12 +5,12 @@
  *
  * 约束：
  * - 教学工作台 subject 固定任教学科（只读，来自工作台作用域）；班主任工作台可自由输入学科；
- * - 作业种类仅教学工作台采集；班主任工作台 UI 不出现该概念，录入固定代填
- *   HOMEROOM_HOMEWORK_TYPE（后端契约仍要求非空，幂等查重不受影响）；
+ * - 作业内容（可空）两侧统一采集：写清「练习册第 42 页」等具体内容即可登记，
+ *   不填内容也能只登记收交；作业种类已废弃（#14），不再代填、不再自动分类；
  * - 三模式（full=全交+例外 / names=交名单：列出的=已交、其余=缺交 / detailed=逐行明细）
  *   切换即清空对应输入行，不同模式的行结构不同，混带必出错；智能文本支持反向行
  *   「已交：名单」（班主任版「学科 已交：名单」）→ submitted_only 已交台账；
- * - preview 零写入；响应里的 existing_batches（同日同科同种类既有批次）必须醒目提示
+ * - preview 零写入；响应里的 existing_batches（同日同科既有批次）必须醒目提示
  *   「编辑既有或新建」，绝不静默叠加（H02）；
  * - confirm 409（token 单次消费/成员漂移/范围变化）→ 中文提示 + 重新预览，
  *   绝不拿旧 token 重试；preview 422 同名歧义 → 列候选引导用学号消歧；
@@ -68,23 +68,23 @@ import {
   pureEvaluation,
   splitAtFirstColon,
 } from './homework-vocab'
-import { HOMEWORK_STATUS_OPTIONS, HOMEROOM_HOMEWORK_TYPE, homeworkStatusLabel } from './shared'
+import { HOMEWORK_STATUS_OPTIONS, homeworkStatusLabel } from './shared'
 
 const DRAFT_KEY = 'entry'
 
 /** 一个待确认的预览批次（班主任整段粘贴多科 = 多个批次同时待确认）。 */
 interface PreviewBatch {
-  /** 批次键：subject + homeworkType（同科不同作业内容分列为独立批次）。 */
+  /** 批次键：subject + content（同科不同作业内容分列为独立批次）。 */
   key: string
   subject: string
-  homeworkType?: string | null
+  content?: string | null
   resp: HomeworkPreviewResponse
 }
 
 /** 未提交录入表单（草稿形状；loadPageDraft 按此收窄，损坏/不符当作无草稿）。 */
 interface EntryFormState {
   subject: string
-  homeworkType: string
+  content: string
   assignedDate: string
   dueDate: string
   kind: HomeworkInputKind
@@ -106,7 +106,7 @@ function todayISO(): string {
 
 const EMPTY_FORM: EntryFormState = {
   subject: '',
-  homeworkType: '',
+  content: '',
   assignedDate: todayISO(),
   dueDate: '',
   kind: 'full',
@@ -124,7 +124,7 @@ function isRowInput(v: unknown): v is HomeworkRowInput {
 function isEntryForm(v: unknown): v is EntryFormState {
   if (typeof v !== 'object' || v === null) return false
   const o = v as Record<string, unknown>
-  if (typeof o.subject !== 'string' || typeof o.homeworkType !== 'string') return false
+  if (typeof o.subject !== 'string' || typeof o.content !== 'string') return false
   if (typeof o.assignedDate !== 'string' || typeof o.dueDate !== 'string') return false
   if (o.kind !== 'full' && o.kind !== 'names' && o.kind !== 'detailed') return false
   if (o.smartText != null && typeof o.smartText !== 'string') return false
@@ -156,26 +156,39 @@ function extractSmartActionText(text: string): string | null {
   )
 }
 
-function canonicalHomeworkType(raw: string): string | null {
-  if (raw.includes('校本')) return '校本作业'
-  if (raw.includes('订正')) return '试卷订正'
+/**
+ * 从录入左侧文本提取作业内容：清洗状态词后**原样保留**（#14 取消种类归一
+ * 与自动分类——「校本」「订正」等不再映射为固定分类，教师写什么存什么）。
+ */
+function extractContentText(raw: string): string | null {
   const cleaned = raw
     .replace(/(?:未交|缺交|请假|免交|未知|未记录|不确定|已交|交了|完成|全交|全员已交|全部已交)/g, '')
     .replace(SMART_ATTENDANCE, '')
     .replace(SMART_QUALITY, '')
     .replace(SMART_FORGOT, '')
     .trim()
-  return /(?:作业|练习|默写|试卷)/.test(cleaned) ? cleaned : null
+  return cleaned || null
 }
 
-function rememberHomeworkType(current: string | null, next: string | null): string | null {
+/**
+ * 状态行（「姓名+状态」/「状态前缀：名单」左侧）的内容记忆提取：仅当文本
+ * 含作业类词（校本/订正/作业/练习/默写/试卷）才视为作业内容——这是解析
+ * 判定（区分姓名与作业名），不是种类分类；内容本身原样保留不归一。
+ */
+const CONTENT_WORD = /(?:校本|订正|作业|练习|默写|试卷)/
+function extractRowContentText(raw: string): string | null {
+  const cleaned = extractContentText(raw)
+  return cleaned && CONTENT_WORD.test(cleaned) ? cleaned : null
+}
+
+function rememberContent(current: string | null, next: string | null): string | null {
   if (!next) return current
   if (current && current !== next) return '__MIXED__'
   return next
 }
 
 interface SmartInputResult {
-  homeworkType: string | null
+  content: string | null
   input: HomeworkInputSpec | null
   error: string | null
 }
@@ -187,9 +200,9 @@ interface SmartInputResult {
  */
 export function parseSmartHomeworkText(text: string): SmartInputResult {
   const rawLines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-  if (rawLines.length === 0) return { homeworkType: null, input: null, error: '请输入作业收交内容' }
+  if (rawLines.length === 0) return { content: null, input: null, error: '请输入作业收交内容' }
 
-  let homeworkType: string | null = null
+  let content: string | null = null
   const expanded: string[] = []
   try {
     for (const line of rawLines) {
@@ -228,7 +241,7 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
         // 1. 右侧为全交（如「电阻率测量：全交」「校本作业：全交」）
         if (rightIsFull) {
           if (!leftHasAction) {
-            homeworkType = rememberHomeworkType(homeworkType, canonicalHomeworkType(left) ?? left)
+            content = rememberContent(content, extractContentText(left) ?? left)
           }
           expanded.push('全交')
           continue
@@ -236,11 +249,11 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
 
         // 2. 左侧为状态动作词（如「迟到：秦五、宋彦瞳」「缺交：秦二十六、秦六」「校本缺交：李四」）
         if (leftHasAction && !rightHasAction) {
-          const inferred = canonicalHomeworkType(left)
-          if (inferred) homeworkType = rememberHomeworkType(homeworkType, inferred)
+          const inferred = extractRowContentText(left)
+          if (inferred) content = rememberContent(content, inferred)
           const actionText = extractSmartActionText(left)
           if (!actionText) {
-            return { homeworkType, input: null, error: `无法识别状态：${left}` }
+            return { content, input: null, error: `无法识别状态：${left}` }
           }
           // 2026-11-09：名单分隔纳入冒号——「缺交：张三：李四」逐名展开动作
           const studentNames = right.split(/[、，,；;：:\s]+/).filter(Boolean)
@@ -250,9 +263,9 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
           continue
         }
 
-        // 2.5 左侧为作业种类、右侧内含「名单：状态」（2026-11-09 冒号截断修复新增）：
+        // 2.5 左侧为作业内容、右侧内含「名单：状态」（2026-11-09 冒号截断修复新增）：
         // 如「校本作业：张三：未交」「练习册：李四：忘带」——原先右侧只剩「张三」被当
-        // 裸姓名反转为已交；现拆出名单与纯状态词逐名展开，左侧按作业种类归一记忆。
+        // 裸姓名反转为已交；现拆出名单与纯状态词逐名展开，左侧作业内容原样记忆。
         if (!leftHasAction) {
           const inner = splitAtFirstColon(right)
           if (inner) {
@@ -265,7 +278,7 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
               extractSmartActionText(innerRight) === innerRight &&
               /(?:作业|练习|默写|试卷|校本)/.test(left)
             ) {
-              homeworkType = rememberHomeworkType(homeworkType, canonicalHomeworkType(left) ?? left)
+              content = rememberContent(content, extractContentText(left) ?? left)
               for (const name of innerLeft.split(/[、，,；;：:\s]+/).filter(Boolean)) {
                 expanded.push(`${name} ${innerRight}`)
               }
@@ -282,7 +295,7 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
 
         // 4. 左侧为作业名称（如「电阻率测量：秦五 迟到」或「校本作业：张三」）
         if (/(?:作业|练习|默写|试卷|校本)/.test(left)) {
-          homeworkType = rememberHomeworkType(homeworkType, canonicalHomeworkType(left) ?? left)
+          content = rememberContent(content, extractContentText(left) ?? left)
           expanded.push(right)
           continue
         }
@@ -307,7 +320,7 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
       expanded.push(line)
     }
   } catch (err) {
-    return { homeworkType, input: null, error: err instanceof Error ? err.message : '无法识别作业种类' }
+    return { content, input: null, error: err instanceof Error ? err.message : '无法识别作业内容' }
   }
 
   const lines = expanded
@@ -327,7 +340,7 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
       const tail = line.slice(index + attendanceMatch[0].length).replace(/^[\s，,：:;-]+/, '').trim()
       const attendance = attendanceMatch[0]
       const evaluation = tail || null
-      if (!name) return { homeworkType, input: null, error: `无法识别学生：${line}` }
+      if (!name) return { content, input: null, error: `无法识别学生：${line}` }
       rows.push({
         name_or_alias: name,
         status: 'missing',
@@ -342,12 +355,12 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
     if (forgotMatch) {
       const index = forgotMatch.index ?? -1
       const nameAndType = line.slice(0, index).replace(/^[-•\s：:]+|[\s：:]+$/g, '').trim()
-      const inferred = canonicalHomeworkType(nameAndType)
-      if (inferred) homeworkType = rememberHomeworkType(homeworkType, inferred)
+      const inferred = extractRowContentText(nameAndType)
+      if (inferred) content = rememberContent(content, inferred)
       const name = inferred
         ? nameAndType.replace(/(?:校本(?:作业)?|试卷订正|订正|作业|练习|默写|试卷).*$/, '').trim()
         : nameAndType
-      if (!name) return { homeworkType, input: null, error: `无法识别学生：${line}` }
+      if (!name) return { content, input: null, error: `无法识别学生：${line}` }
       rows.push({
         name_or_alias: name,
         status: 'missing',
@@ -362,14 +375,14 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
       const match = line.match(action.pattern)
       const index = match?.index ?? -1
       const nameAndType = line.slice(0, index).replace(/^[-•\s：:]+|[\s：:]+$/g, '').trim()
-      const inferred = canonicalHomeworkType(nameAndType)
-      if (inferred) homeworkType = rememberHomeworkType(homeworkType, inferred)
+      const inferred = extractRowContentText(nameAndType)
+      if (inferred) content = rememberContent(content, inferred)
       const name = inferred
         ? nameAndType.replace(/(?:校本(?:作业)?|试卷订正|订正|作业|练习|默写|试卷).*$/, '').trim()
         : nameAndType
       const evaluation = line.slice(index + (match?.[0].length ?? 0)).replace(/^[\s，,：:;-]+/, '').trim()
       if (!name) {
-        return { homeworkType, input: null, error: `无法识别学生：${line}` }
+        return { content, input: null, error: `无法识别学生：${line}` }
       }
       rows.push({
         name_or_alias: name,
@@ -384,12 +397,12 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
     if (quality) {
       const index = quality.index ?? -1
       const nameAndType = line.slice(0, index).trim()
-      const inferred = canonicalHomeworkType(nameAndType)
-      if (inferred) homeworkType = rememberHomeworkType(homeworkType, inferred)
+      const inferred = extractRowContentText(nameAndType)
+      if (inferred) content = rememberContent(content, inferred)
       const name = inferred
         ? nameAndType.replace(/(?:校本(?:作业)?|试卷订正|订正|作业|练习|默写|试卷).*$/, '').trim()
         : nameAndType
-      if (!name) return { homeworkType, input: null, error: `无法识别学生：${line}` }
+      if (!name) return { content, input: null, error: `无法识别学生：${line}` }
       rows.push({
         name_or_alias: name,
         status: 'submitted',
@@ -402,21 +415,21 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
     names.push(line.replace(/^[-•]\s*/, '').trim())
   }
 
-  if (homeworkType === '__MIXED__') {
-    return { homeworkType: null, input: null, error: '一次预览只能录入一种作业，请按作业种类分开录入' }
+  if (content === '__MIXED__') {
+    return { content: null, input: null, error: '一次预览只能录入一份作业，请按作业内容分开录入' }
   }
 
   if (hasFull) {
     if (names.length > 0) {
-      return { homeworkType, input: null, error: `全员已交后的例外须写明状态：${names[0]}` }
+      return { content, input: null, error: `全员已交后的例外须写明状态：${names[0]}` }
     }
-    return { homeworkType, input: { kind: 'full', exceptions: rows }, error: null }
+    return { content, input: { kind: 'full', exceptions: rows }, error: null }
   }
   if (rows.length > 0 && names.length > 0) {
     // 混合名单与状态 = 已交台账（submitted_only）：名单内=已交、状态行按各自
     // 状态、其余应交学生=缺交（原「混合报错」路径，2026-10-20 起为合法语义）。
     return {
-      homeworkType,
+      content,
       input: {
         kind: 'submitted_only',
         exceptions: [
@@ -427,9 +440,9 @@ export function parseSmartHomeworkText(text: string): SmartInputResult {
       error: null,
     }
   }
-  if (rows.length > 0) return { homeworkType, input: { kind: 'detailed', rows }, error: null }
+  if (rows.length > 0) return { content, input: { kind: 'detailed', rows }, error: null }
   // 纯名单：names kind——列出的=已交、其余=缺交（服务端同口径展开）
-  return { homeworkType, input: { kind: 'names', names }, error: null }
+  return { content, input: { kind: 'names', names }, error: null }
 }
 
 /** names 文本 → 每行一个姓名/学号（空行丢弃）。 */
@@ -604,11 +617,12 @@ export function HomeworkEntryPanel({
   }
 
   const effectiveSubject = teaching ? (scopeSubject ?? '') : form.subject.trim()
-  // 班主任工作台不采集种类（UI 无此概念）：固定代填，满足后端非空契约与幂等查重
+  // #14 起作业内容（可空）两侧统一：教学侧手填或智能识别；班主任侧由文本携带，
+  // 不再代填固定种类（无内容批次合法，批次靠 ID 区别）
   const smart = form.smartText.trim() ? parseSmartHomeworkText(form.smartText) : null
-  const effectiveHomeworkType = teaching
-    ? form.homeworkType.trim() || smart?.homeworkType || ''
-    : HOMEROOM_HOMEWORK_TYPE
+  const effectiveContent = teaching
+    ? form.content.trim() || smart?.content || ''
+    : ''
   // 结构化备用入口也有有效输入（全交台账零例外同样合法）
   const hasInput =
     form.smartText.trim() !== '' ||
@@ -627,7 +641,6 @@ export function HomeworkEntryPanel({
   const canPreview =
     homeroomSubjectReady &&
     (teaching ? effectiveSubject !== '' : true) &&
-    effectiveHomeworkType !== '' &&
     form.assignedDate !== '' &&
     hasInput &&
     hasTeachingClass
@@ -674,7 +687,7 @@ export function HomeworkEntryPanel({
         }
       }
       for (const g of homeroomSplit.unmarkedGroups) {
-        groups.push({ subject: form.subject.trim(), homeworkType: g.homeworkType, input: g.input })
+        groups.push({ subject: form.subject.trim(), content: g.content, input: g.input })
       }
     }
     if (groups.length === 0) {
@@ -702,7 +715,7 @@ export function HomeworkEntryPanel({
     if (!canPreview) {
       setPreviewError(
         teaching
-          ? '请先填写学科、作业种类与布置日期'
+          ? '请先填写学科与布置日期'
           : '未识别到有效学科或考勤：请在下方「默认学科」填写学科，或在输入中使用「学科：姓名」格式',
       )
       return
@@ -723,8 +736,8 @@ export function HomeworkEntryPanel({
     try {
       for (const [groupIndex, g] of groups.entries()) {
         try {
-          // 教学端批次作业名来自表单/智能识别；班主任端来自文本中的作业内容拆分
-          const batchHomeworkType = g.homeworkType || (teaching ? effectiveHomeworkType : null)
+          // 教学端批次内容来自表单/智能识别；班主任端来自文本中的作业内容拆分
+          const batchContent = g.content || (teaching ? effectiveContent : null) || undefined
           const resp = await homeworkPreview({
             mode,
             // 学年与教学班来自同一选择上下文：历史学年录入不得回退最新学年
@@ -732,14 +745,15 @@ export function HomeworkEntryPanel({
             // 教学域显式班选择优先；未选班时交由后端单班自动命中 / 多班 422 引导
             ...(teaching && typeof teachingClassId === 'number' ? { teaching_class_id: teachingClassId } : {}),
             subject: g.subject,
-            homework_type: batchHomeworkType || effectiveHomeworkType,
+            // #14：content 为正式字段（可空）；不再传废弃的 homework_type 别名
+            ...(batchContent ? { content: batchContent } : {}),
             assigned_date: form.assignedDate,
             due_date: form.dueDate !== '' ? form.dueDate : undefined,
             input: g.input,
           })
           // 键追加序号保证唯一：同日同科（学科行 + 默认学科无前缀行）可能并存多批
-          const batchKey = `${batchHomeworkType ? `${g.subject} · ${batchHomeworkType}` : g.subject}#${groupIndex}`
-          okBatches.push({ key: batchKey, subject: g.subject, homeworkType: batchHomeworkType, resp })
+          const batchKey = `${batchContent ? `${g.subject} · ${batchContent}` : g.subject}#${groupIndex}`
+          okBatches.push({ key: batchKey, subject: g.subject, content: batchContent, resp })
         } catch (err) {
           if (err instanceof ApiV1Error && err.body?.param === 'teaching_class_id') {
             // 多班 422 的通用文案不含引导：指明先在工作台顶栏选具体班
@@ -863,19 +877,17 @@ export function HomeworkEntryPanel({
                 </p>
               )}
             </div>
-            {teaching ? (
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-500" htmlFor="hw-type">
-                  作业种类
-                </label>
-                <Input
-                  id="hw-type"
-                  value={form.homeworkType}
-                  onChange={(e) => patchForm({ homeworkType: e.target.value })}
-                  placeholder="如 家庭作业 / 练习册 / 默写"
-                />
-              </div>
-            ) : null}
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-500" htmlFor="hw-type">
+                作业内容（可选）
+              </label>
+              <Input
+                id="hw-type"
+                value={form.content}
+                onChange={(e) => patchForm({ content: e.target.value })}
+                placeholder="如 练习册第 42 页 / 期中试卷订正"
+              />
+            </div>
             <div className="space-y-1">
               <label className="text-xs font-medium text-slate-500" htmlFor="hw-assigned">
                 布置日期
@@ -1097,11 +1109,7 @@ export function HomeworkEntryPanel({
             </CardTitle>
             <CardDescription>
               {previews
-                .map((b) =>
-                  b.homeworkType && b.homeworkType !== HOMEROOM_HOMEWORK_TYPE
-                    ? `${b.subject}·${b.homeworkType}`
-                    : b.subject,
-                )
+                .map((b) => (b.content ? `${b.subject}·${b.content}` : b.subject))
                 .join(' · ')}{' '}
               · {form.assignedDate}
               {form.dueDate ? `（截止 ${form.dueDate}）` : ''}
@@ -1135,13 +1143,13 @@ export function HomeworkEntryPanel({
                 <div key={batch.key} className="space-y-2 rounded-lg border border-slate-200 p-3">
                   <p className="text-sm font-semibold text-slate-800">
                     {batch.subject}
-                    {batch.homeworkType && batch.homeworkType !== HOMEROOM_HOMEWORK_TYPE ? (
+                    {batch.content ? (
                       <span className="ml-1.5 inline-flex items-center rounded bg-slate-100 px-1.5 py-0.5 text-xs font-normal text-slate-700">
-                        {batch.homeworkType}
+                        {batch.content}
                       </span>
                     ) : null}
                     <span className="ml-2 font-normal text-xs text-slate-500">
-                      {teaching ? `${batch.resp.assignment.homework_type} · ` : ''}
+                      {batch.resp.assignment.content ? `${batch.resp.assignment.content} · ` : ''}
                       {isAttendance
                         ? `正常出勤 ${String(subs.length - counts.missing - counts.excused)} · 出勤异常 ${String(attAnomaly)} · 请假 ${String(counts.excused)}`
                         : subs.length > 0
@@ -1154,7 +1162,7 @@ export function HomeworkEntryPanel({
                     <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
                       <p className="flex items-start gap-2 font-medium">
                         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                        同日同科{teaching ? '同种类' : ''}已有 {String(batch.resp.existing_batches.length)} 个批次
+                        同日同科已有 {String(batch.resp.existing_batches.length)} 个批次
                         （{batch.resp.existing_batches
                           .map((b) => `#${String(b.assignment_id)}`)
                           .join('、')}
@@ -1268,9 +1276,7 @@ export function HomeworkEntryPanel({
                                         {s.attendance ?? '—'}
                                       </TableCell>
                                       <TableCell className="whitespace-nowrap text-sm text-slate-500">
-                                        {batch.homeworkType && batch.homeworkType !== HOMEROOM_HOMEWORK_TYPE
-                                          ? batch.homeworkType
-                                          : '—'}
+                                        {batch.content ? batch.content : '—'}
                                       </TableCell>
                                       <TableCell className="whitespace-nowrap text-sm text-slate-500">
                                         {displayEvaluation(s.evaluation, s.attendance)}

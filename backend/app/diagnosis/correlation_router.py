@@ -111,6 +111,7 @@ def teaching_diagnosis_correlation(
 def homeroom_student_homework(
     subject: str,
     window_days: int = 14,
+    window_mode: str = "fixed",
     person_id: Optional[int] = None,
     end_exam_name: Optional[str] = None,
     grade: Optional[int] = None,
@@ -118,10 +119,15 @@ def homeroom_student_homework(
     class_id: Optional[int] = None,
     db: Session = Depends(get_db),
 ) -> dict:
-    from app.diagnosis.student_homework import student_homework_analysis
+    """window_mode（C2/#15 透传）：fixed（默认，既有口径）或 between_exams
+    （区间口径，与 homework-student-subjects 同语义）；非法值 422。"""
+    from app.diagnosis.student_homework import WINDOW_MODES, student_homework_analysis
+    if window_mode not in WINDOW_MODES:
+        raise InvalidScopeParam("window_mode 必须是 fixed 或 between_exams")
     ctx = _homeroom_ctx(db, academic_year_id, class_id, None)
     return student_homework_analysis(db, ctx, subject, window_days,
-        person_id=person_id, end_exam_name=end_exam_name, grade=grade)
+        person_id=person_id, end_exam_name=end_exam_name, grade=grade,
+        window_mode=window_mode)
 
 
 @router.get("/homeroom/diagnosis/homework-student-subjects")
@@ -196,6 +202,7 @@ def homeroom_student_homework_subjects(
 @domain_endpoint
 def teaching_student_homework(
     window_days: int = 14,
+    window_mode: str = "fixed",
     person_id: Optional[int] = None,
     end_exam_name: Optional[str] = None,
     subject: Optional[str] = None,
@@ -209,8 +216,12 @@ def teaching_student_homework(
 
     subject（2026-10-18 审查修复 12.3）：多学科教师切「全部所教班」时由
     前端显式传入并透传 _teaching_ctx（与教学域 correlation 端点同款写法），
-    不再写死 None 导致多学科 422。"""
-    from app.diagnosis.student_homework import student_homework_analysis
+    不再写死 None 导致多学科 422。
+    window_mode（C2/#15 透传）：fixed（默认，既有口径）或 between_exams。"""
+    from app.diagnosis.student_homework import WINDOW_MODES, student_homework_analysis
+    if window_mode not in WINDOW_MODES:
+        raise InvalidScopeParam("window_mode 必须是 fixed 或 between_exams")
     ctx = _teaching_ctx(db, academic_year_id, teaching_class_id, None, subject)
     return student_homework_analysis(db, ctx, window_days=window_days,
-        homework_type=homework_type, person_id=person_id, end_exam_name=end_exam_name, grade=grade)
+        homework_type=homework_type, person_id=person_id, end_exam_name=end_exam_name,
+        grade=grade, window_mode=window_mode)

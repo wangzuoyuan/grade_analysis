@@ -37,14 +37,21 @@ class HomeworkInputSpec(BaseModel):
 
 
 class HomeworkPreviewRequest(BaseModel):
+    """#14（2026-12-24）起按**内容**录入：content 为新字段（可空，长文本）；
+    homework_type 废弃为兼容别名——旧客户端只传 homework_type 时服务端把它
+    映射为 content 存储。两者都缺 = 无内容批次（如只登记收交）。"""
+
     mode: str
     class_id: Optional[int] = None
     teaching_class_id: Optional[int] = None
     academic_year_id: Optional[int] = None
     subject: str
-    homework_type: str
+    content: Optional[str] = None
+    homework_type: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
+    # 批次来源（UI 不采集；E2 订正布置等后续来源按此扩展，默认 teacher）
+    source: Optional[str] = None
     input: HomeworkInputSpec
 
 
@@ -57,6 +64,7 @@ class HomeworkPatchRequest(BaseModel):
     rows: Optional[List[HomeworkRowInput]] = None
     due_date: Optional[str] = None
     assigned_date: Optional[str] = None
+    content: Optional[str] = None
     homework_type: Optional[str] = None
     subject: Optional[str] = None
 
@@ -98,7 +106,9 @@ class HomeworkExistingBatch(BaseModel):
 
 class HomeworkPreviewAssignment(BaseModel):
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
     expected_members: List[HomeworkPersonBrief]
@@ -140,7 +150,9 @@ class HomeworkAssignmentListItem(HomeworkRateStats):
     assignment_id: int
     data_domain: str
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类，恒非空）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
     revision: int
@@ -171,7 +183,9 @@ class HomeworkAssignmentDetail(HomeworkRateStats):
     data_domain: str
     academic_year_id: int
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类，恒非空）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
     revision: int
@@ -213,7 +227,9 @@ class HomeworkStudentEvent(BaseModel):
     assignment_id: int
     assigned_date: str
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类，恒非空）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     status: str
     evaluation: Optional[str] = None
     # 批次归属域（2026-10-24 单账本口径）：与当前工作台域不同 = 跨域共享
@@ -225,7 +241,9 @@ class HomeworkConflictBatch(BaseModel):
     """冲突日里同一学科同一天的两侧批次（一行一个域）。"""
 
     assignment_id: int
+    # homework_type 兼容保留（值 = content 或旧种类）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
     data_domain: str
     status: str
 
@@ -263,7 +281,27 @@ class HomeworkRecentMissing(BaseModel):
     assignment_id: int
     assigned_date: str
     subject: str
+    # homework_type 兼容保留（值 = content 或旧种类）；新消费方读 content
     homework_type: str
+    content: Optional[str] = None
+
+
+class HomeworkWindowStats(BaseModel):
+    """近 N 天窗口统计（C2/#15：次数与率并列，机会数即分母）。
+
+    - 缺交按批计（每份应交作业一次机会），缺交率 = 缺交批次 / 机会批次；
+    - 机会数只含应交且未豁免（请假、忘带、出勤异常不计分子分母）的批次；
+    - 无登记（opportunities=0）与零缺交（opportunities>0 且缺交=0）分开：
+      无登记时 missing_rate 为 null，绝不当作全交；
+    - last_record_date 为窗口内该生最近一次有批次登记的日期（无登记为 null）。
+    """
+
+    days: int
+    missing_count: int
+    opportunities: int
+    missing_rate: Optional[float] = None
+    last_record_date: Optional[str] = None
+    registered: bool = False
 
 
 class HomeworkWarningStudent(BaseModel):
@@ -277,6 +315,10 @@ class HomeworkWarningStudent(BaseModel):
     recent_missing: List[HomeworkRecentMissing]
     # 2026-10-24：冲突日（一侧缺交另一侧已交）已按已交处理，此处单列
     conflicts: List[HomeworkConflictBrief] = Field(default_factory=list)
+    # C2/#15：近 7/30 天次数、机会数、比例与最近记录日期并列（按批口径；
+    # 次数增多可能率在降低，两者都展示防止只看次数误读）。
+    recent_7d: Optional[HomeworkWindowStats] = None
+    recent_30d: Optional[HomeworkWindowStats] = None
 
 
 class HomeworkAuxWarningStudent(BaseModel):
@@ -295,6 +337,9 @@ class HomeworkWarningsResponse(BaseModel):
     students: List[HomeworkWarningStudent]
     quality: List[HomeworkAuxWarningStudent] = Field(default_factory=list)
     forgot: List[HomeworkAuxWarningStudent] = Field(default_factory=list)
+    # C2/#15：窗口统计口径说明（窗口按批计、以最新批次日期为基准、
+    # 无登记与零缺交分开、空周不作全交）。
+    window_note: str = ""
 
 
 class HomeworkWarningDismissRequest(BaseModel):
