@@ -259,11 +259,14 @@ export interface StudentPaperDetailItem {
   unit_kind: 'item' | 'group_whole'
   item_id: string | null
   group_key: string | null
+  member_labels?: string[]
   label: string
   question_no: string | null
   sub_no: string | null
   paper_path: string | null
   page_label: string | null
+  question_type?: string | null
+  review_status?: string | null
   scoring_mode: ItemScoringMode
   scoring_mode_label: string
   counted_in_total: boolean
@@ -314,8 +317,99 @@ export interface StudentPaperDetailResponse {
     group_loss_unit_count: number
     full_unit_count: number
     indeterminable_count: number
+    all_indeterminable_count?: number
   }
+  loss_items?: StudentPaperDetailItem[]
   items: StudentPaperDetailItem[]
+  disclaimer: string
+}
+
+export interface StudentItemAnalysisPaperEntry {
+  exam_key: string
+  paper_version: PaperItemStatsResponse['paper_version']
+  student: StudentPaperDetailResponse['student']
+  summary: StudentPaperDetailResponse['summary']
+  loss_count: number
+  loss_sum: number | null
+}
+
+export interface StudentItemAnalysisPapersResponse {
+  identity_id: number
+  academic_year_id: number
+  subject: string
+  papers: StudentItemAnalysisPaperEntry[]
+  disclaimer: string
+}
+
+export interface PaperLossListPreviewItem {
+  unit_id: string
+  unit_kind: 'item' | 'group_whole'
+  item_id: string | null
+  group_key: string | null
+  member_labels: string[]
+  label: string
+  question_no: string | null
+  sub_no: string | null
+  paper_path: string | null
+  page_label: string | null
+  question_type: string | null
+  scoring_mode: ItemScoringMode
+  rate_status?: ItemRateStatus
+  rate_reason?: string | null
+  category: ItemDetailCategory
+  status: ItemCellStatus
+  status_label: string
+  score: number | null
+  max_points: number | null
+  loss: number | null
+  is_lost: boolean
+  raw_answer: string | null
+  reference_answer: string | null
+  primary_kp: string | null
+  secondary_kps: string[]
+  max_points_source: string | null
+  max_points_evidence: string | null
+}
+
+export interface PaperLossListPreviewStudent {
+  identity_id: number
+  student_key: string
+  student_name: string
+  student_id_text: string | null
+  teaching_class_id: number
+  class_label: string
+  item_count: number
+  lost_unit_count: number
+  loss_sum: number | null
+  items: PaperLossListPreviewItem[]
+}
+
+export interface PaperLossListExcludedStudent {
+  identity_id: number | null
+  student_key: string
+  student_name: string
+  student_id_text: string | null
+  teaching_class_id: number
+  class_label: string
+  exclude_reason: string
+}
+
+export interface PaperLossListPreviewResponse {
+  paper_version: PaperItemStatsResponse['paper_version']
+  cache: PaperItemStatsResponse['cache']
+  revision_check: {
+    expected_revision_counter: number | null
+    current_revision_counter: number
+    matched: boolean
+  }
+  mode: 'personal_loss' | 'selected_units' | 'full_paper'
+  include_zero_loss: boolean
+  selected_class_ids: number[]
+  total_candidate_students: number
+  assigned_student_count: number
+  excluded_student_count: number
+  students: PaperLossListPreviewStudent[]
+  excluded_students: PaperLossListExcludedStudent[]
   disclaimer: string
 }
 
@@ -448,6 +542,85 @@ export async function fetchStudentPaperDetail(params: {
   return apiFetch<StudentPaperDetailResponse>(
     `/teaching/item-analysis/papers/${String(params.paperVersionId)}/students/${String(params.identityId)}${qs ? `?${qs}` : ''}`,
   )
+}
+
+export async function fetchStudentItemAnalysisPapers(params: {
+  identityId: number
+  academicYearId?: number | null
+  termId?: number | null
+  subject?: string | null
+  teachingClassId?: number | null
+}): Promise<StudentItemAnalysisPapersResponse> {
+  const q = new URLSearchParams()
+  if (params.academicYearId != null) q.set('academic_year_id', String(params.academicYearId))
+  if (params.termId != null) q.set('term_id', String(params.termId))
+  if (params.subject) q.set('subject', params.subject)
+  if (params.teachingClassId != null) q.set('teaching_class_id', String(params.teachingClassId))
+  const qs = q.toString()
+  return apiFetch<StudentItemAnalysisPapersResponse>(
+    `/teaching/item-analysis/students/${String(params.identityId)}/papers${qs ? `?${qs}` : ''}`,
+  )
+}
+
+export async function fetchPaperLossListPreview(params: {
+  paperVersionId: number
+  academicYearId?: number | null
+  subject?: string | null
+  teachingClassIds?: number[]
+  identityIds?: number[]
+  mode?: 'personal_loss' | 'selected_units' | 'full_paper'
+  unitIds?: string[]
+  includeZeroLoss?: boolean
+  expectedRevisionCounter?: number | null
+}): Promise<PaperLossListPreviewResponse> {
+  const q = new URLSearchParams()
+  if (params.academicYearId != null) q.set('academic_year_id', String(params.academicYearId))
+  if (params.subject) q.set('subject', params.subject)
+  if (params.teachingClassIds && params.teachingClassIds.length > 0) {
+    q.set('teaching_class_ids', params.teachingClassIds.join(','))
+  }
+  if (params.identityIds && params.identityIds.length > 0) {
+    q.set('identity_ids', params.identityIds.join(','))
+  }
+  if (params.mode) q.set('mode', params.mode)
+  if (params.unitIds && params.unitIds.length > 0) q.set('unit_ids', params.unitIds.join(','))
+  if (params.includeZeroLoss) q.set('include_zero_loss', 'true')
+  if (params.expectedRevisionCounter != null) {
+    q.set('expected_revision_counter', String(params.expectedRevisionCounter))
+  }
+  const qs = q.toString()
+  return apiFetch<PaperLossListPreviewResponse>(
+    `/teaching/item-analysis/papers/${String(params.paperVersionId)}/loss-list-preview${qs ? `?${qs}` : ''}`,
+  )
+}
+
+/**
+ * 将学生档案中的考试行与小题分析试卷清单对齐：
+ * 优先按稳定 exam_key 精确匹配，回退按 (examName, examDate, subject) 匹配。
+ */
+export function matchStudentPapersToExam(
+  papers: ReadonlyArray<StudentItemAnalysisPaperEntry>,
+  exam: {
+    examKey: string
+    examName: string
+    examDate?: string | null
+    subject?: string | null
+  },
+): StudentItemAnalysisPaperEntry[] {
+  const byKey = papers.filter((p) => {
+    if (p.exam_key !== exam.examKey) return false
+    if (exam.subject && p.paper_version.subject !== exam.subject) return false
+    return true
+  })
+  if (byKey.length > 0) return byKey
+  return papers.filter((p) => {
+    if (p.paper_version.exam_name !== exam.examName) return false
+    if (exam.subject && p.paper_version.subject !== exam.subject) return false
+    if (exam.examDate && p.paper_version.exam_date && p.paper_version.exam_date !== exam.examDate) {
+      return false
+    }
+    return true
+  })
 }
 
 export function buildPaperItemExportUrl(params: {

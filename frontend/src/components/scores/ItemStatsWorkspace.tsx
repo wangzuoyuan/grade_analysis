@@ -217,6 +217,14 @@ export function ItemStatsWorkspace({
   function handleJumpToUnit(unitId: string) {
     setHighlightedUnitId(unitId)
     setActiveTab('lecture')
+    if (typeof document !== 'undefined') {
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-unit-id="${CSS.escape(unitId)}"]`)
+        if (el && typeof (el as HTMLElement).scrollIntoView === 'function') {
+          ;(el as HTMLElement).scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+      })
+    }
   }
 
   function handleExport(kind: 'lecture' | 'matrix') {
@@ -655,6 +663,7 @@ export function ItemStatsWorkspace({
                           return (
                             <TableRow
                               key={u.unit_id}
+                              data-unit-id={u.unit_id}
                               onClick={() => toggleUnitFilter(u.unit_id)}
                               className={`cursor-pointer hover:bg-slate-50 ${
                                 isHighlighted ? 'bg-sky-50/70' : ''
@@ -981,7 +990,9 @@ export function ItemStatsWorkspace({
         classLabelHint={drawerStudent?.class_label ?? null}
         heldNotes={drawerStudent?.check_notes}
         academicYearId={academicYearId}
+        subject={pv.subject}
         teachingClassId={drawerStudent?.teaching_class_id ?? null}
+        refreshKey={refreshNonce}
         onJumpToUnit={handleJumpToUnit}
       />
     </div>
