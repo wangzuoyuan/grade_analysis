@@ -119,12 +119,17 @@ test('生成入口：先校验列非空，携带学年与学科上下文；异�
 })
 
 test('候选载荷转核对页草稿纯函数：精准映射、保留未知满分、跳过非法枚举与未匹配项', () => {
-  const draft = api.buildCandidateReviewDraft(['item_001', 'item_002'], {
+  const existing = [
+    { item_id: 'item_001', source_label: '第1题' },
+    { item_id: 'item_002', source_label: '第2题' },
+  ]
+  const draft = api.buildCandidateReviewDraft(existing, {
     paper_max: 11,
     paper_max_ref: '文件1 第1页 卷首共11分',
     items: [
       {
         item_id: 'item_001',
+        source_label: '第1题',
         question_path: '第1题',
         kind: '单选',
         max_points: 3,
@@ -139,6 +144,7 @@ test('候选载荷转核对页草稿纯函数：精准映射、保留未知满�
       },
       {
         item_id: 'item_002',
+        source_label: '第2题',
         question_path: '第2题',
         max_points: null,
         points_source: null,
@@ -147,6 +153,7 @@ test('候选载荷转核对页草稿纯函数：精准映射、保留未知满�
       },
       {
         item_id: 'item_999',
+        source_label: '第9题',
         max_points: 5,
         points_source: 'paper',
       },
@@ -154,6 +161,8 @@ test('候选载荷转核对页草稿纯函数：精准映射、保留未知满�
   })
   assert.deepEqual(draft.matchedItemIds, ['item_001', 'item_002'])
   assert.deepEqual(draft.unmatchedItemIds, ['item_999'])
+  assert.deepEqual(draft.mismatchedItems, [])
+  assert.deepEqual(draft.oversizedFields, [])
   assert.equal(draft.edits.item_001.max_points, '3')
   assert.equal(draft.edits.item_001.max_points_source, 'paper')
   assert.equal(draft.edits.item_001.max_points_evidence, '文件1 第1页 第1题 · 第1题（3分）')
@@ -171,6 +180,110 @@ test('候选载荷转核对页草稿纯函数：精准映射、保留未知满�
     source: 'paper',
     evidence: '文件1 第1页 卷首共11分',
   })
+})
+
+test('P1 回归：同编号错位（交换两列表头 / 跨卷共用 I001）必须拒绝带入核对草稿', () => {
+  const target = [
+    { item_id: 'I001', source_label: '第一题' },
+    { item_id: 'I002', source_label: '第二题' },
+  ]
+  const swappedDraft = api.buildCandidateReviewDraft(target, {
+    items: [
+      { item_id: 'I001', source_label: '第二题', max_points: 8, points_source: 'paper', reference_answer: 'A' },
+      { item_id: 'I002', source_label: '第一题', max_points: 3, points_source: 'paper', reference_answer: 'B' },
+    ],
+  })
+  assert.deepEqual(swappedDraft.matchedItemIds, [])
+  assert.deepEqual(swappedDraft.edits, {})
+  assert.equal(swappedDraft.mismatchedItems.length, 2)
+  assert.equal(swappedDraft.mismatchedItems[0].item_id, 'I001')
+  assert.equal(swappedDraft.mismatchedItems[0].expected_label, '第一题')
+  assert.equal(swappedDraft.mismatchedItems[0].actual_label, '第二题')
+
+  // isTaskAlignedWithPaper：完全对齐返回 true，交换列名或增删项返回 false
+  assert.equal(
+    api.isTaskAlignedWithPaper(
+      {
+        task_id: 'paper-1',
+        items: [
+          { item_id: 'I001', source_label: '第一题', has_answer_column: false },
+          { item_id: 'I002', source_label: '第二题', has_answer_column: false },
+        ],
+      },
+      target,
+    ),
+    true,
+  )
+  assert.equal(
+    api.isTaskAlignedWithPaper(
+      {
+        task_id: 'paper-1',
+        items: [
+          { item_id: 'I001', source_label: '第二题', has_answer_column: false },
+          { item_id: 'I002', source_label: '第一题', has_answer_column: false },
+        ],
+      },
+      target,
+    ),
+    false,
+  )
+})
+
+test('P2 回归：超长参考答案（512 字 + 结论）绝不静默截断，保留原文并报告超限', () => {
+  const longAnswer = `${'甲'.repeat(512)}结论`
+  const draft = api.buildCandidateReviewDraft(
+    [{ item_id: 'I001', source_label: '第一题' }],
+    {
+      items: [
+        {
+          item_id: 'I001',
+          source_label: '第一题',
+          max_points: 6,
+          points_source: 'paper',
+          reference_answer: longAnswer,
+        },
+      ],
+    },
+  )
+  assert.equal(draft.edits.I001.reference_answer, longAnswer)
+  assert.ok(draft.edits.I001.reference_answer.endsWith('结论'))
+  assert.deepEqual(draft.oversizedFields, [
+    { item_id: 'I001', field: 'reference_answer', length: 514, limit: 512 },
+  ])
+})
+
+test('P2 回归：严格 UTF-8 解码拒绝非法字节，不静默替换成 U+FFFD', () => {
+  const valid = new TextEncoder().encode('{"reference_answer":"正确"}')
+  assert.equal(api.decodeStrictUtf8(valid), '{"reference_answer":"正确"}')
+  const invalid = new Uint8Array([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0xfe, 0x22, 0x7d])
+  assert.throws(() => api.decodeStrictUtf8(invalid), TypeError)
+})
+
+test('P1/P2 组件契约：切卷作废、丢弃迟到响应、表头锁定、清空总分残留与活跃任务持久化', () => {
+  const reviewPanel = read('../src/components/scores/PaperItemReviewPanel.tsx')
+  // 1) 切卷/离线→关联作废旧任务与候选，并丢弃迟到加载/生成/校验响应
+  assert.match(panel, /linkedReqIdRef\.current \+= 1/)
+  assert.match(panel, /genReqIdRef\.current \+= 1/)
+  assert.match(panel, /previewReqIdRef\.current \+= 1/)
+  assert.match(panel, /if \(reqId !== linkedReqIdRef\.current\) return/)
+  assert.match(panel, /if \(reqId !== genReqIdRef\.current\) return/)
+  assert.match(panel, /if \(reqId !== previewReqIdRef\.current\) return/)
+  assert.match(panel, /genPaperVersionId === linkedReview\.paper_version\.id/)
+  assert.match(panel, /isTaskAlignedWithPaper\(gen\.task, linkedReview\.items\)/)
+  // 2) 关联卷锁定计分列，禁止按下标盲目重排
+  assert.match(panel, /readOnly=\{Boolean\(linkedReview\)\}/)
+  assert.match(panel, /mismatched-items-warning/)
+  // 3) 下一批无 paper_max 时清空总分草稿三项
+  assert.match(reviewPanel, /setPaperMaxInput\(''\)\s*\n\s*setPaperMaxSource\('official'\)\s*\n\s*setPaperMaxEvidence\(''\)/)
+  // 4) 文件导入走 arrayBuffer + decodeStrictUtf8
+  assert.match(panel, /\.arrayBuffer\(\)/)
+  assert.match(panel, /decodeStrictUtf8\(buf\)/)
+  // 5) 超长字段显式告警不截断
+  assert.match(panel, /oversized-fields-warning/)
+  // 6) 按卷持久化与恢复活跃任务
+  assert.match(panel, /ACTIVE_TASK_KEY/)
+  assert.match(panel, /saveActiveTask/)
+  assert.match(panel, /loadActiveTask/)
 })
 
 test('D2/D3 衔接：小题分析页提供外部 AI 入口，通道复用共用核对页并走 D3 确认端点', () => {

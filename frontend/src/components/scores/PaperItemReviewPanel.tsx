@@ -127,6 +127,10 @@ export function PaperItemReviewPanel({
       setPaperMaxInput(initialPaperMax.paperMax)
       setPaperMaxSource(initialPaperMax.source)
       setPaperMaxEvidence(initialPaperMax.evidence)
+    } else {
+      setPaperMaxInput('')
+      setPaperMaxSource('official')
+      setPaperMaxEvidence('')
     }
     // 仅在候选批次键变化时刷新预填草稿，避免覆盖教师正在编辑的内容
     // eslint-disable-next-line react-hooks/exhaustive-deps

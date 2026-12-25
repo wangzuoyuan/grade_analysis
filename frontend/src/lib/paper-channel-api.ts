@@ -213,6 +213,33 @@ export const ISSUE_RETRY_HINTS: Record<string, string> = {
 const VALID_POINTS_SOURCES = new Set(['official', 'rubric', 'paper', 'shared_rule', 'teacher'])
 const VALID_SCORING_MODES = new Set(['regular', 'optional', 'bonus', 'excluded'])
 
+export const REVIEW_FIELD_LIMITS = {
+  max_points_evidence: 512,
+  paper_path: 128,
+  question_type: 64,
+  reference_answer: 512,
+  answer_evidence: 512,
+  primary_kp: 128,
+} as const
+
+export interface ExistingReviewItemRef {
+  item_id: string
+  source_label: string
+}
+
+export interface CandidateMismatchedItem {
+  item_id: string
+  expected_label: string
+  actual_label: string
+}
+
+export interface CandidateOversizedField {
+  item_id: string
+  field: keyof typeof REVIEW_FIELD_LIMITS
+  length: number
+  limit: number
+}
+
 export interface CandidateReviewDraftItem {
   max_points?: string
   max_points_source?: 'official' | 'rubric' | 'paper' | 'shared_rule' | 'teacher'
@@ -235,6 +262,8 @@ export interface CandidateReviewDraft {
   } | null
   matchedItemIds: string[]
   unmatchedItemIds: string[]
+  mismatchedItems: CandidateMismatchedItem[]
+  oversizedFields: CandidateOversizedField[]
 }
 
 function asNonEmptyString(val: unknown): string | undefined {
@@ -244,21 +273,60 @@ function asNonEmptyString(val: unknown): string | undefined {
 }
 
 /**
+ * 严格 UTF-8 解码（fatal: true）：遇到非法字节直接抛错，避免 File.text() 静默替换成 U+FFFD。
+ */
+export function decodeStrictUtf8(buffer: ArrayBuffer | Uint8Array): string {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer)
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+}
+
+/**
+ * 校验任务项与目标试卷计分项是否严格一一对应（item_id 与 source_label 均须一致）。
+ */
+export function isTaskAlignedWithPaper(
+  task: PaperTask | null | undefined,
+  existingItems: ExistingReviewItemRef[],
+): boolean {
+  if (!task || !Array.isArray(task.items) || task.items.length === 0) return false
+  const byId = new Map<string, string>()
+  for (const it of existingItems) {
+    byId.set(it.item_id, it.source_label.trim())
+  }
+  if (byId.size !== task.items.length) return false
+  for (const it of task.items) {
+    const expected = byId.get(it.item_id)
+    if (expected === undefined || expected !== it.source_label.trim()) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
  * 把外部 AI 校验通过的净化载荷映射为 D3 共用核对页的预填草稿（纯函数）。
  *
- * - 只保留当前试卷中存在的 item_id，未匹配项记录在 unmatchedItemIds；
+ * - 必须同时校验 item_id 与 source_label 一致：缺失 item_id 进 unmatchedItemIds，
+ *   source_label 不一致进 mismatchedItems 并拒绝带入，防止跨卷或重排错位；
  * - 缺失满分保持 undefined（绝不填 0 或从最高分倒推）；
  * - scoring_mode="unknown" 不覆盖原项，防止向 D3 确认接口发送非法枚举；
+ * - 超长文本（如 reference_answer > 512 字）保留原文绝不静默截断，并记入
+ *   oversizedFields 提示教师修正；
  * - 不写入正式数据，最终由教师在核对页人工确认。
  */
 export function buildCandidateReviewDraft(
-  existingItemIds: string[],
+  existingItems: ExistingReviewItemRef[],
   payload: Record<string, unknown> | null,
 ): CandidateReviewDraft {
-  const existingSet = new Set(existingItemIds)
+  const existingById = new Map<string, string>()
+  for (const it of existingItems) {
+    existingById.set(it.item_id, it.source_label.trim())
+  }
+
   const edits: Record<string, CandidateReviewDraftItem> = {}
   const matchedItemIds: string[] = []
   const unmatchedItemIds: string[] = []
+  const mismatchedItems: CandidateMismatchedItem[] = []
+  const oversizedFields: CandidateOversizedField[] = []
 
   const rawItems = Array.isArray(payload?.['items'])
     ? (payload?.['items'] as Array<Record<string, unknown>>)
@@ -268,10 +336,28 @@ export function buildCandidateReviewDraft(
     if (!row || typeof row !== 'object') continue
     const itemId = asNonEmptyString(row['item_id'])
     if (!itemId) continue
-    if (!existingSet.has(itemId)) {
+    const expectedLabel = existingById.get(itemId)
+    if (expectedLabel === undefined) {
       unmatchedItemIds.push(itemId)
       continue
     }
+    const actualLabel = asNonEmptyString(row['source_label']) ?? ''
+    if (actualLabel !== expectedLabel) {
+      mismatchedItems.push({
+        item_id: itemId,
+        expected_label: expectedLabel,
+        actual_label: actualLabel,
+      })
+      continue
+    }
+
+    const recordLimit = (field: keyof typeof REVIEW_FIELD_LIMITS, text: string) => {
+      const limit = REVIEW_FIELD_LIMITS[field]
+      if (text.length > limit) {
+        oversizedFields.push({ item_id: itemId, field, length: text.length, limit })
+      }
+    }
+
     const draft: CandidateReviewDraftItem = {}
     const maxPts = row['max_points']
     if (typeof maxPts === 'number' && Number.isFinite(maxPts) && maxPts > 0) {
@@ -285,18 +371,34 @@ export function buildCandidateReviewDraft(
     const ptsEv = asNonEmptyString(row['points_evidence'])
     const combinedEvidence = [ptsRef, ptsEv].filter(Boolean).join(' · ')
     if (combinedEvidence) {
-      draft.max_points_evidence = combinedEvidence.slice(0, 512)
+      recordLimit('max_points_evidence', combinedEvidence)
+      draft.max_points_evidence = combinedEvidence
     }
     const qPath = asNonEmptyString(row['question_path'])
-    if (qPath) draft.paper_path = qPath.slice(0, 128)
+    if (qPath) {
+      recordLimit('paper_path', qPath)
+      draft.paper_path = qPath
+    }
     const kind = asNonEmptyString(row['kind'])
-    if (kind) draft.question_type = kind.slice(0, 64)
+    if (kind) {
+      recordLimit('question_type', kind)
+      draft.question_type = kind
+    }
     const refAns = asNonEmptyString(row['reference_answer'])
-    if (refAns) draft.reference_answer = refAns.slice(0, 512)
+    if (refAns) {
+      recordLimit('reference_answer', refAns)
+      draft.reference_answer = refAns
+    }
     const ansRef = asNonEmptyString(row['answer_ref'])
-    if (ansRef) draft.answer_evidence = ansRef.slice(0, 512)
+    if (ansRef) {
+      recordLimit('answer_evidence', ansRef)
+      draft.answer_evidence = ansRef
+    }
     const primaryTopic = asNonEmptyString(row['primary_topic'])
-    if (primaryTopic) draft.primary_kp = primaryTopic.slice(0, 128)
+    if (primaryTopic) {
+      recordLimit('primary_kp', primaryTopic)
+      draft.primary_kp = primaryTopic
+    }
     if (Array.isArray(row['secondary_topics'])) {
       const secs = (row['secondary_topics'] as unknown[])
         .map(asNonEmptyString)
@@ -323,5 +425,5 @@ export function buildCandidateReviewDraft(
     }
   }
 
-  return { edits, paperMax, matchedItemIds, unmatchedItemIds }
+  return { edits, paperMax, matchedItemIds, unmatchedItemIds, mismatchedItems, oversizedFields }
 }
