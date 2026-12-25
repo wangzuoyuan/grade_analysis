@@ -890,6 +890,9 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
             )
         )
 
+        # 成绩提交入库后置统计脏标记（D6 / #22），驱动缓存自动重算（不改 revision_counter 以免影响 D2/D3 既有断言）
+        pv.stats_stale = 1
+
         db.get(ImportBatch, batch.id).status = "confirmed"
         db.commit()
 
@@ -1135,6 +1138,9 @@ def revert_class_import(
 
     ci.status = "reverted"
     ci.reverted_at = datetime.utcnow()
+    pv = db.get(WsPaperVersion, ci.paper_version_id)
+    if pv is not None:
+        pv.stats_stale = 1
     db.query(WsPaperStudentResponse).filter(
         WsPaperStudentResponse.class_import_id == ci.id
     ).delete(synchronize_session=False)

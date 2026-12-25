@@ -1,0 +1,344 @@
+'use client'
+
+/**
+ * 个人逐题失分明细侧栏插槽（D6 / #22 交付给 E1 / #24 复用）。
+ *
+ * - 根节点声明 data-slot="student-item-detail-slot"，供班级矩阵与后续 E1/学生档案复用；
+ * - 仅呈现经核实的客观得分、满分、失分、页码、已确认考点、本人作答、参考答案与排除原因；
+ * - 严禁根据失分直接推断学生错因；
+ * - 对无 identity_id 的暂缓行（held）提供客观核对提示，不静默报错。
+ */
+
+import { useEffect, useState, type ReactNode } from 'react'
+import { AlertCircle, ArrowUpRight, Loader2 } from 'lucide-react'
+
+import { apiErrorMessage } from '@/components/link/error-text'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet'
+import {
+  fetchStudentPaperDetail,
+  formatScoreNum,
+  formatScoreRate,
+  type ItemDetailCategory,
+  type StudentPaperDetailResponse,
+} from '@/lib/item-stats-api'
+
+export interface StudentItemDetailSlotProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  paperVersionId: number | null
+  identityId: number | null
+  studentNameHint?: string | null
+  classLabelHint?: string | null
+  heldNotes?: string[]
+  academicYearId?: number | null
+  teachingClassId?: number | null
+  /** 通知宿主跳回/高亮讲评表与矩阵中的对应题目。 */
+  onJumpToUnit?: (unitId: string) => void
+  /** 预留给 E1 (#24) / E2 (#25) 注入「加入订正」等扩展动作插槽。 */
+  renderFooterActions?: (detail: StudentPaperDetailResponse) => ReactNode
+}
+
+const CATEGORY_TABS: Array<{ key: 'all' | ItemDetailCategory; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'zero', label: '零分' },
+  { key: 'partial', label: '部分得分' },
+  { key: 'group_loss', label: '整组失分' },
+  { key: 'full', label: '满分' },
+  { key: 'indeterminable', label: '不可判断' },
+]
+
+const CATEGORY_BADGE: Record<
+  ItemDetailCategory,
+  { label: string; className: string }
+> = {
+  zero: { label: '零分', className: 'border-rose-200 bg-rose-50 text-rose-700' },
+  partial: { label: '部分得分', className: 'border-amber-200 bg-amber-50 text-amber-700' },
+  group_loss: { label: '整组失分', className: 'border-orange-200 bg-orange-50 text-orange-700' },
+  full: { label: '满分', className: 'border-emerald-200 bg-emerald-50 text-emerald-700' },
+  indeterminable: { label: '不可判断', className: 'border-slate-200 bg-slate-50 text-slate-600' },
+}
+
+export function StudentItemDetailDrawer({
+  open,
+  onOpenChange,
+  paperVersionId,
+  identityId,
+  studentNameHint,
+  classLabelHint,
+  heldNotes,
+  academicYearId,
+  teachingClassId,
+  onJumpToUnit,
+  renderFooterActions,
+}: StudentItemDetailSlotProps) {
+  const [detail, setDetail] = useState<StudentPaperDetailResponse | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ItemDetailCategory>('all')
+
+  useEffect(() => {
+    if (!open) return
+    setCategoryFilter('all')
+    if (paperVersionId == null || identityId == null) {
+      setDetail(null)
+      setError(null)
+      setLoading(false)
+      return
+    }
+    let active = true
+    setLoading(true)
+    setError(null)
+    fetchStudentPaperDetail({
+      paperVersionId,
+      identityId,
+      academicYearId,
+      teachingClassId,
+    })
+      .then((res) => {
+        if (active) setDetail(res)
+      })
+      .catch((err) => {
+        if (active) {
+          setDetail(null)
+          setError(apiErrorMessage(err))
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [open, paperVersionId, identityId, academicYearId, teachingClassId])
+
+  const visibleItems = (detail?.items ?? []).filter((item) => {
+    if (categoryFilter === 'all') return true
+    return item.category === categoryFilter
+  })
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent
+        side="right"
+        className="flex w-full flex-col overflow-hidden p-0 sm:max-w-xl"
+        data-slot="student-item-detail-slot"
+      >
+        <SheetHeader className="border-b border-slate-200 px-6 py-4 pr-12 text-left">
+          <SheetTitle className="text-base font-semibold text-slate-900">
+            {detail?.student.student_name ?? studentNameHint ?? '学生逐题明细'}
+            {detail?.student.class_label ?? classLabelHint ? (
+              <span className="ml-2 text-xs font-normal text-slate-500">
+                {detail?.student.class_label ?? classLabelHint}
+              </span>
+            ) : null}
+          </SheetTitle>
+          <SheetDescription className="text-xs text-slate-500">
+            {detail
+              ? `${detail.paper_version.exam_name} · ${detail.paper_version.paper_variant} v${String(detail.paper_version.version_no)} · r${String(detail.paper_version.revision_counter)}`
+              : '仅呈现经核实的客观得分与作答事实，不根据失分推断错因。'}
+          </SheetDescription>
+        </SheetHeader>
+
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
+          {identityId == null ? (
+            <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              <div className="font-medium">该行尚未匹配名册身份（暂缓核对）</div>
+              <p className="mt-1 text-amber-700">
+                为防止同名/错人误归属，暂缓行不生成跨页个人清单，也不计入正式得分率分母。
+              </p>
+              {heldNotes && heldNotes.length > 0 ? (
+                <ul className="mt-2 list-inside list-disc space-y-0.5 text-amber-700">
+                  {heldNotes.map((n, idx) => (
+                    <li key={idx}>{n}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : loading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              正在加载个人逐题明细…
+            </div>
+          ) : error ? (
+            <div className="flex items-start gap-2 rounded-md border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          ) : detail ? (
+            <>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="rounded-md border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">有效实得 / 满分</div>
+                  <div className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
+                    {formatScoreNum(detail.summary.valid_score_sum)} / {formatScoreNum(detail.summary.effective_max_sum)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">个人得分率</div>
+                  <div className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
+                    {formatScoreRate(detail.summary.score_rate)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">失分题数</div>
+                  <div className="mt-0.5 text-sm font-semibold tabular-nums text-rose-600">
+                    {String(detail.summary.lost_unit_count)} 题
+                  </div>
+                </div>
+                <div className="rounded-md border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="text-[11px] text-slate-500">累计失分</div>
+                  <div className="mt-0.5 text-sm font-semibold tabular-nums text-rose-600">
+                    {formatScoreNum(detail.summary.loss_sum)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-md border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-600">
+                {detail.disclaimer}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {CATEGORY_TABS.map((tab) => {
+                  const count =
+                    tab.key === 'all'
+                      ? detail.items.length
+                      : detail.items.filter((x) => x.category === tab.key).length
+                  const active = categoryFilter === tab.key
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setCategoryFilter(tab.key)}
+                      className={`rounded-full border px-2.5 py-1 text-xs transition ${
+                        active
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {tab.label} ({String(count)})
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="space-y-2.5">
+                {visibleItems.length === 0 ? (
+                  <div className="rounded-md border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500">
+                    当前筛选分类下暂无题目。
+                  </div>
+                ) : (
+                  visibleItems.map((it) => {
+                    const badge = CATEGORY_BADGE[it.category]
+                    return (
+                      <div
+                        key={it.unit_id}
+                        className="rounded-md border border-slate-200 bg-white p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-slate-900">{it.label}</span>
+                              {it.unit_kind === 'group_whole' ? (
+                                <Badge variant="secondary" className="text-[10px]">
+                                  整组
+                                </Badge>
+                              ) : null}
+                              {it.scoring_mode !== 'regular' ? (
+                                <Badge variant="outline" className="text-[10px]">
+                                  {it.scoring_mode_label}
+                                </Badge>
+                              ) : null}
+                              <span
+                                className={`inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}
+                              >
+                                {badge.label}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                              {it.page_label || it.paper_path ? (
+                                <span>卷面：{it.paper_path ?? it.page_label}</span>
+                              ) : null}
+                              {it.primary_kp ? <span>考点：{it.primary_kp}</span> : null}
+                              {it.class_score_rate != null ? (
+                                <span>班级得分率：{formatScoreRate(it.class_score_rate)}</span>
+                              ) : null}
+                            </div>
+                          </div>
+                          <div className="text-right tabular-nums">
+                            <div className="font-semibold text-slate-900">
+                              {it.status === 'valid' ? formatScoreNum(it.score) : it.status_label}
+                              <span className="text-slate-400">
+                                {' '}
+                                / {it.max_points != null ? formatScoreNum(it.max_points) : '未知'}
+                              </span>
+                            </div>
+                            {it.is_lost && it.loss != null ? (
+                              <div className="text-[11px] text-rose-600">
+                                失 {formatScoreNum(it.loss)} 分
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {(it.raw_answer || it.reference_answer) ? (
+                          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 rounded bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-700">
+                            <span>本人作答：{it.raw_answer ?? '—'}</span>
+                            <span>参考答案：{it.reference_answer ?? '—'}</span>
+                          </div>
+                        ) : null}
+
+                        {it.status_reason || it.rate_reason ? (
+                          <div className="mt-1.5 text-[11px] text-slate-500">
+                            {it.status_reason ?? it.rate_reason}
+                          </div>
+                        ) : null}
+
+                        {it.max_points_evidence || it.max_points_source_label ? (
+                          <div className="mt-1 text-[11px] text-slate-400">
+                            分值依据：{it.max_points_source_label ?? '未知'}
+                            {it.max_points_evidence ? ` · ${it.max_points_evidence}` : ''}
+                          </div>
+                        ) : null}
+
+                        {onJumpToUnit ? (
+                          <div className="mt-2 flex justify-end">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-2 text-[11px] text-slate-600"
+                              onClick={() => {
+                                onJumpToUnit(it.unit_id)
+                                onOpenChange(false)
+                              }}
+                            >
+                              跳回该题
+                              <ArrowUpRight className="ml-0.5 h-3 w-3" />
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </>
+          ) : null}
+        </div>
+
+        {detail && renderFooterActions ? (
+          <div className="border-t border-slate-200 bg-slate-50 px-6 py-3">
+            {renderFooterActions(detail)}
+          </div>
+        ) : null}
+      </SheetContent>
+    </Sheet>
+  )
+}

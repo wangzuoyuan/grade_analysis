@@ -1507,3 +1507,32 @@ class WsPaperRevisionLog(Base):
     __table_args__ = (
         Index("idx_paper_revision_version", "paper_version_id"),
     )
+
+
+class WsPaperStatsCache(Base):
+    """本地小题得分率统计缓存（D6 / #22，迁移 0030）。
+
+    - 按 (paper_version_id, scope_key) 持久化本地计算结果，严禁跨卷混用；
+    - 通过 revision_counter 与 data_fingerprint（含名册/导入/得分/计分项/题组/豁免）
+      双重校验失效；D3 修订/撤销或 D2 导入/撤销将 stats_stale 置 1 后自动清旧重算；
+    - 统计逻辑纯本地计算，不调用任何 AI 模型。
+    """
+    __tablename__ = "ws_paper_stats_cache"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    scope_key = Column(String(128), nullable=False)
+    revision_counter = Column(Integer, nullable=False)
+    data_fingerprint = Column(String(64), nullable=False)
+    payload_json = Column(JSON, nullable=False)
+    computed_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "paper_version_id",
+            "scope_key",
+            name="uq_paper_stats_cache_scope",
+        ),
+        Index("idx_paper_stats_cache_version", "paper_version_id"),
+    )

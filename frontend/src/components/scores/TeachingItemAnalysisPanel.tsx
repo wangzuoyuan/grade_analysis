@@ -29,6 +29,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { PaperItemReviewPanel } from '@/components/scores/PaperItemReviewPanel'
+import { ItemStatsWorkspace } from '@/components/scores/ItemStatsWorkspace'
 
 const ROLE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'item_score', label: '计分项（得分）' },
@@ -858,6 +859,15 @@ export function TeachingItemAnalysisPanel({
           ) : null}
         </CardContent>
       </Card>
+
+      {/* D6 (#22) 本地小题得分率计算、讲评表与学生 × 题目矩阵 */}
+      {overview?.selected_paper_version ? (
+        <ItemStatsWorkspace
+          paperVersionId={overview.selected_paper_version.id}
+          academicYearId={academicYearId}
+          refreshNonce={nonce}
+        />
+      ) : null}
     </div>
   )
 }
