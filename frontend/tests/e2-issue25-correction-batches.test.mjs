@@ -560,3 +560,252 @@ test('PR #51 r2 P1: matching preview enables confirm and submits exact current t
   assert.deepEqual(cancelled, [])
   h.unmount()
 })
+
+test('PR #51 r3 P2: checking includeZeroLoss then switching to full_paper or selected_units still confirms', async () => {
+  for (const targetMode of ['full_paper', 'selected_units']) {
+    const previewReqs = []
+    const confirmed = []
+    const h = createDialogHarness({
+      homeworkCorrectionPapers: async () => ({ papers: [] }),
+      homeworkCorrectionPreview: async (req) => {
+        previewReqs.push(req)
+        return makePreviewPayload({
+          token: `tok-${targetMode}`,
+          teaching_class_id: req.teaching_class_id,
+          assigned_date: req.assigned_date,
+          initial_status: req.initial_status,
+          correction_mode: req.correction_mode,
+          include_zero_loss: req.include_zero_loss,
+        })
+      },
+      homeworkCorrectionCancelPreview: async () => ({ success: true }),
+      homeworkCorrectionConfirm: async (tok) => {
+        confirmed.push(tok)
+        return { assignment_id: 200, snapshot_version: 1, expected_count: 1, total_item_count: 1 }
+      },
+    })
+
+    h.render(makeBaseProps())
+    h.rerender()
+
+    // 在 personal_loss 下勾选「包含无失分题学生」
+    const checkbox = findNode(h.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')
+    assert.ok(checkbox, 'includeZeroLoss checkbox should exist in personal_loss mode')
+    checkbox.props.onChange({ target: { checked: true } })
+    h.rerender()
+
+    // 切换为目标模式
+    const modeBtn = findNode(h.getTree(), (n) => n.props?.['data-testid'] === `corr-mode-${targetMode}`)
+    assert.ok(modeBtn)
+    modeBtn.props.onClick()
+    h.rerender()
+
+    // selected_units 下选择第1题
+    if (targetMode === 'selected_units') {
+      const unitBtn = findNode(
+        h.getTree(),
+        (n) =>
+          n.type === 'button' &&
+          typeof n.props?.onClick === 'function' &&
+          Array.isArray(n.props?.children) &&
+          n.props.children.some((c) => typeof c === 'string' && c.includes('第1题')),
+      )
+      assert.ok(unitBtn, 'unit q1 button should exist in selected_units mode')
+      unitBtn.props.onClick()
+      h.rerender()
+    }
+
+    const prevBtn = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn')
+    await prevBtn.props.onClick()
+    await h.flushMicrotasks()
+
+    assert.equal(previewReqs.length, 1)
+    assert.equal(
+      previewReqs[0].include_zero_loss,
+      false,
+      `${targetMode} request must send effective include_zero_loss=false`,
+    )
+
+    const confirmBtn = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn')
+    assert.ok(confirmBtn, `${targetMode} preview must render confirm button even after toggling includeZeroLoss`)
+    assert.equal(confirmBtn.props.disabled, false)
+
+    await confirmBtn.props.onClick()
+    await h.flushMicrotasks()
+    assert.deepEqual(confirmed, [`tok-${targetMode}`])
+    h.unmount()
+  }
+})
+
+test('PR #51 r3 P2: late confirm success from closed session never overwrites new dialog or cancels submitted token', async () => {
+  const deferredConfirm1 = createDeferred()
+  const cancelled = []
+  const confirmed = []
+  const createdIds = []
+
+  const h = createDialogHarness({
+    homeworkCorrectionPapers: async () => ({ papers: [] }),
+    homeworkCorrectionPreview: async (req) =>
+      makePreviewPayload({
+        token: req.teaching_class_id === 1 ? 'tok-s1-cls1' : 'tok-s2-cls2',
+        teaching_class_id: req.teaching_class_id,
+        assigned_date: req.assigned_date,
+        initial_status: req.initial_status,
+      }),
+    homeworkCorrectionCancelPreview: async (tok) => {
+      cancelled.push(tok)
+      return { success: true }
+    },
+    homeworkCorrectionConfirm: (tok) => {
+      confirmed.push(tok)
+      if (tok === 'tok-s1-cls1') return deferredConfirm1.promise
+      return Promise.resolve({ assignment_id: 202, snapshot_version: 1, expected_count: 1, total_item_count: 1 })
+    },
+  })
+
+  const propsCls1 = makeBaseProps({
+    open: true,
+    defaultTeachingClassId: 1,
+    onCreated: (res) => createdIds.push(res.assignment_id),
+  })
+  const propsClosed = makeBaseProps({ open: false, defaultTeachingClassId: 1 })
+  const propsCls2 = makeBaseProps({ open: true, defaultTeachingClassId: 2 })
+
+  h.render(propsCls1)
+  h.rerender(propsCls1)
+
+  // 会话 1：班级 1 预览并点击确认（保持确认请求在途）
+  await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn').props.onClick()
+  await h.flushMicrotasks()
+  const confirm1Promise = findNode(
+    h.getTree(),
+    (n) => n.props?.['data-testid'] === 'correction-confirm-btn',
+  ).props.onClick()
+  h.rerender(propsCls1)
+
+  // 关闭弹窗并以班级 2 重开（会话 2）
+  h.getTree().props.onOpenChange(false)
+  h.rerender(propsClosed)
+  h.rerender(propsCls2)
+  h.rerender(propsCls2) // flush React useEffect state updates (selectedClassId -> 2)
+  assert.deepEqual(cancelled, [], 'already-submitted confirm token must not be cancelled on close')
+
+  // 会话 2：班级 2 预览通过
+  await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn').props.onClick()
+  await h.flushMicrotasks()
+  assert.ok(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn'))
+
+  // 放行会话 1 的迟到确认成功结果
+  deferredConfirm1.resolve({
+    assignment_id: 101,
+    snapshot_version: 1,
+    expected_count: 1,
+    total_item_count: 1,
+  })
+  await confirm1Promise
+  await h.flushMicrotasks()
+
+  assert.deepEqual(createdIds, [101], 'onCreated should still notify parent refresh')
+  assert.equal(
+    findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-assign-success'),
+    null,
+    'stale confirm success must not replace new dialog with old success banner',
+  )
+  assert.ok(
+    findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn'),
+    'new dialog preview and confirm button must remain intact',
+  )
+  assert.equal(
+    findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn').props.disabled,
+    false,
+  )
+  h.unmount()
+})
+
+test('PR #51 r3 P2: late confirm 409 from closed session never clears new dialog preview, error, or busy state', async () => {
+  const deferredConfirm1 = createDeferred()
+  const deferredConfirm2 = createDeferred()
+  const cancelled = []
+
+  const h = createDialogHarness({
+    homeworkCorrectionPapers: async () => ({ papers: [] }),
+    homeworkCorrectionPreview: async (req) =>
+      makePreviewPayload({
+        token: req.teaching_class_id === 1 ? 'tok-409-s1' : 'tok-409-s2',
+        teaching_class_id: req.teaching_class_id,
+        assigned_date: req.assigned_date,
+        initial_status: req.initial_status,
+      }),
+    homeworkCorrectionCancelPreview: async (tok) => {
+      cancelled.push(tok)
+      return { success: true }
+    },
+    homeworkCorrectionConfirm: (tok) => {
+      if (tok === 'tok-409-s1') return deferredConfirm1.promise
+      return deferredConfirm2.promise
+    },
+  })
+
+  const propsCls1 = makeBaseProps({ open: true, defaultTeachingClassId: 1 })
+  const propsClosed = makeBaseProps({ open: false, defaultTeachingClassId: 1 })
+  const propsCls2 = makeBaseProps({ open: true, defaultTeachingClassId: 2 })
+
+  h.render(propsCls1)
+  h.rerender(propsCls1)
+
+  // 会话 1：预览并点击确认
+  await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn').props.onClick()
+  await h.flushMicrotasks()
+  const confirm1Promise = findNode(
+    h.getTree(),
+    (n) => n.props?.['data-testid'] === 'correction-confirm-btn',
+  ).props.onClick()
+
+  // 关闭并用班级 2 重开
+  h.rerender(propsClosed)
+  h.rerender(propsCls2)
+  h.rerender(propsCls2) // flush React useEffect state updates (selectedClassId -> 2)
+  assert.deepEqual(cancelled, [])
+
+  // 会话 2：预览并开始确认（保持忙碌态）
+  await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn').props.onClick()
+  await h.flushMicrotasks()
+  const confirm2Promise = findNode(
+    h.getTree(),
+    (n) => n.props?.['data-testid'] === 'correction-confirm-btn',
+  ).props.onClick()
+  h.rerender(propsCls2)
+  assert.equal(
+    findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn').props.disabled,
+    true,
+    'session 2 confirm button should be disabled while session 2 is confirming',
+  )
+
+  // 放行会话 1 的迟到 409 错误（用带 status=409 的错误对象）
+  const err409 = Object.assign(new Error('stale conflict'), { status: 409 })
+  deferredConfirm1.reject(err409)
+  await confirm1Promise
+  await h.flushMicrotasks()
+
+  // 会话 2 的预览、忙碌态和无旧错误均须保持完好
+  const btn2 = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn')
+  assert.ok(btn2, 'stale 409 must not clear session 2 preview')
+  assert.equal(btn2.props.disabled, true, 'stale 409 finally must not clear session 2 busy state')
+  const staleErrNode = findNode(
+    h.getTree(),
+    (n) => typeof n.props?.children === 'string' && n.props.children.includes('请重新预览后再确认'),
+  )
+  assert.equal(staleErrNode, null, 'stale 409 must not inject error into session 2')
+
+  // 结束会话 2 确认
+  deferredConfirm2.resolve({
+    assignment_id: 203,
+    snapshot_version: 1,
+    expected_count: 1,
+    total_item_count: 1,
+  })
+  await confirm2Promise
+  await h.flushMicrotasks()
+  assert.ok(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-assign-success'))
+  h.unmount()
+})

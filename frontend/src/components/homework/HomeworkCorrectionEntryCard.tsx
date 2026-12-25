@@ -89,11 +89,15 @@ export function HomeworkCorrectionEntryCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const paperReqSeqRef = useRef(0)
+  const paperConfirmSeqRef = useRef(0)
+  const submittedPaperTokensRef = useRef<Set<string>>(new Set())
   const manualReqSeqRef = useRef(0)
   const activePaperPreviewRef = useRef<{
     preview: HomeworkCorrectionPreviewResponse
     formKey: string
   } | null>(null)
+
+  const effectiveIncludeZeroLoss = corrMode === 'personal_loss' ? includeZeroLoss : false
 
   const currentPaperFormKey = JSON.stringify({
     mode,
@@ -103,7 +107,7 @@ export function HomeworkCorrectionEntryCard({
     paperVersionId: selectedPaperId,
     corrMode,
     unitIds: corrMode === 'selected_units' ? [...new Set(selectedUnitIds)].sort() : [],
-    includeZeroLoss: corrMode === 'personal_loss' ? includeZeroLoss : false,
+    includeZeroLoss: effectiveIncludeZeroLoss,
     content: content.trim(),
     assignedDate,
     dueDate,
@@ -118,7 +122,7 @@ export function HomeworkCorrectionEntryCard({
     activePaperPreviewRef.current = null
     setPaperPreviewState(null)
     setBusy(false)
-    if (active) {
+    if (active && !submittedPaperTokensRef.current.has(active.preview.token)) {
       void homeworkCorrectionCancelPreview(active.preview.token).catch(() => undefined)
     }
   }
@@ -131,6 +135,7 @@ export function HomeworkCorrectionEntryCard({
 
   useEffect(() => {
     setError(null)
+    paperConfirmSeqRef.current += 1
     invalidatePaperPreview()
     invalidateManualPreview()
     setPaperResult(null)
@@ -140,10 +145,11 @@ export function HomeworkCorrectionEntryCard({
   useEffect(() => {
     return () => {
       paperReqSeqRef.current += 1
+      paperConfirmSeqRef.current += 1
       manualReqSeqRef.current += 1
       const active = activePaperPreviewRef.current
       activePaperPreviewRef.current = null
-      if (active) {
+      if (active && !submittedPaperTokensRef.current.has(active.preview.token)) {
         void homeworkCorrectionCancelPreview(active.preview.token).catch(() => undefined)
       }
     }
@@ -194,7 +200,8 @@ export function HomeworkCorrectionEntryCard({
       paperPreviewState.preview.assigned_date === assignedDate &&
       (paperPreviewState.preview.due_date ?? '') === dueDate &&
       paperPreviewState.preview.initial_status === initialStatus &&
-      paperPreviewState.preview.correction_mode === corrMode,
+      paperPreviewState.preview.correction_mode === corrMode &&
+      Boolean(paperPreviewState.preview.include_zero_loss) === effectiveIncludeZeroLoss,
   )
   const paperPreview = isPaperPreviewMatched && paperPreviewState ? paperPreviewState.preview : null
 
@@ -229,7 +236,7 @@ export function HomeworkCorrectionEntryCard({
         paper_version_id: activePaper.id,
         correction_mode: corrMode,
         ...(corrMode === 'selected_units' ? { unit_ids: selectedUnitIds } : {}),
-        include_zero_loss: includeZeroLoss,
+        include_zero_loss: effectiveIncludeZeroLoss,
         content: content.trim() || `${activePaper.exam_name} 订正`,
         assigned_date: assignedDate,
         ...(dueDate ? { due_date: dueDate } : {}),
@@ -273,15 +280,19 @@ export function HomeworkCorrectionEntryCard({
       return
     }
     const tok = paperPreview.token
+    const reqConfirmSeq = ++paperConfirmSeqRef.current
+    submittedPaperTokensRef.current.add(tok)
     setBusy(true)
     setError(null)
     try {
       const res = await homeworkCorrectionConfirm(tok)
+      onConfirmed()
+      if (paperConfirmSeqRef.current !== reqConfirmSeq) return
       activePaperPreviewRef.current = null
       setPaperPreviewState(null)
       setPaperResult(res)
-      onConfirmed()
     } catch (err) {
+      if (paperConfirmSeqRef.current !== reqConfirmSeq) return
       if (err instanceof ApiV1Error && err.status === 409) {
         activePaperPreviewRef.current = null
         setPaperPreviewState(null)
@@ -292,7 +303,9 @@ export function HomeworkCorrectionEntryCard({
           : apiErrorMessage(err),
       )
     } finally {
-      setBusy(false)
+      if (paperConfirmSeqRef.current === reqConfirmSeq) {
+        setBusy(false)
+      }
     }
   }
 

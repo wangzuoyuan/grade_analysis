@@ -165,9 +165,14 @@ export function CorrectionAssignDialog({
   const confirmingRef = useRef(false)
   const sessionSeqRef = useRef(0)
   const previewReqSeqRef = useRef(0)
+  const confirmReqSeqRef = useRef(0)
+  const submittedTokensRef = useRef<Set<string>>(new Set())
   const activePreviewRef = useRef<BoundCorrectionPreview | null>(null)
   const openRef = useRef(open)
   openRef.current = open
+
+  // 单一来源：仅个人失分题模式生效，防止勾选后切至全卷/指定题目时请求与校验不一致
+  const effectiveIncludeZeroLoss = correctionMode === 'personal_loss' ? includeZeroLoss : false
 
   const currentFormKey = buildCorrectionPreviewFormKey({
     paperVersionId,
@@ -177,7 +182,7 @@ export function CorrectionAssignDialog({
     correctionMode,
     selectedUnitIds,
     presetIdentityIds,
-    includeZeroLoss,
+    includeZeroLoss: effectiveIncludeZeroLoss,
     content,
     examName,
     assignedDate,
@@ -208,7 +213,7 @@ export function CorrectionAssignDialog({
     const active = activePreviewRef.current
     activePreviewRef.current = null
     setPreviewState(null)
-    if (active) {
+    if (active && !submittedTokensRef.current.has(active.preview.token)) {
       void cancelActivePreview(active.preview.token)
     }
   }
@@ -248,7 +253,10 @@ export function CorrectionAssignDialog({
 
   useEffect(() => {
     sessionSeqRef.current += 1
+    confirmReqSeqRef.current += 1
     invalidatePreview()
+    setConfirming(false)
+    confirmingRef.current = false
     if (!open) return
     const initClass =
       defaultTeachingClassId ??
@@ -263,16 +271,16 @@ export function CorrectionAssignDialog({
     setInitialStatus('missing')
     setError(null)
     setResult(null)
-    confirmingRef.current = false
   }, [open, defaultTeachingClassId, availableClasses, defaultMode, defaultUnitIds, examName])
 
   useEffect(() => {
     return () => {
       sessionSeqRef.current += 1
       previewReqSeqRef.current += 1
+      confirmReqSeqRef.current += 1
       const active = activePreviewRef.current
       activePreviewRef.current = null
-      if (active) {
+      if (active && !submittedTokensRef.current.has(active.preview.token)) {
         void cancelActivePreview(active.preview.token)
       }
     }
@@ -281,7 +289,10 @@ export function CorrectionAssignDialog({
   function handleOpenChange(nextOpen: boolean) {
     if (!nextOpen) {
       sessionSeqRef.current += 1
+      confirmReqSeqRef.current += 1
       invalidatePreview()
+      setConfirming(false)
+      confirmingRef.current = false
     }
     onOpenChange(nextOpen)
   }
@@ -304,8 +315,7 @@ export function CorrectionAssignDialog({
       (previewState.preview.due_date ?? '') === dueDate &&
       previewState.preview.initial_status === initialStatus &&
       previewState.preview.correction_mode === correctionMode &&
-      Boolean(previewState.preview.include_zero_loss) ===
-        (correctionMode === 'personal_loss' ? includeZeroLoss : false),
+      Boolean(previewState.preview.include_zero_loss) === effectiveIncludeZeroLoss,
   )
   const preview = isPreviewMatched && previewState ? previewState.preview : null
 
@@ -341,7 +351,7 @@ export function CorrectionAssignDialog({
         ...(presetIdentityIds && presetIdentityIds.length > 0
           ? { identity_ids: presetIdentityIds }
           : {}),
-        include_zero_loss: includeZeroLoss,
+        include_zero_loss: effectiveIncludeZeroLoss,
         content: content.trim() || `${examName} 订正`,
         assigned_date: assignedDate,
         ...(dueDate ? { due_date: dueDate } : {}),
@@ -407,16 +417,29 @@ export function CorrectionAssignDialog({
       return
     }
     const tokenToConfirm = preview.token
+    const reqConfirmSeq = ++confirmReqSeqRef.current
+    const reqSessionSeq = sessionSeqRef.current
+    const isSameConfirmSession = () =>
+      openRef.current &&
+      sessionSeqRef.current === reqSessionSeq &&
+      confirmReqSeqRef.current === reqConfirmSeq
+    submittedTokensRef.current.add(tokenToConfirm)
     confirmingRef.current = true
     setConfirming(true)
     setError(null)
     try {
       const res = await homeworkCorrectionConfirm(tokenToConfirm)
+      onCreated?.(res)
+      if (!isSameConfirmSession()) {
+        return
+      }
       activePreviewRef.current = null
       setPreviewState(null)
       setResult(res)
-      onCreated?.(res)
     } catch (err) {
+      if (!isSameConfirmSession()) {
+        return
+      }
       if (err instanceof ApiV1Error && err.status === 409) {
         activePreviewRef.current = null
         setPreviewState(null)
@@ -425,8 +448,13 @@ export function CorrectionAssignDialog({
         setError(apiErrorMessage(err))
       }
     } finally {
-      setConfirming(false)
-      confirmingRef.current = false
+      if (
+        sessionSeqRef.current === reqSessionSeq &&
+        confirmReqSeqRef.current === reqConfirmSeq
+      ) {
+        setConfirming(false)
+        confirmingRef.current = false
+      }
     }
   }
 
