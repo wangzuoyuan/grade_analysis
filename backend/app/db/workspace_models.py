@@ -1536,3 +1536,133 @@ class WsPaperStatsCache(Base):
         ),
         Index("idx_paper_stats_cache_version", "paper_version_id"),
     )
+
+
+# ─────────────────────────────────────────────────────────────
+# 跨考试知识点追踪与标准目录（D7 / #23，迁移 0031）
+# ─────────────────────────────────────────────────────────────
+
+class WsKnowledgePoint(Base):
+    """标准知识点目录：稳定编号（kp_code）+ 标准名称 + 学科域与消歧说明。
+
+    支持同义词（WsKnowledgePointAlias）与重名异义（允许同学科下同名但不同
+    kp_code/domain/disambiguation_note 的独立知识点）。合并时源条目标记
+    status='merged' 并记录 merged_into_id，历史修订全量写入 ws_kp_revision_log。
+    """
+    __tablename__ = "ws_knowledge_point"
+    id = Column(Integer, primary_key=True)
+    subject = Column(String(32), nullable=False)
+    kp_code = Column(String(64), nullable=False)
+    canonical_name = Column(String(128), nullable=False)
+    domain = Column(String(64), nullable=True)
+    disambiguation_note = Column(Text, nullable=True)
+    status = Column(String(16), nullable=False, default="active", server_default="active")
+    merged_into_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="SET NULL"), nullable=True
+    )
+    revision_no = Column(Integer, nullable=False, default=1, server_default="1")
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'merged', 'archived')",
+            name="ck_kp_status",
+        ),
+        UniqueConstraint("subject", "kp_code", name="uq_kp_subject_code"),
+        Index("idx_kp_subject_status", "subject", "status"),
+    )
+
+
+class WsKnowledgePointAlias(Base):
+    """标准知识点别名表：支持同义词归并与模型建议（需人工确认）。"""
+    __tablename__ = "ws_knowledge_point_alias"
+    id = Column(Integer, primary_key=True)
+    kp_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="CASCADE"), nullable=False
+    )
+    subject = Column(String(32), nullable=False)
+    alias_text = Column(String(128), nullable=False)
+    normalized_alias = Column(String(128), nullable=False)
+    source = Column(String(16), nullable=False, default="teacher", server_default="teacher")
+    confirm_state = Column(
+        String(16), nullable=False, default="confirmed", server_default="confirmed"
+    )
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "confirm_state IN ('suggested', 'confirmed')",
+            name="ck_kp_alias_confirm_state",
+        ),
+        UniqueConstraint("kp_id", "normalized_alias", name="uq_kp_alias_per_kp"),
+        Index("idx_kp_alias_lookup", "subject", "normalized_alias"),
+    )
+
+
+class WsPaperItemKpLink(Base):
+    """试卷计分项 ↔ 标准知识点的人工确认关联关系。
+
+    红线（#23）：
+    - 模型只提建议（confirm_state='suggested'），绝不替教师自动确认；
+    - 仅 confirm_state='confirmed' 且 role='primary' 的关联参与跨考试得分汇总；
+    - 每道计分项至多一个已确认主考点（primary），辅助标签（secondary）仅检索不计分。
+    """
+    __tablename__ = "ws_paper_item_kp_link"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    scoring_item_id = Column(
+        Integer, ForeignKey("ws_paper_scoring_item.id", ondelete="CASCADE"), nullable=False
+    )
+    kp_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="CASCADE"), nullable=False
+    )
+    role = Column(String(16), nullable=False)
+    confirm_state = Column(
+        String(16), nullable=False, default="suggested", server_default="suggested"
+    )
+    source = Column(String(24), nullable=False, default="teacher", server_default="teacher")
+    raw_label = Column(String(128), nullable=True)
+    cognitive_action = Column(String(64), nullable=True)
+    difficulty_evidence = Column(Text, nullable=True)
+    confirmed_by = Column(Integer, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('primary', 'secondary')",
+            name="ck_item_kp_role",
+        ),
+        CheckConstraint(
+            "confirm_state IN ('suggested', 'confirmed')",
+            name="ck_item_kp_confirm_state",
+        ),
+        UniqueConstraint("scoring_item_id", "kp_id", "role", name="uq_item_kp_role"),
+        Index("idx_item_kp_paper", "paper_version_id", "role", "confirm_state"),
+        Index("idx_item_kp_kp", "kp_id", "role", "confirm_state"),
+    )
+
+
+class WsKnowledgePointRevisionLog(Base):
+    """知识点目录、别名、合并与题目绑定确认的修订审计日志。"""
+    __tablename__ = "ws_kp_revision_log"
+    id = Column(Integer, primary_key=True)
+    subject = Column(String(32), nullable=False)
+    kp_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="SET NULL"), nullable=True
+    )
+    action = Column(String(32), nullable=False)
+    actor_teacher_id = Column(Integer, nullable=True)
+    detail_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_kp_rev_kp", "kp_id"),
+        Index("idx_kp_rev_subject", "subject", "created_at"),
+    )

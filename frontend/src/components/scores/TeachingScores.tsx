@@ -53,6 +53,7 @@ import {
 import { ExamSelect } from './ExamSelect'
 import { ScoreYearPicker } from './ScoreYearPicker'
 import { TeachingItemAnalysisPanel } from './TeachingItemAnalysisPanel'
+import { KpTrackingWorkspace } from './KpTrackingWorkspace'
 import { TeachingStudentDetails } from './TeachingStudentDetails'
 import { ClassScopePicker } from '@/components/ClassScopePicker'
 import { analysisScopeQuery, formatScore, scoreBasisLabel, sortExamsDesc } from './shared'
@@ -354,6 +355,7 @@ export function TeachingScores() {
   const [examNonce, setExamNonce] = useState(0)
   const [selectedExam, setSelectedExam] = useState<string | null>(null)
   const [showItemAnalysis, setShowItemAnalysis] = useState(false)
+  const [showKpTracking, setShowKpTracking] = useState(searchParams.get('view') === 'kp-tracking')
 
   // 当前考试的单科统计 / 学生明细
   const [stats, setStats] = useState<TeachingStatsResponse | null>(null)
@@ -670,6 +672,17 @@ export function TeachingScores() {
           ? `第 ${String(stats.rank_min)} 名`
           : `第 ${String(stats.rank_min)} ~ ${String(stats.rank_max)} 名`
 
+  if (showKpTracking) {
+    return (
+      <KpTrackingWorkspace
+        academicYearId={filter.academic_year_id ?? null}
+        teachingClassId={typeof filter.teaching_class_id === 'number' ? filter.teaching_class_id : null}
+        subject={scope?.subject ?? null}
+        onBack={() => setShowKpTracking(false)}
+      />
+    )
+  }
+
   if (showItemAnalysis && selectedExam) {
     const teachingClasses = (bands?.classes ?? [])
       .filter((c): c is typeof c & { teaching_class_id: number } => c.teaching_class_id != null)
@@ -716,6 +729,17 @@ export function TeachingScores() {
           >
             <FileQuestion className="h-4 w-4" />
             小题分析
+          </Button>
+          {/* D7（#23）跨考试知识点追踪入口 */}
+          <Button
+            variant="outline"
+            size="sm"
+            data-slot="teaching-kp-tracking-entry"
+            title="跨考试追踪标准知识点、历次矩阵与原卷证据"
+            onClick={() => setShowKpTracking(true)}
+          >
+            <BookOpen className="h-4 w-4" />
+            知识点追踪
           </Button>
           <Button
             variant="outline"
