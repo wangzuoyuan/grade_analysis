@@ -681,3 +681,156 @@ def test_e1_held_row_excluded_from_loss_list_preview(client):
         assert p_held in excl
         assert "暂缓" in excl[p_held]
 
+
+def test_e1_full_paper_preview_preserves_unknown_max_and_deduplicates_groups(client):
+    """PR #48 P2-1：整卷预览收录与得分率计算资格解耦，保留满分未知与未选做选做题，
+    按整组去重且跳过不计分项；同时 personal_loss 仍只返回真实失分题。
+    """
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, cls_id, roster = _seed_year_class(
+            db,
+            tag="fullprev",
+            year_name="2026-2027-e1-fullprev",
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 1),
+            exam_name="合成整卷预览E1",
+            exam_date=date(2026, 12, 8),
+            student_names=["合成甲"],
+        )
+        pid = roster[0][0]
+        pv_id, _ = _add_paper_and_import(
+            db,
+            ay_id=ay_id,
+            ev_id=ev_id,
+            exam_name="合成整卷预览E1",
+            exam_date=date(2026, 12, 8),
+            cls_id=cls_id,
+            items_spec=[
+                {"item_id": "q1", "label": "第1题", "max_points": 3.0},
+                {"item_id": "q2", "label": "第2题", "max_points": 2.0},
+                {"item_id": "q3", "label": "第3题", "max_points": 5.0},
+                {"item_id": "q4", "label": "第4题", "max_points": 4.0},
+                {"item_id": "q5", "label": "第5题", "max_points": 4.0},
+                {"item_id": "q6", "label": "第6题(选做)", "max_points": 4.0, "scoring_mode": "optional"},
+                {"item_id": "q7", "label": "第7题(满分未知)", "max_points": None, "max_points_source": "unknown"},
+                {"item_id": "q17_1", "label": "17(1)", "group_key": "g17", "group_label": "第17题", "max_points": 3.0},
+                {"item_id": "q17_2", "label": "17(2)", "group_key": "g17", "group_label": "第17题", "max_points": None, "max_points_source": "unknown"},
+                {"item_id": "q_excl", "label": "不计分说明题", "max_points": 2.0, "scoring_mode": "excluded"},
+            ],
+            groups_spec=[
+                {"group_key": "g17", "group_label": "第17题", "member_item_ids": ["q17_1", "q17_2"], "max_points": 8.0, "max_points_source": "rubric", "max_points_evidence": "整题8分"},
+            ],
+            responses_spec=[
+                {
+                    "identity_id": pid,
+                    "student_name": "合成甲",
+                    "scores": {
+                        "q1": {"score": 3.0, "status": "scored"},
+                        "q2": {"score": 0.0, "status": "zero"},
+                        "q3": {"score": 2.0, "status": "scored"},
+                        "q4": {"score": None, "status": "absent"},
+                        "q5": {"score": None, "status": "blank"},
+                        "q6": {"score": None, "status": "optional_unselected"},
+                        "q7": {"score": 1.0, "status": "scored"},
+                        "q17_1": {"score": 2.0, "status": "scored"},
+                        "q17_2": {"score": 3.0, "status": "scored"},
+                        "q_excl": {"score": 0.0, "status": "zero"},
+                    },
+                }
+            ],
+        )
+    finally:
+        db.close()
+
+    r_full = client.get(
+        f"{API}/papers/{pv_id}/loss-list-preview",
+        params={"academic_year_id": ay_id, "mode": "full_paper"},
+    )
+    assert r_full.status_code == 200, r_full.text
+    full_body = r_full.json()
+    stu = full_body["students"][0]
+    ids = [x["unit_id"] for x in stu["items"]]
+    assert ids == ["q1", "q2", "q3", "q4", "q5", "q6", "q7", "group:g17"]
+    assert stu["item_count"] == len(ids) == 8
+
+    by_id = {x["unit_id"]: x for x in stu["items"]}
+    assert by_id["q7"]["category"] == "indeterminable"
+    assert by_id["q7"]["is_lost"] is False
+    assert by_id["q7"]["max_points"] is None
+    assert by_id["q7"]["rate_status"] == "unknown_max"
+    assert by_id["q7"]["rate_reason"]
+    assert by_id["group:g17"]["unit_kind"] == "group_whole"
+    assert by_id["group:g17"]["max_points"] == 8.0
+
+    # personal_loss 仍只返回真实失分题（q2, q3, group:g17）
+    r_loss = client.get(
+        f"{API}/papers/{pv_id}/loss-list-preview",
+        params={"academic_year_id": ay_id, "mode": "personal_loss"},
+    )
+    assert r_loss.status_code == 200, r_loss.text
+    loss_ids = [x["unit_id"] for x in r_loss.json()["students"][0]["items"]]
+    assert loss_ids == ["q2", "q3", "group:g17"]
+
+
+def test_e1_selected_units_preview_deduplicates_unit_ids_in_order(client):
+    """PR #48 P2-2：selected_units 重复传入 unit_ids 时按首次出现顺序去重，
+    保证 item_count 与明细长度严格一致、不生成重复订正快照。
+    """
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, cls_id, roster = _seed_year_class(
+            db,
+            tag="dedup",
+            year_name="2026-2027-e1-dedup",
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 1),
+            exam_name="合成去重预览E1",
+            exam_date=date(2026, 12, 9),
+            student_names=["合成甲"],
+        )
+        pid = roster[0][0]
+        pv_id, _ = _add_paper_and_import(
+            db,
+            ay_id=ay_id,
+            ev_id=ev_id,
+            exam_name="合成去重预览E1",
+            exam_date=date(2026, 12, 9),
+            cls_id=cls_id,
+            items_spec=[
+                {"item_id": "q2", "label": "第2题", "max_points": 2.0},
+                {"item_id": "q3", "label": "第3题", "max_points": 5.0},
+            ],
+            responses_spec=[
+                {
+                    "identity_id": pid,
+                    "student_name": "合成甲",
+                    "scores": {
+                        "q2": {"score": 0.0, "status": "zero"},
+                        "q3": {"score": 2.0, "status": "scored"},
+                    },
+                }
+            ],
+        )
+    finally:
+        db.close()
+
+    r1 = client.get(
+        f"{API}/papers/{pv_id}/loss-list-preview",
+        params={"academic_year_id": ay_id, "mode": "selected_units", "unit_ids": "q2,q2"},
+    )
+    assert r1.status_code == 200, r1.text
+    s1 = r1.json()["students"][0]
+    assert [x["unit_id"] for x in s1["items"]] == ["q2"]
+    assert s1["item_count"] == len(s1["items"]) == 1
+
+    r2 = client.get(
+        f"{API}/papers/{pv_id}/loss-list-preview",
+        params={"academic_year_id": ay_id, "mode": "selected_units", "unit_ids": "q3,q2,q3,q2"},
+    )
+    assert r2.status_code == 200, r2.text
+    s2 = r2.json()["students"][0]
+    assert [x["unit_id"] for x in s2["items"]] == ["q3", "q2"]
+    assert s2["item_count"] == len(s2["items"]) == 2
+
+

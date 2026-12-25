@@ -354,6 +354,8 @@ export interface PaperLossListPreviewItem {
   page_label: string | null
   question_type: string | null
   scoring_mode: ItemScoringMode
+  rate_status?: ItemRateStatus
+  rate_reason?: string | null
   category: ItemDetailCategory
   status: ItemCellStatus
   status_label: string

@@ -159,13 +159,12 @@ export function StudentItemDetailDrawer({
                 <span>
                   {detail.paper_version.exam_name} · {detail.paper_version.paper_variant}
                 </span>
-                <Badge
-                  variant="outline"
-                  className="text-[10px] font-normal"
+                <span
+                  className="inline-flex items-center rounded-md border border-slate-200 px-2.5 py-0.5 text-[10px] font-normal text-slate-900"
                   data-testid="student-detail-revision"
                 >
                   v{String(detail.paper_version.version_no)} · r{String(detail.paper_version.revision_counter)}
-                </Badge>
+                </span>
               </>
             ) : (
               '仅呈现经核实的客观得分与作答事实，不根据失分推断错因。'

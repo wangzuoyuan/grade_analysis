@@ -2120,7 +2120,10 @@ def preview_paper_loss_lists(
 
     requested_unit_ids: list[str] = []
     if mode == "selected_units":
-        requested_unit_ids = [uid.strip() for uid in (unit_ids or []) if uid and uid.strip()]
+        # 按首次出现顺序去重，防止重复传入 unit_ids 导致订正快照重复展开
+        requested_unit_ids = list(
+            dict.fromkeys(uid.strip() for uid in (unit_ids or []) if uid and uid.strip())
+        )
         if not requested_unit_ids:
             raise InvalidScopeParam("selected_units 模式必须指定至少一个 unit_ids")
         missing_uids = [uid for uid in requested_unit_ids if uid not in units_by_id]
@@ -2146,11 +2149,24 @@ def preview_paper_loss_lists(
     else:
         candidate_students = all_students
 
+    # 整卷收录与失分/得分率计算资格解耦：保留未知满分、未确认、选做与加分题，
+    # 仅跳过不计分（excluded）项及已被整组单位（group_whole）覆盖的子项以防重计。
+    covered_by_group_whole: set[str] = set()
+    for u in units:
+        if u.get("unit_kind") == "group_whole":
+            for mid in u.get("member_item_ids") or []:
+                covered_by_group_whole.add(str(mid))
+
     full_paper_units = [
-        u for u in units if u.get("counted_in_total") and u.get("rate_status") == RATE_STATUS_READY
+        u
+        for u in units
+        if u.get("scoring_mode") != "excluded"
+        and not (
+            u.get("unit_kind") == "item"
+            and u.get("item_id") is not None
+            and str(u.get("item_id")) in covered_by_group_whole
+        )
     ]
-    if not full_paper_units:
-        full_paper_units = units
 
     def _snapshot_item(u: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -2166,6 +2182,8 @@ def preview_paper_loss_lists(
             "page_label": u.get("page_label"),
             "question_type": u.get("question_type"),
             "scoring_mode": u.get("scoring_mode"),
+            "rate_status": u.get("rate_status"),
+            "rate_reason": u.get("rate_reason"),
             "category": c.get("category", "indeterminable"),
             "status": c.get("status", CELL_UNRECORDED),
             "status_label": c.get("status_label", "未录"),
