@@ -73,8 +73,8 @@ from app.paper_parsing.materials import (
     included_pages,
     load_session,
     remove_material_file,
-    save_session,
     session_page_image_path,
+    update_session_deid_warnings,
     update_session_pages,
 )
 from app.paper_parsing.vision_service import (
@@ -197,9 +197,20 @@ def _collect_session_deid_values(session_data: dict[str, Any]) -> list[tuple[str
     return vals
 
 
-def _compute_deid_warnings(db: Session, academic_year_id: int, session_data: dict[str, Any]):
+def _make_deid_fn(db: Session, academic_year_id: int):
+    """预先从 DB 读取本学年名册词表，返回无 DB 依赖的纯脱敏函数（可在会话锁内安全调用）。"""
     names, long_aliases, short_aliases = _roster_terms(db, academic_year_id)
-    return _deid_warnings(_collect_session_deid_values(session_data), names, long_aliases, short_aliases)
+
+    def _compute(session_data: dict[str, Any]):
+        return _deid_warnings(
+            _collect_session_deid_values(session_data), names, long_aliases, short_aliases
+        )
+
+    return _compute
+
+
+def _compute_deid_warnings(db: Session, academic_year_id: int, session_data: dict[str, Any]):
+    return _make_deid_fn(db, academic_year_id)(session_data)
 
 
 def _clean_catalog(raw_catalog: Optional[List[TopicCatalogItem]]) -> list[dict[str, str]]:
@@ -237,10 +248,14 @@ def _serialize_session(
     )
     inc = included_pages(session_data)
     has_paper_page = any(p.get("material_role") == "paper" for p in inc)
+    ay_id = session_data["academic_year_id"]
     pages_out = [
         {
             **p,
-            "image_url": f"/api/v1/teaching/paper-parse/sessions/{session_data['session_id']}/pages/{p['page_id']}/image",
+            "image_url": (
+                f"/api/v1/teaching/paper-parse/sessions/{session_data['session_id']}"
+                f"/pages/{p['page_id']}/image?academic_year_id={ay_id}"
+            ),
         }
         for p in sorted(session_data.get("pages") or [], key=lambda x: int(x.get("order", 0)))
     ]
@@ -284,12 +299,13 @@ def _serialize_session(
     }
 
 
-def _build_manifest(db: Session, session_data: dict[str, Any], readiness) -> dict[str, Any]:
+def _build_manifest(db: Session, session_id: str, academic_year_id: int, readiness) -> dict[str, Any]:
+    deid_fn = _make_deid_fn(db, academic_year_id)
+    # 在会话锁内重载最新状态并只更新 deid_warnings，绝不覆盖并发完成中的 run/last_valid_result
+    session_data = update_session_deid_warnings(session_id, deid_fn)
     inc = included_pages(session_data)
     has_paper_page = any(p.get("material_role") == "paper" for p in inc)
-    deid_warnings = _compute_deid_warnings(db, session_data["academic_year_id"], session_data)
-    session_data["deid_warnings"] = deid_warnings
-    save_session(session_data["session_id"], session_data)
+    deid_warnings = session_data.get("deid_warnings") or []
     token = compute_confirm_token(
         session_data,
         connection_id=readiness.connection_id,
@@ -524,9 +540,8 @@ async def upload_materials(
             chunks.append(chunk)
         file_items.append((f.filename or "material", b"".join(chunks)))
 
-    updated = add_material_files(session_id, file_items=file_items, material_role=material_role)
-    updated["deid_warnings"] = _compute_deid_warnings(db, ctx.academic_year_id, updated)
-    save_session(session_id, updated)
+    add_material_files(session_id, file_items=file_items, material_role=material_role)
+    updated = update_session_deid_warnings(session_id, _make_deid_fn(db, ctx.academic_year_id))
     return _serialize_session(db, updated)
 
 
@@ -563,15 +578,14 @@ def patch_session_pages(
         if req.pages is not None
         else None
     )
-    updated = update_session_pages(
+    update_session_pages(
         session_id,
         pages_update=pages_payload,
         paper_label=req.paper_label,
         notes=req.notes,
         catalog=catalog_update,
     )
-    updated["deid_warnings"] = _compute_deid_warnings(db, ctx.academic_year_id, updated)
-    save_session(session_id, updated)
+    updated = update_session_deid_warnings(session_id, _make_deid_fn(db, ctx.academic_year_id))
     return _serialize_session(db, updated)
 
 
@@ -585,9 +599,8 @@ def delete_material_file(
 ):
     ctx = _teaching_ctx(db, academic_year_id)
     _load_session_in_scope(db, ctx, session_id)
-    updated = remove_material_file(session_id, file_index)
-    updated["deid_warnings"] = _compute_deid_warnings(db, ctx.academic_year_id, updated)
-    save_session(session_id, updated)
+    remove_material_file(session_id, file_index)
+    updated = update_session_deid_warnings(session_id, _make_deid_fn(db, ctx.academic_year_id))
     return _serialize_session(db, updated)
 
 
@@ -599,9 +612,9 @@ def prepare_parse_manifest(
     db: Session = Depends(get_db),
 ):
     ctx = _teaching_ctx(db, req.academic_year_id)
-    session_data = _load_session_in_scope(db, ctx, session_id)
+    _load_session_in_scope(db, ctx, session_id)
     readiness = get_paper_parse_readiness(db)
-    return _build_manifest(db, session_data, readiness)
+    return _build_manifest(db, session_id, ctx.academic_year_id, readiness)
 
 
 @router.post("/sessions/{session_id}/run")
@@ -612,7 +625,7 @@ def run_inapp_parse(
     db: Session = Depends(get_db),
 ):
     ctx = _teaching_ctx(db, req.academic_year_id)
-    session_data = _load_session_in_scope(db, ctx, session_id)
+    _load_session_in_scope(db, ctx, session_id)
     if not req.confirmed:
         raise InvalidScopeParam("请先查看发送前核对清单并明确勾选确认发送")
 
@@ -630,40 +643,21 @@ def run_inapp_parse(
             details={"purpose": "paper_parse", "connection_id": readiness.connection_id},
         )
 
-    inc = included_pages(session_data)
-    if not inc:
-        raise InvalidScopeParam("尚未包含任何待解析页面")
-    if not any(p.get("material_role") == "paper" for p in inc):
-        raise InvalidScopeParam("至少需包含 1 页「空白试卷」页面")
-
-    deid_warnings = _compute_deid_warnings(db, ctx.academic_year_id, session_data)
-    session_data["deid_warnings"] = deid_warnings
-    if deid_warnings and not req.acknowledge_deid_warnings:
-        raise InvalidScopeParam(
-            "检测到去身份告警字段，请先核查并修正表头/备注，或显式确认已排查后发送",
-            details={"deid_warnings": deid_warnings},
-        )
-
-    expected_token = compute_confirm_token(
-        session_data,
-        connection_id=readiness.connection_id,
-        provider=readiness.provider,
-        base_url=readiness.raw_base_url,
-        model=readiness.model,
-    )
-    if (req.confirm_token or "").strip() != expected_token:
-        raise LinkVersionConflict(
-            "待发送材料、页面标注或目标模型已发生变化，请重新查看发送前核对清单并确认",
-            details={"expected_confirm_token": expected_token},
-        )
-
-    save_session(session_id, session_data)
+    deid_fn = _make_deid_fn(db, ctx.academic_year_id)
     try:
-        updated = start_parse_run(session_id=session_id, readiness=readiness)
+        updated = start_parse_run(
+            session_id=session_id,
+            readiness=readiness,
+            confirm_token=req.confirm_token,
+            compute_deid_warnings=deid_fn,
+            acknowledge_deid_warnings=req.acknowledge_deid_warnings,
+        )
     except VisionParseError as exc:
-        if exc.code == "already_running":
-            raise LinkVersionConflict(exc.message) from exc
-        raise WorkspaceNotConfigured(exc.message) from exc
+        if exc.code in ("already_running", "manifest_changed"):
+            raise LinkVersionConflict(exc.message, details=exc.details) from exc
+        if exc.code in ("no_pages", "no_paper_page", "deid_warnings_unacked"):
+            raise InvalidScopeParam(exc.message, details=exc.details) from exc
+        raise WorkspaceNotConfigured(exc.message, details=exc.details) from exc
     return _serialize_session(db, updated, readiness=readiness)
 
 

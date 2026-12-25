@@ -91,7 +91,24 @@ export function PaperParseWorkspace({
         </p>
       </div>
 
-      {mode === 'external' ? externalPanel : inAppPanel}
+      <div
+        role="tabpanel"
+        data-testid="panel-slot-external"
+        hidden={mode !== 'external'}
+        aria-hidden={mode !== 'external'}
+        className={mode === 'external' ? '' : 'hidden'}
+      >
+        {externalPanel}
+      </div>
+      <div
+        role="tabpanel"
+        data-testid="panel-slot-inapp"
+        hidden={mode !== 'inapp'}
+        aria-hidden={mode !== 'inapp'}
+        className={mode === 'inapp' ? '' : 'hidden'}
+      >
+        {inAppPanel}
+      </div>
     </div>
   )
 }

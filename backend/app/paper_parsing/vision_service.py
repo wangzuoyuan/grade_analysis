@@ -35,6 +35,7 @@ from app.paper_parsing.materials import (
     BLOCK_TYPE_LABELS,
     REGION_LABELS,
     ROLE_LABELS,
+    compute_confirm_token,
     get_session_lock,
     included_pages,
     load_session,
@@ -56,11 +57,19 @@ _OUTER_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.
 
 
 class VisionParseError(RuntimeError):
-    def __init__(self, code: str, message: str, *, retryable: bool = True):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = True,
+        details: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.details: dict[str, Any] = dict(details or {})
 
 
 class _ActiveRun:
@@ -492,6 +501,17 @@ def _build_evidence_summary(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _to_json_safe(value: Any) -> Any:
+    """递归将 Decimal 等非原生 JSON 数值转为 float，避免落盘或序列化报错。"""
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_json_safe(v) for v in value]
+    return value
+
+
 def _validate_model_output(
     task: dict[str, Any], raw_text: str
 ) -> tuple[bool, str, str, list[dict[str, str]], bool, float | None, dict[str, Any] | None]:
@@ -540,7 +560,7 @@ def _validate_model_output(
             float(report.verified_total) if isinstance(report.verified_total, Decimal) else None,
             None,
         )
-    normalized = normalize_result_fields(reorder_items_to_task(payload, task))
+    normalized = _to_json_safe(normalize_result_fields(reorder_items_to_task(payload, task)))
     return (
         True,
         "",
@@ -684,9 +704,15 @@ def start_parse_run(
     *,
     session_id: str,
     readiness: ModelReadiness,
+    confirm_token: str | None = None,
+    compute_deid_warnings: Callable[[dict[str, Any]], list[dict[str, str]]] | None = None,
+    acknowledge_deid_warnings: bool = True,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """构建纯数据快照并启动后台视觉解析线程（无 DB Session 传入线程）。"""
+    """在同一会话锁内重载最新状态、校验运行态/页面/脱敏/确认令牌并原子转入 running。
+
+    后台视觉解析线程只接收纯数据快照，绝不传入 DB Session。
+    """
     if readiness.config is None or not readiness.configured or not readiness.image_verified:
         raise VisionParseError(
             "model_not_ready",
@@ -698,6 +724,41 @@ def start_parse_run(
         data = load_session(session_id)
         if data["run"]["status"] == "running":
             raise VisionParseError("already_running", "当前会话已有正在运行的解析任务", retryable=False)
+
+        inc = included_pages(data)
+        if not inc:
+            raise VisionParseError("no_pages", "尚未包含任何待解析页面", retryable=False)
+        if not any(p.get("material_role") == "paper" for p in inc):
+            raise VisionParseError("no_paper_page", "至少需包含 1 页「空白试卷」页面", retryable=False)
+
+        if compute_deid_warnings is not None:
+            deid_warnings = compute_deid_warnings(data)
+            data["deid_warnings"] = deid_warnings
+            if deid_warnings and not acknowledge_deid_warnings:
+                save_session(session_id, data)
+                raise VisionParseError(
+                    "deid_warnings_unacked",
+                    "检测到去身份告警字段，请先核查并修正表头/备注，或显式确认已排查后发送",
+                    retryable=False,
+                    details={"deid_warnings": deid_warnings},
+                )
+
+        if confirm_token is not None:
+            expected_token = compute_confirm_token(
+                data,
+                connection_id=readiness.connection_id,
+                provider=readiness.provider,
+                base_url=readiness.raw_base_url,
+                model=readiness.model,
+            )
+            if confirm_token.strip() != expected_token:
+                raise VisionParseError(
+                    "manifest_changed",
+                    "待发送材料、页面标注或目标模型已发生变化，请重新查看发送前核对清单并确认",
+                    retryable=False,
+                    details={"expected_confirm_token": expected_token},
+                )
+
         run_id = secrets.token_hex(8)
         target_label = f"{readiness.connection_name or readiness.provider} / {readiness.model}"
         system_prompt = build_vision_system_prompt()
@@ -716,11 +777,11 @@ def start_parse_run(
             "issues": [],
             "summary": "正在调用指定视觉模型识别试卷页面…",
         }
-        save_session(session_id, data)
+        started_snapshot = save_session(session_id, data)
 
-    active_run = _ActiveRun(run_id, threading.Event())
-    with _RUNS_LOCK:
-        _ACTIVE_RUNS[session_id] = active_run
+        active_run = _ActiveRun(run_id, threading.Event())
+        with _RUNS_LOCK:
+            _ACTIVE_RUNS[session_id] = active_run
 
     thread = threading.Thread(
         target=_execute_run_worker,
@@ -739,7 +800,7 @@ def start_parse_run(
         name=f"paper-parse-{session_id[:8]}",
     )
     thread.start()
-    return load_session(session_id)
+    return started_snapshot
 
 
 def cancel_parse_run(session_id: str) -> dict[str, Any]:

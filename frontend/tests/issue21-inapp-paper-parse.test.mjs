@@ -205,7 +205,7 @@ function mountComponent(tsxSrc, { mocks = {}, search = '' } = {}) {
   return { exports: mod.exports, render, getFetchCalls: () => fetchCalls }
 }
 
-test('运行时：PaperParseWorkspace 切换双通道不触发任何 fetch 或自动转发', () => {
+test('运行时：PaperParseWorkspace 切换双通道保持面板挂载且不触发任何 fetch 或自动转发', () => {
   const h = mountComponent(workspaceSrc, { search: '?mode=inapp' })
   const Comp = h.exports.PaperParseWorkspace
   const extNode = { type: 'div', props: { 'data-testid': 'mock-ext' } }
@@ -213,14 +213,113 @@ test('运行时：PaperParseWorkspace 切换双通道不触发任何 fetch 或�
 
   let tree = h.render(Comp, { externalPanel: extNode, inAppPanel: inAppNode })
   tree = h.render(Comp, { externalPanel: extNode, inAppPanel: inAppNode })
-  assert.ok(findTestId(tree, 'mock-inapp'), 'mode=inapp 时应渲染系统内解析面板')
-  assert.equal(findTestId(tree, 'mock-ext'), null)
+  const inAppSlot1 = findTestId(tree, 'panel-slot-inapp')
+  const extSlot1 = findTestId(tree, 'panel-slot-external')
+  assert.ok(inAppSlot1 && extSlot1, '双通道面板均须保持挂载以保留会话状态')
+  assert.equal(inAppSlot1.props.hidden, false, 'mode=inapp 时系统内解析面板可见')
+  assert.equal(extSlot1.props.hidden, true, 'mode=inapp 时外部 AI 面板隐藏')
 
   findTestId(tree, 'tab-mode-external').props.onClick()
   tree = h.render(Comp, { externalPanel: extNode, inAppPanel: inAppNode })
-  assert.ok(findTestId(tree, 'mock-ext'), '点击后应切换至外部 AI 面板')
-  assert.equal(findTestId(tree, 'mock-inapp'), null)
+  assert.equal(findTestId(tree, 'panel-slot-external').props.hidden, false, '点击后外部 AI 面板可见')
+  assert.equal(findTestId(tree, 'panel-slot-inapp').props.hidden, true, '点击后系统内面板隐藏但不卸载')
+  assert.ok(findTestId(tree, 'mock-inapp'), '切回前系统内面板节点仍保留在树中')
   assert.equal(h.getFetchCalls(), 0, '双通道切换不得发起任何网络请求或自动转发')
+})
+
+test('运行时：InAppPaperParsePanel 在创建会话进行中切换作用域时会复位 busy 并丢弃迟到响应', async () => {
+  let resolveCreate
+  const pendingCreate = new Promise(res => {
+    resolveCreate = res
+  })
+  let currentAy = 1
+  const h = mountComponent(panelSrc, {
+    search: '?mode=inapp',
+    mocks: {
+      '@/lib/workspace': {
+        useWorkspace: () => ({ filter: { academic_year_id: currentAy }, scope: { subject: '物理' } }),
+      },
+      '@/lib/api-v1': { listManagedExams: async () => ({ exams: [] }) },
+      '@/lib/item-analysis-api': {
+        fetchItemAnalysisOverview: async () => ({ paper_versions: [] }),
+        fetchPaperReview: async () => { throw new Error('unused') },
+        confirmPaperItems: async () => ({}),
+        confirmPaperGroups: async () => ({}),
+        confirmPaperMax: async () => ({}),
+        confirmWholePaper: async () => ({}),
+        unconfirmPaper: async () => ({}),
+      },
+      '@/lib/paper-channel-api': {
+        buildCandidateReviewDraft: () => null,
+        isTaskAlignedWithPaper: () => false,
+        parseCatalogText: () => [],
+        parseColumnsText: () => ({ columns: [{ source_label: '第1题' }], errors: [] }),
+      },
+      '@/lib/paper-inapp-api': {
+        ...api,
+        fetchInAppModelStatus: async () => ({
+          purpose: 'paper_parse',
+          configured: true,
+          image_verified: true,
+          ready: true,
+          connection_id: 1,
+          connection_name: '测试模型',
+          provider: 'openai',
+          base_url_display: 'https://v.example.invalid/v1',
+          model: 'v1',
+          image_tested_at: '2026-12-25T00:00:00',
+          image_test_detail: 'ok',
+          detail: 'ok',
+        }),
+        createInAppSession: () => pendingCreate,
+      },
+      '@/components/scores/PaperItemReviewPanel': { PaperItemReviewPanel: () => null },
+    },
+  })
+
+  const Comp = h.exports.InAppPaperParsePanel
+  h.render(Comp, {})
+  await new Promise(r => setImmediate(r))
+  let tree = h.render(Comp, {})
+  // 点击创建会话进入 busy=true
+  findTestId(tree, 'create-inapp-session-btn').props.onClick()
+  tree = h.render(Comp, {})
+  assert.equal(findTestId(tree, 'create-inapp-session-btn').props.disabled, true, '创建进行中按钮应禁用')
+
+  // 在途期间切换学年 → 触发作用域重置，busy 必须立即复位为 false
+  currentAy = 2
+  h.render(Comp, {})
+  tree = h.render(Comp, {})
+  assert.equal(findTestId(tree, 'create-inapp-session-btn').props.disabled, false, '切换作用域后 busy 必须立即复位')
+
+  // 旧请求迟到返回必须被丢弃，不污染新作用域
+  resolveCreate({
+    session_id: 'stale12345678901234567890',
+    academic_year_id: 1,
+    subject: '物理',
+    paper_version_id: null,
+    exam_name: '',
+    paper_label: '正卷',
+    notes: null,
+    task: { task_id: 'paper-stale', items: [{ item_id: 'I001', source_label: '第1题', has_answer_column: false }] },
+    catalog: [],
+    deid_warnings: [],
+    files: [],
+    pages: [],
+    included_page_count: 0,
+    has_paper_page: false,
+    total_bytes: 0,
+    limits: { max_file_bytes: 1, max_session_bytes: 1, max_files_per_session: 1, max_pages_per_file: 1, max_total_pages: 1 },
+    confirm_token: 'tok',
+    model_status: null,
+    run: { status: 'idle', run_id: null, started_at: null, finished_at: null, execution_mode: null, target_model: null, error_code: null, error_message: null, retryable: false, issues: [], summary: '' },
+    last_valid_result: null,
+    created_at: '',
+    updated_at: '',
+  })
+  await new Promise(r => setImmediate(r))
+  tree = h.render(Comp, {})
+  assert.equal(findTestId(tree, 'inapp-session-meta'), null, '迟到的旧作用域会话响应必须被丢弃')
 })
 
 test('运行时：InAppPaperParsePanel 在 image_verified=false 时明确拦截并引导至 /settings', async () => {

@@ -295,6 +295,8 @@ export function InAppPaperParsePanel({ onSwitchToExternal }: InAppPaperParsePane
     setLinkedLoading(false)
     setLinkedError(null)
     setLinkedReview(null)
+    setBusy(false)
+    setUploadRoleBusy(null)
     syncSession(null)
     resetManifest()
     setShowReviewPanel(false)

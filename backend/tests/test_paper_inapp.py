@@ -1302,3 +1302,205 @@ def test_provider_truncation_stop_reason_classified(monkeypatch, provider):
     with pytest.raises(vs.VisionParseError) as exc_info:
         vs._invoke_vision_provider(cfg, "sys", [{"type": "text", "text": "hi"}])
     assert exc_info.value.code == "truncated"
+
+
+# ────────────────────── 6. PR #46 审核整改回归用例 ──────────────────────
+
+
+def test_decimal_scores_serialized_without_provider_error(env, monkeypatch):
+    """[P1 回归] 模型返回浮点格式分值（15.0 / 3.5 / 11.5，解析为 Decimal）可正常落盘并成功。"""
+    payload = {
+        "schema_version": "1.0",
+        "task_id": "PLACEHOLDER",
+        "answer_layout": "embedded",
+        "answer_regions": ["文件1 第2页 下半部答案表"],
+        "paper_max": 15.0,
+        "paper_max_ref": "文件1 第1页 卷首共15.0分",
+        "items": [
+            _make_d1_item("I001", "第1题", max_points=3.5, points_ref="文件1 第1页 第1题（3.5分）"),
+            _make_d1_item(
+                "I002", "第21题",
+                question_path="第21题",
+                question_ref="文件1 第2页 上半部第21题",
+                kind="计算",
+                max_points=11.5,
+                points_ref="文件1 第2页 上半部第21题（11.5分）",
+                reference_answer="4.0 m/s",
+                answer_ref="文件1 第2页 下半部答案表第21题",
+                primary_topic="机械能守恒定律",
+            ),
+        ],
+        "groups": [],
+        "unmatched_questions": [],
+        "warnings": [],
+    }
+    res = _run_scenario(env, monkeypatch, payload)
+    assert res["run"]["status"] == "succeeded", res["run"]
+    assert res["last_valid_result"]["payload"]["paper_max"] == 15.0
+    assert [it["max_points"] for it in res["last_valid_result"]["payload"]["items"]] == [3.5, 11.5]
+    assert res["last_valid_result"]["verifiable_total"] is True
+    assert res["last_valid_result"]["verified_total"] == 15.0
+
+
+def test_oversized_pdf_dimensions_bounded_before_render(monkeypatch):
+    """[P1 回归] 超大页面尺寸 PDF 渲染前严格限幅，不被 0.25 下限突破；极端长宽比直接拒绝。"""
+    recorded_scales: list[float] = []
+
+    class _FakeBitmap:
+        def __init__(self, w: int, h: int):
+            self._img = Image.new("RGB", (max(1, w), max(1, h)), (255, 255, 255))
+
+        def to_pil(self):
+            return self._img.copy()
+
+        def close(self):
+            self._img.close()
+
+    class _FakePage:
+        def __init__(self, pw: float, ph: float):
+            self._pw = pw
+            self._ph = ph
+
+        def get_size(self):
+            return (self._pw, self._ph)
+
+        def render(self, *, scale: float):
+            recorded_scales.append(scale)
+            return _FakeBitmap(int(round(self._pw * scale)), int(round(self._ph * scale)))
+
+        def close(self):
+            pass
+
+    class _FakePdfDoc:
+        def __init__(self, pages):
+            self._pages = pages
+
+        def __len__(self):
+            return len(self._pages)
+
+        def __getitem__(self, idx):
+            return self._pages[idx]
+
+        def close(self):
+            pass
+
+    # 1) 40,000 × 40,000 pt 页面：scale 必须 <= MAX_RENDER_EDGE / 40000（约 0.0512），绝非 0.25
+    monkeypatch.setitem(
+        sys.modules,
+        "pypdfium2",
+        SimpleNamespace(PdfDocument=lambda raw: _FakePdfDoc([_FakePage(40000.0, 40000.0)])),
+    )
+    rendered = mat._render_pdf_bytes(b"%PDF-1.4\nfake", existing_page_count=0)
+    assert len(rendered) == 1
+    assert recorded_scales[0] <= mat.MAX_RENDER_EDGE / 40000.0 + 1e-9
+    assert recorded_scales[0] < 0.1
+    _, w, h = rendered[0]
+    assert w <= mat.MAX_RENDER_EDGE and h <= mat.MAX_RENDER_EDGE
+
+    # 2) 极端长宽比（1,000,000 × 10 pt）：缩放后高度 < 1px，必须在调用 render 前 422 拒绝
+    recorded_scales.clear()
+    monkeypatch.setitem(
+        sys.modules,
+        "pypdfium2",
+        SimpleNamespace(PdfDocument=lambda raw: _FakePdfDoc([_FakePage(1_000_000.0, 10.0)])),
+    )
+    with pytest.raises(mat.InvalidScopeParam):
+        mat._render_pdf_bytes(b"%PDF-1.4\nfake", existing_page_count=0)
+    assert recorded_scales == []
+
+
+def test_concurrent_run_invokes_model_once_and_conflicts_second(env, monkeypatch):
+    """[P1 回归] 两个并发 /run 请求：仅调用一次视觉模型，另一请求返回 409 冲突。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = SessionLocal()
+    try:
+        _clear_ai_bindings(db)
+        _bind_parse_model(db, name="并发测试视觉模型", provider="openai", api_key=FAKE_KEY_PARSE, image_status="ok")
+    finally:
+        db.close()
+
+    session = _create_and_upload_paper(env.client, env.ay_id)
+    sid = session["session_id"]
+    task_id = session["task"]["task_id"]
+    prep = env.client.post(f"{API}/sessions/{sid}/prepare", json={"academic_year_id": env.ay_id}).json()
+
+    valid_body = {
+        "schema_version": "1.0",
+        "task_id": task_id,
+        "answer_layout": "none",
+        "answer_regions": [],
+        "paper_max": 15.0,
+        "paper_max_ref": "文件1 第1页 卷首共15分",
+        "items": [
+            _make_d1_item("I001", "第1题", reference_answer=None, answer_ref=None),
+            _make_d1_item(
+                "I002", "第21题", question_path="第21题", max_points=12.0,
+                points_ref="文件1 第2页 题21（12分）", reference_answer=None, answer_ref=None,
+            ),
+        ],
+        "groups": [],
+        "unmatched_questions": [],
+        "warnings": [],
+    }
+    call_count = 0
+    call_lock = threading.Lock()
+    release_evt = threading.Event()
+    started_evt = threading.Event()
+
+    def _blocking_provider(*a, **kw):
+        nonlocal call_count
+        with call_lock:
+            call_count += 1
+        started_evt.set()
+        release_evt.wait(timeout=3.0)
+        return json.dumps(valid_body, ensure_ascii=False), "simulated"
+
+    monkeypatch.setattr(vs, "_invoke_vision_provider", _blocking_provider)
+
+    barrier = threading.Barrier(2)
+
+    def _fire_run():
+        barrier.wait(timeout=3.0)
+        return env.client.post(
+            f"{API}/sessions/{sid}/run",
+            json={"academic_year_id": env.ay_id, "confirmed": True, "confirm_token": prep["confirm_token"]},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_fire_run)
+        f2 = pool.submit(_fire_run)
+        r1 = f1.result(timeout=5.0)
+        r2 = f2.result(timeout=5.0)
+
+    statuses = sorted([r1.status_code, r2.status_code])
+    assert statuses == [200, 409], [(r1.status_code, r1.text), (r2.status_code, r2.text)]
+    conflict_resp = r1 if r1.status_code == 409 else r2
+    assert conflict_resp.json()["error"] == "link_version_conflict"
+
+    assert started_evt.wait(timeout=2.0)
+    release_evt.set()
+    final = _wait_terminal(env.client, sid, env.ay_id)
+    assert final["run"]["status"] == "succeeded"
+    assert call_count == 1
+
+    # [P2 回归] /prepare 不会覆盖已完成的 run 状态与 last_valid_result
+    prep_after = env.client.post(f"{API}/sessions/{sid}/prepare", json={"academic_year_id": env.ay_id})
+    assert prep_after.status_code == 200
+    after_state = env.client.get(f"{API}/sessions/{sid}", params={"academic_year_id": env.ay_id}).json()
+    assert after_state["run"]["status"] == "succeeded"
+    assert after_state["last_valid_result"] is not None
+
+    env.client.delete(f"{API}/sessions/{sid}", params={"academic_year_id": env.ay_id})
+
+
+def test_historical_academic_year_preview_url_loads_without_extra_params(env):
+    """[P2 回归] 历史学年会话的 image_url 自带 academic_year_id，直接访问即可 200 预览。"""
+    session = _create_and_upload_paper(env.client, env.other_ay_id)
+    sid = session["session_id"]
+    p1 = session["pages"][0]
+    assert f"academic_year_id={env.other_ay_id}" in p1["image_url"]
+    img_resp = env.client.get(p1["image_url"])
+    assert img_resp.status_code == 200, img_resp.text
+    assert img_resp.headers["content-type"] == "image/png"
+    env.client.delete(f"{API}/sessions/{sid}", params={"academic_year_id": env.other_ay_id})

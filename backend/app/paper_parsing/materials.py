@@ -296,10 +296,24 @@ def _render_pdf_bytes(
             page = pdf[idx]
             try:
                 pw, ph = page.get_size()
+                if pw <= 0 or ph <= 0:
+                    raise InvalidScopeParam(f"PDF 第 {idx + 1} 页尺寸无效（{pw}×{ph}）")
+                longest = float(max(pw, ph))
                 scale = PDF_RENDER_SCALE
-                if max(pw, ph) * scale > MAX_RENDER_EDGE and max(pw, ph) > 0:
-                    scale = MAX_RENDER_EDGE / float(max(pw, ph))
-                bitmap = page.render(scale=max(0.25, scale))
+                if longest * scale > MAX_RENDER_EDGE:
+                    scale = MAX_RENDER_EDGE / longest
+                est_w = int(round(pw * scale))
+                est_h = int(round(ph * scale))
+                if est_w < 1 or est_h < 1:
+                    raise InvalidScopeParam(
+                        f"PDF 第 {idx + 1} 页长宽比或页面尺寸异常（{int(pw)}×{int(ph)} pt），"
+                        "缩放至安全边长后无法保持有效图像尺寸，已拒绝渲染"
+                    )
+                if est_w > MAX_RENDER_EDGE + 1 or est_h > MAX_RENDER_EDGE + 1 or est_w * est_h > MAX_IMAGE_PIXELS:
+                    raise InvalidScopeParam(
+                        f"PDF 第 {idx + 1} 页渲染尺寸（{est_w}×{est_h}）超过安全上限，已拒绝渲染"
+                    )
+                bitmap = page.render(scale=scale)
                 try:
                     pil_img = bitmap.to_pil()
                     try:
@@ -390,6 +404,18 @@ def save_session(session_id: str, data: dict[str, Any]) -> dict[str, Any]:
     data["updated_at"] = _now_iso()
     _write_json_atomic(sdir / "session.json", data)
     return data
+
+
+def update_session_deid_warnings(
+    session_id: str,
+    compute_fn,
+) -> dict[str, Any]:
+    """在会话锁内重新加载最新状态并只更新 deid_warnings，绝不覆盖并发中的 run/last_valid_result。"""
+    lock = get_session_lock(session_id)
+    with lock:
+        data = load_session(session_id)
+        data["deid_warnings"] = compute_fn(data)
+        return save_session(session_id, data)
 
 
 def add_material_files(
