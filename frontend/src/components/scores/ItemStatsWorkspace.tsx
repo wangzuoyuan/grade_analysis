@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 
 import { apiErrorMessage } from '@/components/link/error-text'
+import { CorrectionAssignDialog } from '@/components/homework/CorrectionAssignDialog'
 import { StudentItemDetailDrawer } from '@/components/scores/StudentItemDetailDrawer'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -111,6 +112,9 @@ export function ItemStatsWorkspace({
 
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerStudent, setDrawerStudent] = useState<ItemStatsStudentRow | null>(null)
+  const [corrOpen, setCorrOpen] = useState(false)
+  const [corrPresetIdentityIds, setCorrPresetIdentityIds] = useState<number[] | undefined>(undefined)
+  const [corrPresetStudentLabel, setCorrPresetStudentLabel] = useState<string | null>(null)
 
   // 切卷时清空旧筛选与侧栏状态
   useEffect(() => {
@@ -118,6 +122,9 @@ export function ItemStatsWorkspace({
     setHighlightedUnitId(null)
     setDrawerOpen(false)
     setDrawerStudent(null)
+    setCorrOpen(false)
+    setCorrPresetIdentityIds(undefined)
+    setCorrPresetStudentLabel(null)
   }, [paperVersionId])
 
   useEffect(() => {
@@ -315,6 +322,19 @@ export function ItemStatsWorkspace({
                 <Download className="h-3.5 w-3.5" />
                 导出矩阵 CSV
               </Button>
+              {rawStats.available_classes.length > 0 ? (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setCorrPresetIdentityIds(undefined)
+                    setCorrPresetStudentLabel(null)
+                    setCorrOpen(true)
+                  }}
+                  data-testid="matrix-assign-correction-btn"
+                >
+                  布置订正
+                </Button>
+              ) : null}
             </div>
           </div>
 
@@ -994,6 +1014,57 @@ export function ItemStatsWorkspace({
         teachingClassId={drawerStudent?.teaching_class_id ?? null}
         refreshKey={refreshNonce}
         onJumpToUnit={handleJumpToUnit}
+        renderFooterActions={(detail) =>
+          drawerStudent?.identity_id != null ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-500">
+                共失分 {String(detail.summary.lost_unit_count)} 题
+              </span>
+              <Button
+                size="sm"
+                data-testid="drawer-assign-correction-btn"
+                onClick={() => {
+                  setCorrPresetIdentityIds([drawerStudent.identity_id as number])
+                  setCorrPresetStudentLabel(drawerStudent.student_name)
+                  setDrawerOpen(false)
+                  setCorrOpen(true)
+                }}
+              >
+                为该生布置订正
+              </Button>
+            </div>
+          ) : null
+        }
+      />
+
+      <CorrectionAssignDialog
+        open={corrOpen}
+        onOpenChange={setCorrOpen}
+        paperVersionId={paperVersionId}
+        examName={pv.exam_name}
+        paperVariant={pv.paper_variant}
+        versionNo={pv.version_no}
+        revisionCounter={pv.revision_counter}
+        academicYearId={academicYearId}
+        subject={pv.subject}
+        availableClasses={rawStats.available_classes.map((c) => ({
+          teaching_class_id: c.teaching_class_id,
+          class_label: c.class_label,
+        }))}
+        defaultTeachingClassId={
+          drawerStudent?.teaching_class_id ??
+          (filters.teachingClassIds.length === 1 ? filters.teachingClassIds[0] : rawStats.available_classes[0]?.teaching_class_id ?? null)
+        }
+        availableUnits={rawStats.units.map((u) => ({
+          unit_id: u.unit_id,
+          label: u.label,
+          max_points: u.max_points,
+          scoring_mode: u.scoring_mode,
+        }))}
+        defaultUnitIds={filters.unitIds}
+        presetIdentityIds={corrPresetIdentityIds}
+        presetStudentLabel={corrPresetStudentLabel}
+        defaultMode={filters.unitIds.length > 0 && !corrPresetIdentityIds ? 'selected_units' : 'personal_loss'}
       />
     </div>
   )

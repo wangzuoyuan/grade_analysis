@@ -414,6 +414,9 @@ def _window_rates(
     window_end_exclusive: date,
     homework_subject: Optional[str],
     homework_type: Optional[str],
+    *,
+    exclude_exam_name: Optional[str] = None,
+    exclude_exam_date: Optional[date] = None,
 ) -> Tuple[Dict[int, Tuple[int, int]], int]:
     """窗口 ``[window_start, window_end_exclusive)`` 内每人 (提交数, 应交数)
     （例外登记口径，见模块 docstring）与被剔除的「分母未知」批次个数。
@@ -421,7 +424,8 @@ def _window_rates(
     复用 homework 模块既有查询与状态语义：
     - 应交快照为空的批次整批剔除（分母未知），绝不按其默认已交；
     - 应交快照内无逐人行 = 已交（既有例外登记默认）；
-    - 显式缺交 → 只进分母；请假/忘带/出勤异常行 → 分子分母都不进。
+    - 显式缺交 → 只进分母；请假/忘带/出勤异常行 → 分子分母都不进；
+    - #25 (E2)：排除本场考试关联的考后订正批次（不混入考前作业）。
     """
     from app.api.homework import (
         _adjusted_submission,
@@ -434,6 +438,7 @@ def _window_rates(
         _projected_expected,
         _projected_submissions,
         _visible_assignments,
+        is_post_exam_correction_for,
     )
 
     numer: Dict[int, int] = {}
@@ -447,6 +452,10 @@ def _window_rates(
             continue
         # #14 起按"批次内容"匹配（content 优先、历史种类回退）
         if homework_type is not None and _effective_content(a) != homework_type:
+            continue
+        if (exclude_exam_name or exclude_exam_date) and is_post_exam_correction_for(
+            db, a, exam_name=exclude_exam_name, exam_date=exclude_exam_date
+        ):
             continue
         batch_list.append((a, mapping))
     # 按天映射（2026-10-26）：当天其他批次登记的请假/出勤异常修正行口径
@@ -692,7 +701,14 @@ def exam_homework_correlation(
     y_values = _y_by_person(db, ctx, exam_name, roster, meta)
     ranks = _main3_rank_by_person(db, ctx, exam_name, roster) if band_available else {}
     rates, excluded_batches = _window_rates(
-        db, ctx, window_start, exam_date, homework_subject, homework_type
+        db,
+        ctx,
+        window_start,
+        exam_date,
+        homework_subject,
+        homework_type,
+        exclude_exam_name=exam_name,
+        exclude_exam_date=exam_date,
     )
 
     paired: List[Tuple[int, float, float, Optional[str]]] = []

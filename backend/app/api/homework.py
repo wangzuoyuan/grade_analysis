@@ -38,17 +38,22 @@ import secrets
 from datetime import date, datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api import _queries as q
 from app.api import current_teacher_id, domain_endpoint
+from app.api import exam_events as events
 from app.api.homework_schemas import (
     HomeworkAssignmentDetail,
     HomeworkAssignmentListResponse,
     HomeworkAssignmentListItem,
     HomeworkConfirmRequest,
     HomeworkConfirmResponse,
+    HomeworkCorrectionConfirmRequest,
+    HomeworkCorrectionItemsPatchRequest,
+    HomeworkCorrectionPreviewRequest,
+    HomeworkCorrectionSyncConfirmRequest,
     HomeworkCorrelationPair,
     HomeworkCorrelationResponse,
     CurrentSemesterResponse,
@@ -109,9 +114,13 @@ from app.db.workspace_models import (
     ImportBatch,
     TeachingClass,
     TeachingClassMember,
+    WsHomeworkCorrectionItem,
+    WsHomeworkCorrectionRevision,
     WsStudentNote,
     WsHomeworkSemester,
 )
+from app.homework import correction as corr_svc
+from app.homework.correction import is_post_exam_correction_for  # noqa: F401
 
 router = APIRouter(tags=["homework"])
 
@@ -1437,6 +1446,17 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         )
     assigned_date = _parse_date(req.assigned_date, "assigned_date", required=True)
     due_date = _parse_date(req.due_date, "due_date")
+    # E2 / #25：普通订正（无小题明细）可选关联考试元数据
+    corr_mode = (req.correction_mode or "").strip() or None
+    if corr_mode is not None and corr_mode != "manual":
+        raise InvalidScopeParam(
+            "普通作业录入仅支持 correction_mode='manual'，试卷关联订正请使用 /homework/correction/preview",
+            details={"param": "correction_mode"},
+        )
+    source_exam_date = _parse_date(req.source_exam_date, "source_exam_date")
+    source_exam_name = (req.source_exam_name or "").strip() or None
+    if source_exam_name and len(source_exam_name) > 128:
+        raise InvalidScopeParam("source_exam_name must be at most 128 characters")
     spec = req.input
     if spec.kind not in _VALID_INPUT_KINDS:
         raise InvalidScopeParam(
@@ -1460,6 +1480,21 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         )
         ctx = resolve_workspace_context(db, teacher_id, "teaching", teach_params)
         roster = q.teaching_roster(db, [target_class], ctx.as_of)
+
+    source_exam_event_id: Optional[int] = None
+    if req.source_exam_event_id is not None:
+        from app.db.workspace_models import WorkspaceExamEvent
+
+        canon_ev_id = events.canonical_id(db, int(req.source_exam_event_id))
+        ev = db.get(WorkspaceExamEvent, canon_ev_id)
+        if ev is None or ev.academic_year_id != ctx.academic_year_id:
+            raise ResourceOutOfScope(
+                "关联考试事件不在当前学年范围内",
+                details={"source_exam_event_id": req.source_exam_event_id},
+            )
+        source_exam_event_id = canon_ev_id
+        if source_exam_name is None:
+            source_exam_name = ev.exam_name
 
     # 2026-10-24 两域单账本：对侧关联班同日同学科**同内容**已有批次 → 422
     # 阻断（#14 起判定键从作业种类平移到内容；不同内容=两份作业放行），
@@ -1590,6 +1625,10 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         # #14 起 snapshot 只存 content（homework_type 请求字段已并入其中）
         "content": content,
         "source": source,
+        "source_exam_event_id": source_exam_event_id,
+        "source_exam_name": source_exam_name,
+        "source_exam_date": source_exam_date.isoformat() if source_exam_date else None,
+        "correction_mode": corr_mode,
         "assigned_date": assigned_date.isoformat(),
         "due_date": due_date.isoformat() if due_date else None,
         "expected_member_ids": expected_ids,
@@ -1788,6 +1827,14 @@ def homework_confirm(req: HomeworkConfirmRequest, db: Session = Depends(get_db))
             homework_type=None,
             content=snapshot.get("content") or snapshot.get("homework_type"),
             source=snapshot.get("source") or "teacher",
+            source_exam_event_id=snapshot.get("source_exam_event_id"),
+            source_exam_name=snapshot.get("source_exam_name"),
+            source_exam_date=(
+                date.fromisoformat(snapshot["source_exam_date"])
+                if snapshot.get("source_exam_date")
+                else None
+            ),
+            correction_mode=snapshot.get("correction_mode"),
             assigned_date=date.fromisoformat(snapshot["assigned_date"]),
             due_date=(
                 date.fromisoformat(snapshot["due_date"])
@@ -1853,11 +1900,12 @@ def homework_assignment_detail(
     class_id: Optional[int] = None,
     teaching_class_id: Optional[int] = None,
     academic_year_id: Optional[int] = None,
+    subject: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     teacher_id = current_teacher_id(db)
     ctx = _resolve_hw_scope(
-        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
     )
     a, mapping = _load_accessible_assignment(db, ctx, assignment_id)
     expected_reader = _projected_expected(db, a, mapping)
@@ -1891,6 +1939,45 @@ def homework_assignment_detail(
         counts["missing"],
         counts["excused"],
     )
+    # E2 / #25：仅归属教学班（mapping is None）展示逐题改对进度与重新核分提示，绝不跨域泄露
+    has_corr_items = False
+    snapshot_version: Optional[int] = None
+    paper_regraded = False
+    corr_counts_by_pid: Dict[int, Dict[str, int]] = {}
+    if mapping is None:
+        corr_rows = (
+            db.query(
+                WsHomeworkCorrectionItem.person_id,
+                WsHomeworkCorrectionItem.correction_status,
+            )
+            .filter(
+                WsHomeworkCorrectionItem.assignment_id == a.id,
+                WsHomeworkCorrectionItem.is_active == 1,
+            )
+            .all()
+        )
+        if corr_rows:
+            has_corr_items = True
+            for c_pid, c_status in corr_rows:
+                bucket = corr_counts_by_pid.setdefault(
+                    int(c_pid), {"total": 0, "corrected": 0, "still_wrong": 0}
+                )
+                bucket["total"] += 1
+                if c_status == "corrected":
+                    bucket["corrected"] += 1
+                elif c_status == "still_wrong":
+                    bucket["still_wrong"] += 1
+        latest_rev = (
+            db.query(WsHomeworkCorrectionRevision.snapshot_version)
+            .filter(WsHomeworkCorrectionRevision.assignment_id == a.id)
+            .order_by(WsHomeworkCorrectionRevision.snapshot_version.desc())
+            .first()
+        )
+        if latest_rev is not None:
+            snapshot_version = int(latest_rev[0])
+        if a.source_paper_version_id is not None and ctx.mode == "teaching":
+            paper_regraded = corr_svc.check_paper_regraded(db, ctx, a)
+
     return HomeworkAssignmentDetail(
         metadata=_metadata(ctx),
         assignment_id=a.id,
@@ -1904,6 +1991,18 @@ def homework_assignment_detail(
         due_date=a.due_date.isoformat() if a.due_date else None,
         revision=a.revision,
         status=a.status,
+        source=a.source,
+        source_paper_version_id=a.source_paper_version_id if mapping is None else None,
+        source_exam_event_id=a.source_exam_event_id,
+        source_exam_name=a.source_exam_name,
+        source_exam_date=a.source_exam_date.isoformat() if a.source_exam_date else None,
+        correction_mode=a.correction_mode,
+        source_paper_version_no=a.source_paper_version_no if mapping is None else None,
+        source_paper_revision=a.source_paper_revision if mapping is None else None,
+        source_paper_variant=a.source_paper_variant if mapping is None else None,
+        has_correction_items=has_corr_items,
+        snapshot_version=snapshot_version,
+        paper_regraded=paper_regraded,
         expected_count=len(expected_reader),
         submitted=counts["submitted"],
         missing=counts["missing"],
@@ -1927,6 +2026,15 @@ def homework_assignment_detail(
                 quality_negative=(
                     _evaluation_tone(_row_submission(rid).evaluation) == "negative"
                 ),
+                correction_item_count=(
+                    corr_counts_by_pid[rid]["total"] if rid in corr_counts_by_pid else None
+                ),
+                correction_corrected_count=(
+                    corr_counts_by_pid[rid]["corrected"] if rid in corr_counts_by_pid else None
+                ),
+                correction_still_wrong_count=(
+                    corr_counts_by_pid[rid]["still_wrong"] if rid in corr_counts_by_pid else None
+                ),
             )
             for rid in reader_ids
         ],
@@ -1944,13 +2052,14 @@ def homework_assignment_patch(
     class_id: Optional[int] = None,
     teaching_class_id: Optional[int] = None,
     academic_year_id: Optional[int] = None,
+    subject: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     """逐行 upsert（唯一键 assignment_id+person_id）；revision 乐观锁
     （旧版 409）；跨域写经共享门映射回发起域 person_id（H04 同一事实）。"""
     teacher_id = current_teacher_id(db)
     ctx = _resolve_hw_scope(
-        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
     )
     a, mapping = _load_accessible_assignment(db, ctx, assignment_id)
     if a.status != "active":
@@ -2082,8 +2191,10 @@ def _revoke_conflicts(
     db: Session, a: HomeworkAssignment, subs: List[Tuple[HomeworkSubmission, int]]
 ) -> List[dict]:
     """批次撤销的后续编辑冲突清单（契约 §1.3）：行状态/评价在批次创建后
-    被改过（submission.revision > 1，或 updated_at 晚于同事务写入容差）。"""
+    被改过（submission.revision > 1，或 updated_at 晚于同事务写入容差），
+    或者订正批次存在后续逐题改对/核分同步记录。"""
     conflicts: List[dict] = []
+    seen_pids: Set[int] = set()
     for s, rid in subs:
         edited_after_create = (s.revision or 1) > 1 or (
             s.updated_at is not None
@@ -2091,6 +2202,7 @@ def _revoke_conflicts(
             and s.updated_at > a.created_at + _REVOKE_EDIT_TOLERANCE
         )
         if edited_after_create:
+            seen_pids.add(rid)
             conflicts.append(
                 {
                     "person_id": rid,
@@ -2099,6 +2211,46 @@ def _revoke_conflicts(
                     "updated_at": s.updated_at.isoformat() if s.updated_at else None,
                 }
             )
+    corr_edited = (
+        db.query(WsHomeworkCorrectionItem)
+        .filter(
+            WsHomeworkCorrectionItem.assignment_id == a.id,
+            (WsHomeworkCorrectionItem.correction_status != "pending")
+            | WsHomeworkCorrectionItem.correction_note.isnot(None),
+        )
+        .all()
+    )
+    if corr_edited:
+        extra_pids = sorted({int(r.person_id) for r in corr_edited if int(r.person_id) not in seen_pids})
+        extra_names = q.names_for(db, extra_pids) if extra_pids else {}
+        for pid in extra_pids:
+            seen_pids.add(pid)
+            sample = next(r for r in corr_edited if int(r.person_id) == pid)
+            conflicts.append(
+                {
+                    "person_id": pid,
+                    "name": extra_names.get(pid),
+                    "submission_status": f"correction:{sample.correction_status}",
+                    "updated_at": sample.updated_at.isoformat() if sample.updated_at else None,
+                }
+            )
+    synced_rev = (
+        db.query(WsHomeworkCorrectionRevision.snapshot_version)
+        .filter(
+            WsHomeworkCorrectionRevision.assignment_id == a.id,
+            WsHomeworkCorrectionRevision.snapshot_version > 1,
+        )
+        .first()
+    )
+    if synced_rev is not None and not conflicts:
+        conflicts.append(
+            {
+                "person_id": 0,
+                "name": "订正快照已确认同步",
+                "submission_status": f"snapshot_v{synced_rev[0]}",
+                "updated_at": None,
+            }
+        )
     return conflicts
 
 
@@ -2112,6 +2264,7 @@ def homework_assignment_delete(
     class_id: Optional[int] = None,
     teaching_class_id: Optional[int] = None,
     academic_year_id: Optional[int] = None,
+    subject: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     """物理删除（2026-10-26 用户拍板：删除即删，不留撤销记录）：逐人行、
@@ -2126,7 +2279,7 @@ def homework_assignment_delete(
     共享成员）的依赖检查由源域 DELETE 承担。"""
     teacher_id = current_teacher_id(db)
     ctx = _resolve_hw_scope(
-        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
     )
     a, mapping = _load_accessible_assignment(db, ctx, assignment_id)
     if mapping is not None:
@@ -2158,6 +2311,12 @@ def homework_assignment_delete(
             details={"assignment_id": a.id, "conflicts": conflicts},
         )
     revision = a.revision
+    db.query(WsHomeworkCorrectionItem).filter(
+        WsHomeworkCorrectionItem.assignment_id == a.id
+    ).delete(synchronize_session=False)
+    db.query(WsHomeworkCorrectionRevision).filter(
+        WsHomeworkCorrectionRevision.assignment_id == a.id
+    ).delete(synchronize_session=False)
     db.query(HomeworkSubmission).filter(
         HomeworkSubmission.assignment_id == a.id
     ).delete(synchronize_session=False)
@@ -2179,6 +2338,7 @@ def _list_item_of(
     day_flags: Optional[Dict[int, Dict[str, object]]] = None,
     prefetched_submissions: Optional[List[HomeworkSubmission]] = None,
     prefetched_legacy: Optional[List[int]] = None,
+    prefetched_has_corr: Optional[bool] = None,
 ) -> HomeworkAssignmentListItem:
     expected_reader = _projected_expected(db, a, mapping, prefetched_legacy)
     _reader_ids, pairs, counts, eff_status, eff_eval = _assignment_status_counts(
@@ -2208,6 +2368,20 @@ def _list_item_of(
     ]
     # 忘带名单与既有 4 类例外 ID 同一套 reader id 映射；仅作标注，不改任何计数口径
     forgot_ids = [rid for rid in eff_status if _forgot_of(eff_eval.get(rid))]
+    has_corr = False
+    if mapping is None:
+        if prefetched_has_corr is not None:
+            has_corr = bool(prefetched_has_corr)
+        elif a.source_paper_version_id is not None:
+            has_corr = (
+                db.query(WsHomeworkCorrectionItem.id)
+                .filter(
+                    WsHomeworkCorrectionItem.assignment_id == a.id,
+                    WsHomeworkCorrectionItem.is_active == 1,
+                )
+                .first()
+                is not None
+            )
     return HomeworkAssignmentListItem(
         assignment_id=a.id,
         data_domain=a.data_domain,
@@ -2232,6 +2406,16 @@ def _list_item_of(
         forgot_ids=forgot_ids,
         submission_rate=rate,
         rate_unavailable=unavailable,
+        source=a.source,
+        source_paper_version_id=a.source_paper_version_id if mapping is None else None,
+        source_exam_event_id=a.source_exam_event_id,
+        source_exam_name=a.source_exam_name,
+        source_exam_date=a.source_exam_date.isoformat() if a.source_exam_date else None,
+        correction_mode=a.correction_mode,
+        source_paper_version_no=a.source_paper_version_no if mapping is None else None,
+        source_paper_revision=a.source_paper_revision if mapping is None else None,
+        source_paper_variant=a.source_paper_variant if mapping is None else None,
+        has_correction_items=has_corr,
     )
 
 
@@ -2296,6 +2480,19 @@ def homework_assignments_list(
     legacy_by_assignment = _legacy_expected_ids_batch(db, [
         a for a, _m in page if not _parse_expected_ids(a.expected_members_json)
     ])
+    owned_corr_ids = [a.id for a, m in page if m is None]
+    corr_present_set: Set[int] = set()
+    if owned_corr_ids:
+        corr_present_set = {
+            int(row[0])
+            for row in db.query(WsHomeworkCorrectionItem.assignment_id)
+            .filter(
+                WsHomeworkCorrectionItem.assignment_id.in_(owned_corr_ids),
+                WsHomeworkCorrectionItem.is_active == 1,
+            )
+            .distinct()
+            .all()
+        }
     return HomeworkAssignmentListResponse(
         metadata=_metadata(ctx),
         total=total,
@@ -2304,6 +2501,7 @@ def homework_assignments_list(
                 db, a, mapping, day_flags.get(a.assigned_date),
                 prefetched_submissions=subs_by_assignment.get(a.id),
                 prefetched_legacy=legacy_by_assignment.get(a.id),
+                prefetched_has_corr=(a.id in corr_present_set) if mapping is None else False,
             )
             for a, mapping in page
         ],
@@ -3306,10 +3504,13 @@ def _submission_rates_by_person(
     ctx: WorkspaceContext,
     subject: str,
     homework_type: Optional[str],
+    *,
+    exclude_exam_name: Optional[str] = None,
 ) -> Tuple[Dict[int, float], int]:
     """X = 每人提交率：只计该人在应交快照内、未 excused 的批次；应交快照
     为空（分母不可用）的批次整批剔除并计数（响应 caveats 注明）。
-    #14 起 homework_type 参数按"批次内容"匹配（_effective_content）。"""
+    #14 起 homework_type 参数按"批次内容"匹配（_effective_content）。
+    #25 (E2) 起排除本场考试关联的考后订正批次（不混入考前作业）。"""
     contrib: Dict[int, List[int]] = {}
     excluded = 0
     batch_list = []
@@ -3317,6 +3518,10 @@ def _submission_rates_by_person(
         if a.subject != subject:
             continue
         if homework_type is not None and _effective_content(a) != homework_type:
+            continue
+        if exclude_exam_name and is_post_exam_correction_for(
+            db, a, exam_name=exclude_exam_name
+        ):
             continue
         batch_list.append((a, mapping))
     day_flags = _day_exception_flags(db, ctx, [a.assigned_date for a, _m in batch_list])
@@ -3404,7 +3609,11 @@ def homework_correlation(
     y_ranks = _min_rank_desc(y_by_person)
 
     x_by_person, excluded = _submission_rates_by_person(
-        db, ctx, subject, (homework_type or "").strip() or None
+        db,
+        ctx,
+        subject,
+        (homework_type or "").strip() or None,
+        exclude_exam_name=exam,
     )
     caveats: List[str] = []
     if excluded:
@@ -3741,3 +3950,249 @@ def set_current_semester(semester_id: int, db: Session = Depends(get_db)):
     return HomeworkSemesterCurrentResponse(
         id=row.id, academic_year_id=row.academic_year_id, is_current=True
     )
+
+
+# ────────────────────────────── §6 试卷订正与逐人题单快照（E2 / #25） ──────────────────────────────
+
+
+def _resolve_correction_teaching_ctx(
+    db: Session,
+    academic_year_id: Optional[int],
+    teaching_class_id: Optional[int],
+    subject: Optional[str] = None,
+) -> WorkspaceContext:
+    """严格按教学班解析订正操作上下文，禁止无教学班/跨域回退。"""
+    if teaching_class_id is None:
+        raise InvalidScopeParam("请先选择具体的教学班")
+    cls = db.get(TeachingClass, teaching_class_id)
+    if cls is None:
+        raise ResourceOutOfScope("教学班不存在或不在当前权限范围内")
+    if academic_year_id is not None and cls.academic_year_id != academic_year_id:
+        raise ResourceOutOfScope("教学班不属于当前所选学年")
+    explicit_subject = (subject or "").strip() or None
+    if explicit_subject is not None and cls.subject != explicit_subject:
+        raise ResourceOutOfScope("教学班学科与请求学科不匹配")
+    teacher_id = current_teacher_id(db)
+    params, _s, _ids = q.build_teaching_params(
+        db, cls.academic_year_id, cls.id, cls.subject
+    )
+    return resolve_workspace_context(db, teacher_id, "teaching", params)
+
+
+def _load_owned_correction_assignment(
+    db: Session,
+    ctx: WorkspaceContext,
+    assignment_id: int,
+) -> HomeworkAssignment:
+    """严守本班本科隔离：跨域投影、他班、他科一律 404，绝不泄露订正题单。"""
+    a, mapping = _load_accessible_assignment(db, ctx, assignment_id)
+    if (
+        mapping is not None
+        or a.data_domain != ctx.data_domain
+        or a.class_ref_id not in ctx.class_ids
+        or (ctx.mode == "teaching" and a.subject != ctx.subject)
+    ):
+        raise ResourceOutOfScope(
+            "无权限读取或修改该订正批次题单",
+            details={"assignment_id": assignment_id},
+        )
+    return a
+
+
+def _existing_same_day_batches(
+    db: Session,
+    ctx: WorkspaceContext,
+    subject: str,
+    assigned_date: date,
+) -> List[HomeworkAssignment]:
+    return [
+        a
+        for a, _m in _visible_assignments(db, ctx, active_only=True)
+        if a.subject == subject and a.assigned_date == assigned_date
+    ]
+
+
+@router.get("/homework/correction/papers")
+@domain_endpoint
+def homework_correction_papers(
+    teaching_class_id: int = Query(...),
+    academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """列出当前教学班可用于布置订正的已导入试卷版本及既有订正批次。"""
+    ctx = _resolve_correction_teaching_ctx(
+        db, academic_year_id, teaching_class_id, subject
+    )
+    return corr_svc.list_correction_papers(db, ctx, teaching_class_id)
+
+
+@router.post("/homework/correction/preview")
+@domain_endpoint
+def homework_correction_preview(
+    req: HomeworkCorrectionPreviewRequest,
+    db: Session = Depends(get_db),
+):
+    """从试卷或个人错题预览订正批次（零写入），返回逐人题单快照与排除原因。"""
+    ctx = _resolve_correction_teaching_ctx(
+        db, req.academic_year_id, req.teaching_class_id, req.subject
+    )
+    assigned_date = _parse_date(req.assigned_date, "assigned_date", required=True)
+    due_date = _parse_date(req.due_date, "due_date")
+    return corr_svc.create_correction_preview(
+        db,
+        ctx,
+        teaching_class_id=req.teaching_class_id,
+        paper_version_id=req.paper_version_id,
+        correction_mode=req.correction_mode,
+        unit_ids=req.unit_ids,
+        identity_ids=req.identity_ids,
+        include_zero_loss=bool(req.include_zero_loss),
+        content=req.content,
+        assigned_date=assigned_date,
+        due_date=due_date,
+        initial_status=(req.initial_status or "missing").strip(),
+        expected_revision_counter=req.expected_revision_counter,
+        reject_cross_side_fn=_reject_cross_side_conflict,
+        existing_same_day_fn=_existing_same_day_batches,
+    )
+
+
+@router.post("/homework/correction/preview/{token}/cancel")
+@domain_endpoint
+def homework_correction_cancel_preview(
+    token: str,
+    db: Session = Depends(get_db),
+):
+    """取消未确认的订正预览凭据（零写入 homework 表，幂等）。"""
+    return corr_svc.cancel_correction_preview(
+        db, token, _resolve_correction_teaching_ctx
+    )
+
+
+@router.post("/homework/correction/confirm")
+@domain_endpoint
+def homework_correction_confirm(
+    req: HomeworkCorrectionConfirmRequest,
+    db: Session = Depends(get_db),
+):
+    """确认创建唯一订正批次，原子保存应交名单和逐人题单快照（幂等防重复/并发改分/转班）。"""
+    teacher_id = current_teacher_id(db)
+    return corr_svc.confirm_correction_preview(
+        db,
+        teacher_id,
+        req.token,
+        _resolve_correction_teaching_ctx,
+        _reject_cross_side_conflict,
+    )
+
+
+@router.get("/homework/assignments/{assignment_id}/students/{person_id}/correction-items")
+@domain_endpoint
+def homework_student_correction_items_get(
+    assignment_id: int,
+    person_id: int,
+    mode: Optional[str] = Query(None),
+    class_id: Optional[int] = Query(None),
+    teaching_class_id: Optional[int] = Query(None),
+    academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """查看某学生在指定订正批次中的冻结题单与独立逐题改对状态（严守本班本科权限）。"""
+    teacher_id = current_teacher_id(db)
+    ctx = _resolve_hw_scope(
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
+    )
+    a = _load_owned_correction_assignment(db, ctx, assignment_id)
+    sub_row = (
+        db.query(HomeworkSubmission)
+        .filter(
+            HomeworkSubmission.assignment_id == a.id,
+            HomeworkSubmission.person_id == person_id,
+        )
+        .one_or_none()
+    )
+    day_flags = _day_exception_flags(db, ctx, [a.assigned_date]).get(a.assigned_date)
+    adjusted = _adjusted_submission(
+        a, person_id, sub_row, (day_flags or {}).get(person_id)
+    )
+    student_name = q.names_for(db, [person_id]).get(person_id)
+    return corr_svc.get_student_correction_items(
+        db,
+        a,
+        person_id,
+        student_name,
+        _effective_status(adjusted),
+        _quality_text(adjusted.evaluation) or None,
+        _attendance_of(adjusted.evaluation),
+    )
+
+
+@router.patch("/homework/assignments/{assignment_id}/students/{person_id}/correction-items")
+@domain_endpoint
+def homework_student_correction_items_patch(
+    assignment_id: int,
+    person_id: int,
+    req: HomeworkCorrectionItemsPatchRequest,
+    mode: Optional[str] = Query(None),
+    class_id: Optional[int] = Query(None),
+    teaching_class_id: Optional[int] = Query(None),
+    academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """更新某学生的逐题改对状态与备注（与交作业状态严格分离，绝不回写原成绩）。"""
+    teacher_id = current_teacher_id(db)
+    ctx = _resolve_hw_scope(
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
+    )
+    a = _load_owned_correction_assignment(db, ctx, assignment_id)
+    return corr_svc.patch_student_correction_items(
+        db,
+        a,
+        person_id,
+        req.revision,
+        [item.model_dump() for item in req.items],
+    )
+
+
+@router.post("/homework/assignments/{assignment_id}/correction-sync/preview")
+@domain_endpoint
+def homework_correction_sync_preview(
+    assignment_id: int,
+    mode: Optional[str] = Query(None),
+    class_id: Optional[int] = Query(None),
+    teaching_class_id: Optional[int] = Query(None),
+    academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """重新核分后对比当前订正批次的增删与得分差异（零写入，需教师确认才同步）。"""
+    teacher_id = current_teacher_id(db)
+    ctx = _resolve_hw_scope(
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
+    )
+    a = _load_owned_correction_assignment(db, ctx, assignment_id)
+    return corr_svc.preview_correction_regrade_sync(db, ctx, a)
+
+
+@router.post("/homework/assignments/{assignment_id}/correction-sync/confirm")
+@domain_endpoint
+def homework_correction_sync_confirm(
+    assignment_id: int,
+    req: HomeworkCorrectionSyncConfirmRequest,
+    mode: Optional[str] = Query(None),
+    class_id: Optional[int] = Query(None),
+    teaching_class_id: Optional[int] = Query(None),
+    academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """教师确认后同步重新核分差异，保留历史记录与已交状态。"""
+    teacher_id = current_teacher_id(db)
+    ctx = _resolve_hw_scope(
+        db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
+    )
+    a = _load_owned_correction_assignment(db, ctx, assignment_id)
+    return corr_svc.confirm_correction_regrade_sync(db, ctx, teacher_id, a, req.token)

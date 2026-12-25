@@ -84,6 +84,7 @@ import { ProfileActions, ProfileAttention, ProfilePresentation, ProfileSection, 
 import { parsePositiveInt } from '@/lib/follow-up-sync'
 import { profileScope, teachingProfileTermFilter, updateProfileTermQuery } from '@/lib/student-profile'
 import { apiErrorMessage } from '@/components/link/error-text'
+import { CorrectionAssignDialog } from '@/components/homework/CorrectionAssignDialog'
 import { StudentItemDetailDrawer } from '@/components/scores/StudentItemDetailDrawer'
 import {
   fetchStudentItemAnalysisPapers,
@@ -226,6 +227,7 @@ export default function StudentPage() {
   const [itemPapers, setItemPapers] = useState<StudentItemAnalysisPaperEntry[]>([])
   const [lossDrawerPaper, setLossDrawerPaper] = useState<StudentItemAnalysisPaperEntry | null>(null)
   const [lossDrawerOpen, setLossDrawerOpen] = useState(false)
+  const [corrDialogOpen, setCorrDialogOpen] = useState(false)
   const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
   const [terms, setTerms] = useState<TermWindow[]>([])
   const [localTermId, setLocalTermId] = useState<string | null>(null)
@@ -1389,7 +1391,50 @@ export default function StudentPage() {
         academicYearId={academicYearId}
         subject={lossDrawerPaper?.paper_version.subject ?? subject}
         teachingClassId={lossDrawerPaper?.student.teaching_class_id ?? teachingClassId}
+        renderFooterActions={(detail) =>
+          personId != null && lossDrawerPaper != null ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-500">
+                共失分 {String(detail.summary.lost_unit_count)} 题
+              </span>
+              <Button
+                size="sm"
+                data-testid="profile-assign-correction-btn"
+                onClick={() => {
+                  setLossDrawerOpen(false)
+                  setCorrDialogOpen(true)
+                }}
+              >
+                为该生布置订正
+              </Button>
+            </div>
+          ) : null
+        }
       />
+      {lossDrawerPaper && personId != null ? (
+        <CorrectionAssignDialog
+          open={corrDialogOpen}
+          onOpenChange={setCorrDialogOpen}
+          paperVersionId={lossDrawerPaper.paper_version.id}
+          examName={lossDrawerPaper.paper_version.exam_name}
+          paperVariant={lossDrawerPaper.paper_version.paper_variant}
+          versionNo={lossDrawerPaper.paper_version.version_no}
+          revisionCounter={lossDrawerPaper.paper_version.revision_counter}
+          academicYearId={academicYearId}
+          subject={lossDrawerPaper.paper_version.subject}
+          availableClasses={[
+            {
+              teaching_class_id: lossDrawerPaper.student.teaching_class_id,
+              class_label: lossDrawerPaper.student.class_label,
+            },
+          ]}
+          defaultTeachingClassId={lossDrawerPaper.student.teaching_class_id}
+          availableUnits={[]}
+          presetIdentityIds={[personId]}
+          presetStudentLabel={name || null}
+          defaultMode="personal_loss"
+        />
+      ) : null}
     </div>
   )
 }

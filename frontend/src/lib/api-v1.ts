@@ -2983,6 +2983,11 @@ export interface HomeworkPreviewRequest {
   homework_type?: string
   /** 批次来源（UI 不采集；默认 teacher）。 */
   source?: string
+  /** E2 / #25：普通订正（无小题明细）可选关联考试元数据。 */
+  source_exam_event_id?: number
+  source_exam_name?: string
+  source_exam_date?: string
+  correction_mode?: 'manual'
   /** ISO 日期（YYYY-MM-DD）。 */
   assigned_date: string
   due_date?: string
@@ -3097,6 +3102,17 @@ export interface HomeworkAssignmentListItem extends HomeworkRateStats {
   negative_ids?: number[]
   /** 忘带学生 id 列表（忘带是缺交子集，仅供筛选展示，不改 missing 计数） */
   forgot_ids?: number[] | null
+  /** E2 / #25 来源试卷与订正快照元数据（普通作业为空） */
+  source?: string | null
+  source_paper_version_id?: number | null
+  source_exam_event_id?: number | null
+  source_exam_name?: string | null
+  source_exam_date?: string | null
+  correction_mode?: string | null
+  source_paper_version_no?: number | null
+  source_paper_revision?: number | null
+  source_paper_variant?: string | null
+  has_correction_items?: boolean
 }
 
 export interface HomeworkAssignmentListResponse {
@@ -3105,7 +3121,12 @@ export interface HomeworkAssignmentListResponse {
   items: HomeworkAssignmentListItem[]
 }
 
-export interface HomeworkSubmissionOut extends HomeworkSubmissionBrief {}
+export interface HomeworkSubmissionOut extends HomeworkSubmissionBrief {
+  /** 仅归属教学班查看订正批次时返回 */
+  correction_item_count?: number | null
+  correction_corrected_count?: number | null
+  correction_still_wrong_count?: number | null
+}
 
 export interface HomeworkAssignmentDetail extends HomeworkRateStats {
   metadata: ResponseMetadata
@@ -3120,6 +3141,19 @@ export interface HomeworkAssignmentDetail extends HomeworkRateStats {
   due_date?: string | null
   revision: number
   status: string
+  /** E2 / #25 来源试卷与订正快照元数据 */
+  source?: string | null
+  source_paper_version_id?: number | null
+  source_exam_event_id?: number | null
+  source_exam_name?: string | null
+  source_exam_date?: string | null
+  correction_mode?: string | null
+  source_paper_version_no?: number | null
+  source_paper_revision?: number | null
+  source_paper_variant?: string | null
+  has_correction_items?: boolean
+  snapshot_version?: number | null
+  paper_regraded?: boolean
   expected_members: HomeworkPersonBrief[]
   submissions: HomeworkSubmissionOut[]
 }
@@ -4107,4 +4141,387 @@ export function fetchTeacherStudentReport<T>(
   return request(withQuery(`${API_V1_BASE}/${mode}/diagnosis/report`, {
     ...scope, person_id: personId, exam_name: examKey ?? undefined,
   }), { signal, cache: 'no-store' })
+}
+
+/* ------------------------------------------------------------------ */
+/* E2 / #25 从试卷或个人错题布置订正、冻结题单快照与重新核分差异同步    */
+/* ------------------------------------------------------------------ */
+
+export type HomeworkCorrectionMode = 'personal_loss' | 'selected_units' | 'full_paper'
+export type HomeworkCorrectionItemStatus = 'pending' | 'corrected' | 'still_wrong'
+
+export interface HomeworkCorrectionPaperUnit {
+  unit_id: string
+  unit_kind: string
+  label: string
+  question_no: string | null
+  sub_no: string | null
+  max_points: number | null
+  scoring_mode: string | null
+  primary_kp: string | null
+}
+
+export interface HomeworkCorrectionExistingBatch {
+  assignment_id: number
+  content: string
+  assigned_date: string
+  correction_mode: string | null
+  source_paper_revision: number | null
+  revision: number
+}
+
+export interface HomeworkCorrectionPaperSummary {
+  id: number
+  exam_event_id: number | null
+  exam_name: string
+  exam_date: string | null
+  paper_variant: string
+  version_no: number
+  revision_counter: number
+  student_count: number
+  units: HomeworkCorrectionPaperUnit[]
+  existing_correction_batches: HomeworkCorrectionExistingBatch[]
+}
+
+export interface HomeworkCorrectionPapersResponse {
+  teaching_class_id: number
+  class_label: string
+  subject: string
+  papers: HomeworkCorrectionPaperSummary[]
+}
+
+export interface HomeworkCorrectionPreviewRequest {
+  teaching_class_id: number
+  academic_year_id?: number
+  subject?: string
+  paper_version_id: number
+  correction_mode: HomeworkCorrectionMode
+  unit_ids?: string[]
+  identity_ids?: number[]
+  include_zero_loss?: boolean
+  content?: string
+  assigned_date: string
+  due_date?: string
+  initial_status?: 'missing' | 'submitted'
+  expected_revision_counter?: number
+}
+
+export interface HomeworkCorrectionPreviewItem {
+  unit_id: string
+  unit_kind: string
+  item_id: string | null
+  group_key: string | null
+  member_labels: string[]
+  label: string
+  question_no: string | null
+  sub_no: string | null
+  paper_path: string | null
+  page_label: string | null
+  question_type: string | null
+  scoring_mode: string | null
+  category: string
+  status: string
+  status_label: string
+  score: number | null
+  max_points: number | null
+  loss: number | null
+  is_lost: boolean
+  raw_answer: string | null
+  reference_answer: string | null
+  primary_kp: string | null
+  secondary_kps: string[]
+}
+
+export interface HomeworkCorrectionPreviewStudent {
+  identity_id: number
+  student_key: string
+  student_name: string
+  student_id_text: string | null
+  teaching_class_id: number
+  class_label: string
+  item_count: number
+  lost_unit_count: number
+  loss_sum: number | null
+  items: HomeworkCorrectionPreviewItem[]
+}
+
+export interface HomeworkCorrectionExcludedStudent {
+  identity_id: number | null
+  student_key: string
+  student_name: string
+  student_id_text: string | null
+  teaching_class_id: number
+  class_label: string
+  exclude_reason: string
+}
+
+export interface HomeworkCorrectionPreviewResponse {
+  token: string
+  expires_at: string
+  can_confirm: boolean
+  content: string
+  subject: string
+  teaching_class_id: number
+  assigned_date: string
+  due_date: string | null
+  initial_status: 'missing' | 'submitted'
+  correction_mode: HomeworkCorrectionMode
+  include_zero_loss: boolean
+  paper_version: {
+    id: number
+    exam_name: string
+    exam_date: string | null
+    paper_variant: string
+    version_no: number
+    revision_counter: number
+  }
+  data_fingerprint: string | null
+  expected_student_count: number
+  excluded_student_count: number
+  total_item_count: number
+  students: HomeworkCorrectionPreviewStudent[]
+  excluded_students: HomeworkCorrectionExcludedStudent[]
+  existing_batches: HomeworkExistingBatch[]
+  existing_correction_batches: HomeworkCorrectionExistingBatch[]
+  warnings: string[]
+}
+
+export interface HomeworkCorrectionConfirmResponse {
+  assignment_id: number
+  batch_token: string
+  revision: number
+  snapshot_version: number
+  expected_count: number
+  submitted: number
+  missing: number
+  excused: number
+  total_item_count: number
+  idempotent_replay: boolean
+}
+
+export interface HomeworkCorrectionItemRecord {
+  id: number
+  unit_id: string
+  unit_kind: string
+  label: string
+  question_no: string | null
+  sub_no: string | null
+  paper_path: string | null
+  page_label: string | null
+  question_type: string | null
+  scoring_mode: string | null
+  member_labels: string[]
+  score_snapshot: number | null
+  max_points_snapshot: number | null
+  loss_snapshot: number | null
+  category_snapshot: string | null
+  status_snapshot: string | null
+  status_label_snapshot: string | null
+  raw_answer_snapshot: string | null
+  reference_answer_snapshot: string | null
+  primary_kp_snapshot: string | null
+  secondary_kps: string[]
+  max_points_source_snapshot: string | null
+  max_points_evidence_snapshot: string | null
+  source_paper_revision: number
+  is_active: boolean
+  removed_at_revision: number | null
+  correction_status: HomeworkCorrectionItemStatus
+  correction_note: string | null
+  corrected_at: string | null
+}
+
+export interface HomeworkCorrectionRevisionEntry {
+  snapshot_version: number
+  action: string
+  source_paper_revision: number
+  diff_summary: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface HomeworkStudentCorrectionItemsResponse {
+  assignment_id: number
+  assignment_revision: number
+  person_id: number
+  name: string | null
+  submission_status: string
+  evaluation: string | null
+  attendance: string | null
+  content: string
+  assigned_date: string
+  due_date: string | null
+  source_paper_version_id: number | null
+  source_exam_name: string | null
+  source_exam_date: string | null
+  correction_mode: string | null
+  source_paper_version_no: number | null
+  source_paper_revision: number | null
+  source_paper_variant: string | null
+  snapshot_version: number
+  active_count: number
+  corrected_count: number
+  still_wrong_count: number
+  pending_count: number
+  removed_count: number
+  items: HomeworkCorrectionItemRecord[]
+  removed_items: HomeworkCorrectionItemRecord[]
+  revision_history: HomeworkCorrectionRevisionEntry[]
+}
+
+export interface HomeworkCorrectionSyncDiffItem {
+  unit_id: string
+  label: string
+  score?: number | null
+  max_points?: number | null
+  loss?: number | null
+  score_snapshot?: number | null
+  max_points_snapshot?: number | null
+  correction_status?: HomeworkCorrectionItemStatus
+  before?: { score: number | null; max_points: number | null; loss: number | null; label: string }
+  after?: { score: number | null; max_points: number | null; loss: number | null; label: string }
+}
+
+export interface HomeworkCorrectionSyncPreviewResponse {
+  token: string
+  expires_at: string
+  assignment_id: number
+  has_changes: boolean
+  from_snapshot_version: number
+  from_paper_revision: number
+  to_paper_revision: number
+  fingerprint_changed: boolean
+  added_students: Array<{
+    person_id: number
+    name: string | null
+    item_count: number
+    items: HomeworkCorrectionSyncDiffItem[]
+  }>
+  removed_students: Array<{
+    person_id: number
+    name: string | null
+    current_submission_status: string
+    will_preserve_submitted: boolean
+    removed_item_count: number
+    removed_items: HomeworkCorrectionSyncDiffItem[]
+  }>
+  student_diffs: Array<{
+    person_id: number
+    name: string | null
+    current_submission_status: string
+    added_items: HomeworkCorrectionSyncDiffItem[]
+    removed_items: HomeworkCorrectionSyncDiffItem[]
+    updated_items: HomeworkCorrectionSyncDiffItem[]
+  }>
+}
+
+export interface HomeworkCorrectionSyncConfirmResponse {
+  assignment_id: number
+  revision: number
+  snapshot_version: number
+  source_paper_revision: number
+  expected_count: number
+  idempotent_replay: boolean
+}
+
+export function homeworkCorrectionPapers(q: {
+  teaching_class_id: number
+  academic_year_id?: number
+  subject?: string
+}): Promise<HomeworkCorrectionPapersResponse> {
+  return request<HomeworkCorrectionPapersResponse>(
+    withQuery(`${API_V1_BASE}/homework/correction/papers`, q),
+  )
+}
+
+export function homeworkCorrectionPreview(
+  req: HomeworkCorrectionPreviewRequest,
+): Promise<HomeworkCorrectionPreviewResponse> {
+  return request<HomeworkCorrectionPreviewResponse>(
+    `${API_V1_BASE}/homework/correction/preview`,
+    { method: 'POST', body: JSON.stringify(req) },
+  )
+}
+
+export function homeworkCorrectionCancelPreview(
+  token: string,
+): Promise<{ success: boolean; already_cancelled: boolean; status: string }> {
+  return request(
+    `${API_V1_BASE}/homework/correction/preview/${encodeURIComponent(token)}/cancel`,
+    { method: 'POST' },
+  )
+}
+
+export function homeworkCorrectionConfirm(
+  token: string,
+): Promise<HomeworkCorrectionConfirmResponse> {
+  return request<HomeworkCorrectionConfirmResponse>(
+    `${API_V1_BASE}/homework/correction/confirm`,
+    { method: 'POST', body: JSON.stringify({ token }) },
+  )
+}
+
+export function homeworkStudentCorrectionItems(
+  assignmentId: number,
+  personId: PersonId,
+  mode: WorkspaceMode,
+  scopeQ: HomeworkScopeQuery,
+): Promise<HomeworkStudentCorrectionItemsResponse> {
+  return request<HomeworkStudentCorrectionItemsResponse>(
+    withQuery(
+      `${API_V1_BASE}/homework/assignments/${assignmentId}/students/${encodeURIComponent(String(personId))}/correction-items`,
+      { mode, ...scopeQ },
+    ),
+  )
+}
+
+export function homeworkPatchStudentCorrectionItems(
+  assignmentId: number,
+  personId: PersonId,
+  mode: WorkspaceMode,
+  payload: {
+    revision: number
+    items: Array<{
+      unit_id: string
+      correction_status: HomeworkCorrectionItemStatus
+      correction_note?: string | null
+    }>
+  },
+  scopeQ: HomeworkScopeQuery,
+): Promise<{ assignment_id: number; person_id: number; revision: number; updated: number }> {
+  return request(
+    withQuery(
+      `${API_V1_BASE}/homework/assignments/${assignmentId}/students/${encodeURIComponent(String(personId))}/correction-items`,
+      { mode, ...scopeQ },
+    ),
+    { method: 'PATCH', body: JSON.stringify(payload) },
+  )
+}
+
+export function homeworkCorrectionSyncPreview(
+  assignmentId: number,
+  mode: WorkspaceMode,
+  scopeQ: HomeworkScopeQuery,
+): Promise<HomeworkCorrectionSyncPreviewResponse> {
+  return request<HomeworkCorrectionSyncPreviewResponse>(
+    withQuery(
+      `${API_V1_BASE}/homework/assignments/${assignmentId}/correction-sync/preview`,
+      { mode, ...scopeQ },
+    ),
+    { method: 'POST' },
+  )
+}
+
+export function homeworkCorrectionSyncConfirm(
+  assignmentId: number,
+  mode: WorkspaceMode,
+  token: string,
+  scopeQ: HomeworkScopeQuery,
+): Promise<HomeworkCorrectionSyncConfirmResponse> {
+  return request<HomeworkCorrectionSyncConfirmResponse>(
+    withQuery(
+      `${API_V1_BASE}/homework/assignments/${assignmentId}/correction-sync/confirm`,
+      { mode, ...scopeQ },
+    ),
+    { method: 'POST', body: JSON.stringify({ token }) },
+  )
 }

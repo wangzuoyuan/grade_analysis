@@ -142,7 +142,7 @@ def _homework_events(db, ctx, subject, homework_type):
                 rows[pid] = hw._adjusted_submission(
                     a, pid, rows.get(pid), flags_by_pid.get(pid)
                 )
-        events.append((a.assigned_date, known, expected, rows))
+        events.append((a.assigned_date, known, expected, rows, hw.corr_svc.correction_exam_meta(db, a)))
     return events
 
 
@@ -157,12 +157,28 @@ def _counts_toward_denominator(row):
     return True
 
 
-def _window(events, pid, start, end):
+def _event_excluded_for_exam(db, corr_meta, exam):
+    if not corr_meta or not exam:
+        return False
+    return hw.corr_svc.matches_exam_meta(
+        db,
+        corr_meta,
+        exam_key=exam.get("key"),
+        exam_name=exam.get("exam_name"),
+        exam_date=exam.get("date"),
+    )
+
+
+def _window(events, pid, start, end, *, db=None, exam=None):
     counts = dict(submitted=0, missing=0, eligible=0, excused=0, ignored=0,
                   negative=0, evaluated=0, unknown_batches=0)
     days = set()
-    for assigned, known, expected, rows in events:
+    for ev_item in events:
+        assigned, known, expected, rows = ev_item[:4]
+        corr_meta = ev_item[4] if len(ev_item) > 4 else None
         if not start <= assigned < end:
+            continue
+        if _event_excluded_for_exam(db, corr_meta, exam):
             continue
         if not known:
             # Batch count, not an invented personal denominator.
@@ -249,7 +265,7 @@ def _catalog(db, ctx, subject):
     return classes, sorted(grouped.values(), key=lambda e: (e["date"] is None, e["date"] or ctx.as_of, e["key"]))
 
 
-def _observation(exam, pid, events, previous_day, same_day):
+def _observation(exam, pid, events, previous_day, same_day, *, db=None):
     # 成绩口径按学科分（与 app/chat/tools.py 及 CORE_SUBJECTS 同一规则）：
     # 高一全部学科用年级百分位；高二/三语数英用年级百分位（100−前百分比，
     # 归一逻辑与高一相同），六选科（物化生政史地）用等级分。subject 由
@@ -298,7 +314,7 @@ def _observation(exam, pid, events, previous_day, same_day):
     else:
         start = max(window_day - timedelta(days=exam["window_days"]), previous_day + timedelta(days=1)) if window_day and previous_day else (
             window_day - timedelta(days=exam["window_days"]) if window_day else None)
-    homework = _window(events, pid, start, day) if start is not None else None
+    homework = _window(events, pid, start, day, db=db, exam=exam) if start is not None else None
     if reason is None and (homework is None or homework["eligible"] < MIN_HOMEWORK):
         reason = "insufficient_homework"
     if reason is None and homework["unknown_batches"] > homework["eligible"]:
@@ -317,8 +333,12 @@ def _observation(exam, pid, events, previous_day, same_day):
     overlap_batches = 0
     overlap_first = overlap_last = None
     if truncated and previous_day:
-        for assigned, known, expected, rows in events:
+        for ev_item in events:
+            assigned, known, expected, rows = ev_item[:4]
+            corr_meta = ev_item[4] if len(ev_item) > 4 else None
             if not (untruncated_start <= assigned < previous_day):
+                continue
+            if _event_excluded_for_exam(db, corr_meta, exam):
                 continue
             if not known or pid not in expected:
                 continue
@@ -472,7 +492,7 @@ def student_homework_analysis(db, scope, subject=None, window_days=14,
             exam["window_mode"] = window_mode
             exam["span_start"] = _semester_start(semester_spans, exam["date"])
             previous_day = prev_by_grade.get(exam["grade"])
-            timeline.append(_observation(exam, pid, events, previous_day, days[exam["date"]] > 1))
+            timeline.append(_observation(exam, pid, events, previous_day, days[exam["date"]] > 1, db=db))
             if exam["date"] is not None and not exam["date_conflict"]:
                 prev_by_grade[exam["grade"]] = exam["date"]
         students.append(_summarize(pid, names.get(pid), aliases.get(pid), [c.label for c in own_classes], timeline,

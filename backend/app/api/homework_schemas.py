@@ -52,6 +52,11 @@ class HomeworkPreviewRequest(BaseModel):
     due_date: Optional[str] = None
     # 批次来源（UI 不采集；E2 订正布置等后续来源按此扩展，默认 teacher）
     source: Optional[str] = None
+    # E2 / #25：普通订正（无小题明细）可选关联考试元数据
+    source_exam_event_id: Optional[int] = None
+    source_exam_name: Optional[str] = None
+    source_exam_date: Optional[str] = None
+    correction_mode: Optional[str] = None
     input: HomeworkInputSpec
 
 
@@ -165,6 +170,17 @@ class HomeworkAssignmentListItem(HomeworkRateStats):
     negative_ids: Optional[List[int]] = None
     # 忘带学生名单（evaluation 含忘带词）；忘带是缺交的子集，绝不改变 missing 计数口径
     forgot_ids: Optional[List[int]] = None
+    # E2 / #25 来源试卷与订正快照元数据（普通作业为空）
+    source: Optional[str] = None
+    source_paper_version_id: Optional[int] = None
+    source_exam_event_id: Optional[int] = None
+    source_exam_name: Optional[str] = None
+    source_exam_date: Optional[str] = None
+    correction_mode: Optional[str] = None
+    source_paper_version_no: Optional[int] = None
+    source_paper_revision: Optional[int] = None
+    source_paper_variant: Optional[str] = None
+    has_correction_items: bool = False
 
 
 class HomeworkAssignmentListResponse(BaseModel):
@@ -174,7 +190,10 @@ class HomeworkAssignmentListResponse(BaseModel):
 
 
 class HomeworkSubmissionOut(HomeworkSubmissionBrief):
-    pass
+    # 仅归属教学班查看订正批次时返回（跨域不泄露私有小题题单进度）
+    correction_item_count: Optional[int] = None
+    correction_corrected_count: Optional[int] = None
+    correction_still_wrong_count: Optional[int] = None
 
 
 class HomeworkAssignmentDetail(HomeworkRateStats):
@@ -190,6 +209,19 @@ class HomeworkAssignmentDetail(HomeworkRateStats):
     due_date: Optional[str] = None
     revision: int
     status: str
+    # E2 / #25 来源试卷与订正快照元数据
+    source: Optional[str] = None
+    source_paper_version_id: Optional[int] = None
+    source_exam_event_id: Optional[int] = None
+    source_exam_name: Optional[str] = None
+    source_exam_date: Optional[str] = None
+    correction_mode: Optional[str] = None
+    source_paper_version_no: Optional[int] = None
+    source_paper_revision: Optional[int] = None
+    source_paper_variant: Optional[str] = None
+    has_correction_items: bool = False
+    snapshot_version: Optional[int] = None
+    paper_regraded: bool = False
     expected_members: List[HomeworkPersonBrief]
     submissions: List[HomeworkSubmissionOut]
 
@@ -452,3 +484,41 @@ class HomeworkStatsExclusionSetRequest(BaseModel):
     teaching_class_id: Optional[int] = None
     person_id: int
     excluded: bool
+
+
+# ────────────────────────────── E2 / #25 订正批次与逐人题单快照 ──────────────────────────────
+
+
+class HomeworkCorrectionPreviewRequest(BaseModel):
+    teaching_class_id: int
+    academic_year_id: Optional[int] = None
+    subject: Optional[str] = None
+    paper_version_id: int
+    correction_mode: str = "personal_loss"
+    unit_ids: Optional[List[str]] = None
+    identity_ids: Optional[List[int]] = None
+    include_zero_loss: bool = False
+    content: Optional[str] = None
+    assigned_date: str
+    due_date: Optional[str] = None
+    initial_status: str = "missing"
+    expected_revision_counter: Optional[int] = None
+
+
+class HomeworkCorrectionConfirmRequest(BaseModel):
+    token: str
+
+
+class HomeworkCorrectionItemUpdate(BaseModel):
+    unit_id: str
+    correction_status: str
+    correction_note: Optional[str] = None
+
+
+class HomeworkCorrectionItemsPatchRequest(BaseModel):
+    revision: int
+    items: List[HomeworkCorrectionItemUpdate]
+
+
+class HomeworkCorrectionSyncConfirmRequest(BaseModel):
+    token: str

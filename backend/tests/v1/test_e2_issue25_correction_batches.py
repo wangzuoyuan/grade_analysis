@@ -1,0 +1,1145 @@
+"""E2 (#25) 自动化测试：从试卷或个人错题布置订正、保存应交名单和逐人题单快照。
+
+覆盖验收与回归：
+1. 两人错题不同、一人全对：personal_loss 只产生 1 个批次、2 人应交，分别看到自己的冻结题单，
+   全对学生默认排除并给出原因；full_paper 按实际范围选人（全班/子集）；selected_units 精准分配；
+   无明细时普通订正（source='correction', correction_mode='manual'）仍可登记且无需种类/专题。
+2. 取消预览（零写入 + confirm 409）、重复点击/超时重试幂等（仅 1 批次）、并发改分（revision_counter
+   递增与原地 data_fingerprint 变化均 409 零写入）、转班（预览→确认间 409；确认后原班快照不受影响
+   且新班 404）、撤销（无编辑干净删除且不动原成绩；已改对或改提交状态后 409 冲突清单）。
+3. 提交状态（HomeworkSubmission）与逐题改对状态（WsHomeworkCorrectionItem.correction_status）
+   严格分离，互不静默修改，且原考试成绩（WsPaperItemScore / ScoreFact）保持不变。
+4. 重新核分差异预览与教师确认同步：确认前原快照不变；确认后递增 snapshot_version，保留历史
+   移出题目（is_active=0）、存活题目的逐题改对状态与已交/请假/已编辑提交状态；支持 subset 成员
+   转班后仍可安全预览同步差异。
+5. 考后订正不混入本场考前作业（homework_correlation / diagnosis correlation / student_homework），
+   但第一场考后订正在第二场考前窗口仍正常计入；他班、他科、跨域 homeroom 均无法读取题单（404）。
+6. 旧库迁移与恢复：0031 → 0032 升级兼容旧 homework_type 与 C1 content 批次、重复升级幂等、
+   SQLite 备份恢复完整性与 foreign_key_check、downgrade 0031 → upgrade head 可逆。
+
+全部使用隔离临时 EXAM_TRACKER_DIR / EXAM_TRACKER_BACKUP_DIR 与 100% 合成数据。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import date, timedelta
+from pathlib import Path
+
+from app.db.models import SessionLocal
+from app.db.workspace_models import (
+    AcademicYear,
+    AdministrativeClass,
+    Enrollment,
+    HomeworkAssignment,
+    HomeworkSubmission,
+    HomeroomTeachingLink,
+    LinkedStudent,
+    ScoreFact,
+    TeachingClass,
+    TeachingClassMember,
+    WorkspaceExamEvent,
+    WsHomeworkCorrectionItem,
+    WsHomeworkCorrectionRevision,
+    WsPaperClassImport,
+    WsPaperItemScore,
+    WsPaperScoringItem,
+    WsPaperStudentResponse,
+    WsPaperVersion,
+    WsStudentAlias,
+    WsStudentIdentity,
+)
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+API_HW = "/api/v1/homework"
+
+
+def _seed_physics_env(db, *, tag="e2", extra_students=None):
+    """创建隔离合成教学环境：高二物理1班（3人：张明/李华/王芳 + 可选额外学生）、
+    高二物理2班（1人）、高二化学1班（1人）、高二1班行政班（与物理1班建立共享关联）。"""
+    ay = AcademicYear(name=f"2026-2027-{tag}", start_date=date(2026, 9, 1), end_date=date(2027, 7, 1))
+    db.add(ay)
+    db.flush()
+
+    ev1 = WorkspaceExamEvent(academic_year_id=ay.id, grade=2, exam_name="期中测试")
+    ev2 = WorkspaceExamEvent(academic_year_id=ay.id, grade=2, exam_name="期末测试")
+    db.add_all([ev1, ev2])
+    db.flush()
+
+    cls1 = TeachingClass(academic_year_id=ay.id, subject="物理", grade=2, label="高二物理1班")
+    cls2 = TeachingClass(academic_year_id=ay.id, subject="物理", grade=2, label="高二物理2班")
+    cls_chem = TeachingClass(academic_year_id=ay.id, subject="化学", grade=2, label="高二化学1班")
+    adm = AdministrativeClass(academic_year_id=ay.id, grade=2, class_num=1, label="高二1班")
+    db.add_all([cls1, cls2, cls_chem, adm])
+    db.flush()
+
+    def _add_t_student(cls, name, sid, exam_date=date(2026, 11, 10), score=80.0, ev=ev1):
+        ident = WsStudentIdentity(data_domain="teaching", display_name=name)
+        db.add(ident)
+        db.flush()
+        db.add(
+            WsStudentAlias(
+                identity_id=ident.id,
+                alias_value=sid,
+                data_domain="teaching",
+                academic_year_id=ay.id,
+                alias_scope=str(ay.id),
+            )
+        )
+        db.add(
+            TeachingClassMember(
+                teaching_class_id=cls.id,
+                identity_id=ident.id,
+                valid_from=date(2026, 9, 1),
+            )
+        )
+        db.add(
+            ScoreFact(
+                data_domain="teaching",
+                academic_year_id=ay.id,
+                subject=cls.subject,
+                exam_event_id=ev.id,
+                exam_name=ev.exam_name,
+                exam_date=exam_date,
+                class_ref_id=cls.id,
+                identity_id=ident.id,
+                score=score,
+            )
+        )
+        return ident.id
+
+    s_zhang = _add_t_student(cls1, "张明", "T001", score=60.0)
+    s_li = _add_t_student(cls1, "李华", "T002", score=70.0)
+    s_wang = _add_t_student(cls1, "王芳", "T003", score=100.0)
+    extras = []
+    for i, (nm, sid) in enumerate(extra_students or [], start=4):
+        extras.append(_add_t_student(cls1, nm, sid, score=75.0 + i))
+
+    s_other_cls = _add_t_student(cls2, "赵六", "T101", score=80.0)
+    s_other_subj = _add_t_student(cls_chem, "孙七", "C001", score=85.0)
+
+    # 行政班映射张明，测试跨域不能读订正题单
+    h_zhang = WsStudentIdentity(data_domain="homeroom", display_name="张明")
+    db.add(h_zhang)
+    db.flush()
+    db.add(
+        WsStudentAlias(
+            identity_id=h_zhang.id,
+            alias_value="H001",
+            data_domain="homeroom",
+            academic_year_id=ay.id,
+            alias_scope=str(ay.id),
+        )
+    )
+    db.add(
+        Enrollment(
+            admin_class_id=adm.id,
+            identity_id=h_zhang.id,
+            valid_from=date(2026, 9, 1),
+            status="active",
+        )
+    )
+    link = HomeroomTeachingLink(
+        academic_year_id=ay.id,
+        admin_class_id=adm.id,
+        teaching_class_id=cls1.id,
+        subject="物理",
+        valid_from=date(2026, 9, 1),
+        share_categories="roster,current_subject_homework",
+        status="active",
+        version=1,
+    )
+    db.add(link)
+    db.flush()
+    db.add(
+        LinkedStudent(
+            link_id=link.id,
+            homeroom_identity_id=h_zhang.id,
+            teaching_identity_id=s_zhang,
+            confirm_basis="manual_confirm:2026-09",
+        )
+    )
+    db.commit()
+
+    return {
+        "ay_id": ay.id,
+        "ev1_id": ev1.id,
+        "ev2_id": ev2.id,
+        "cls1_id": cls1.id,
+        "cls2_id": cls2.id,
+        "cls_chem_id": cls_chem.id,
+        "adm_id": adm.id,
+        "s_zhang": s_zhang,
+        "s_li": s_li,
+        "s_wang": s_wang,
+        "extras": extras,
+        "s_other_cls": s_other_cls,
+        "s_other_subj": s_other_subj,
+        "h_zhang": h_zhang.id,
+    }
+
+
+def _seed_paper(db, env, *, exam_date=date(2026, 11, 10), rev=1):
+    """Q1(满分4), Q2(满分6), Q3(满分10)：
+    - 张明：Q1=0(失4), Q2=6(满), Q3=6(失4) -> 错题 Q1, Q3
+    - 李华：Q1=4(满), Q2=2(失4), Q3=10(满) -> 错题 Q2
+    - 王芳：Q1=4(满), Q2=6(满), Q3=10(满) -> 全对（无失分）
+    """
+    pv = WsPaperVersion(
+        academic_year_id=env["ay_id"],
+        exam_event_id=env["ev1_id"],
+        exam_name="期中测试",
+        exam_date=exam_date,
+        subject="物理",
+        paper_variant="A卷",
+        version_no=1,
+        revision_counter=rev,
+        status="confirmed",
+    )
+    db.add(pv)
+    db.flush()
+
+    ci = WsPaperClassImport(
+        paper_version_id=pv.id,
+        teaching_class_id=env["cls1_id"],
+        academic_year_id=env["ay_id"],
+        exam_event_id=env["ev1_id"],
+        filename="synthetic_scores.xlsx",
+        file_format="xlsx",
+        content_digest="digest-v1",
+        status="confirmed",
+    )
+    db.add(ci)
+    db.flush()
+
+    it1 = WsPaperScoringItem(
+        paper_version_id=pv.id,
+        item_id="q1",
+        col_key="c1",
+        source_col_index=1,
+        source_label="第1题",
+        question_no="1",
+        max_points=4.0,
+        max_points_source="paper_text",
+        max_points_evidence="卷面第1页标注4分",
+        paper_path="P1",
+        reference_answer="B",
+        primary_kp="牛顿第二定律",
+        review_status="confirmed",
+        scoring_mode="regular",
+        sort_order=1,
+    )
+    it2 = WsPaperScoringItem(
+        paper_version_id=pv.id,
+        item_id="q2",
+        col_key="c2",
+        source_col_index=2,
+        source_label="第2题",
+        question_no="2",
+        max_points=6.0,
+        max_points_source="paper_text",
+        max_points_evidence="卷面第1页标注6分",
+        paper_path="P1",
+        reference_answer="C",
+        primary_kp="动能定理",
+        review_status="confirmed",
+        scoring_mode="regular",
+        sort_order=2,
+    )
+    it3 = WsPaperScoringItem(
+        paper_version_id=pv.id,
+        item_id="q3",
+        col_key="c3",
+        source_col_index=3,
+        source_label="第3题",
+        question_no="3",
+        max_points=10.0,
+        max_points_source="teacher_manual",
+        max_points_evidence="评分细则10分",
+        paper_path="P2",
+        reference_answer="v=2m/s",
+        primary_kp="动量守恒",
+        review_status="confirmed",
+        scoring_mode="regular",
+        sort_order=3,
+    )
+    db.add_all([it1, it2, it3])
+    db.flush()
+
+    score_map = {
+        env["s_zhang"]: ("张明", "T001", [(it1, 0.0, "zero", "A"), (it2, 6.0, "scored", "C"), (it3, 6.0, "scored", "v=1m/s")]),
+        env["s_li"]: ("李华", "T002", [(it1, 4.0, "scored", "B"), (it2, 2.0, "scored", "D"), (it3, 10.0, "scored", "v=2m/s")]),
+        env["s_wang"]: ("王芳", "T003", [(it1, 4.0, "scored", "B"), (it2, 6.0, "scored", "C"), (it3, 10.0, "scored", "v=2m/s")]),
+    }
+    created_scores = {}
+    for row_idx, (pid, (nm, sid, tuples)) in enumerate(score_map.items(), start=1):
+        resp = WsPaperStudentResponse(
+            paper_version_id=pv.id,
+            class_import_id=ci.id,
+            teaching_class_id=env["cls1_id"],
+            identity_id=pid,
+            row_index=row_idx,
+            student_name=nm,
+            student_id_text=sid,
+            match_status="matched",
+            row_status="committed",
+            reported_total=sum(t[1] for t in tuples),
+        )
+        db.add(resp)
+        db.flush()
+        for it, sc, st, ans in tuples:
+            row = WsPaperItemScore(
+                paper_version_id=pv.id,
+                response_id=resp.id,
+                scoring_item_id=it.id,
+                identity_id=pid,
+                score=sc,
+                score_status=st,
+                raw_answer=ans,
+                raw_score_text=str(int(sc)),
+            )
+            db.add(row)
+            db.flush()
+            created_scores[(pid, it.item_id)] = row.id
+
+    db.commit()
+    return {"pv_id": pv.id, "ci_id": ci.id, "items": {"q1": it1.id, "q2": it2.id, "q3": it3.id}, "scores": created_scores}
+
+
+def test_personal_loss_single_batch_and_full_paper_and_manual(client):
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="t1")
+        paper = _seed_paper(db, env)
+    finally:
+        db.close()
+
+    # 1. 查询可关联试卷
+    r_papers = client.get(
+        f"{API_HW}/correction/papers",
+        params={"teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_papers.status_code == 200, r_papers.text
+    papers = r_papers.json()["papers"]
+    assert len(papers) == 1
+    assert papers[0]["id"] == paper["pv_id"]
+    assert len(papers[0]["units"]) == 3
+
+    # 2. personal_loss 预览：两人错题不同、王芳全对默认排除
+    r_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    prev = r_prev.json()
+    assert prev["can_confirm"] is True
+    assert prev["expected_student_count"] == 2
+    assert prev["excluded_student_count"] == 1
+    assert prev["excluded_students"][0]["identity_id"] == env["s_wang"]
+    by_pid = {s["identity_id"]: s for s in prev["students"]}
+    assert [it["item_id"] for it in by_pid[env["s_zhang"]]["items"]] == ["q1", "q3"]
+    assert [it["item_id"] for it in by_pid[env["s_li"]]["items"]] == ["q2"]
+
+    # 确认创建：仅产生 1 个批次，2 名应交
+    r_conf = client.post(f"{API_HW}/correction/confirm", json={"token": prev["token"]})
+    assert r_conf.status_code == 200, r_conf.text
+    conf = r_conf.json()
+    assert conf["expected_count"] == 2
+    assert conf["total_item_count"] == 3
+    assert conf["idempotent_replay"] is False
+    aid = conf["assignment_id"]
+
+    # DB 核验：仅 1 个 HomeworkAssignment，homework_type 为 NULL，source='correction'
+    db = SessionLocal()
+    try:
+        rows = db.query(HomeworkAssignment).filter(HomeworkAssignment.source == "correction").all()
+        assert len(rows) == 1
+        assert rows[0].homework_type is None
+        assert rows[0].source_paper_version_id == paper["pv_id"]
+        assert rows[0].correction_mode == "personal_loss"
+    finally:
+        db.close()
+
+    # 分别查看各自题单；王芳（全对未应交）返回 404
+    r_z = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_z.status_code == 200, r_z.text
+    assert [x["label"] for x in r_z.json()["items"]] == ["1", "3"] or len(r_z.json()["items"]) == 2
+    assert r_z.json()["items"][0]["primary_kp_snapshot"] == "牛顿第二定律"
+    assert r_z.json()["items"][0]["reference_answer_snapshot"] == "B"
+    assert r_z.json()["items"][0]["raw_answer_snapshot"] == "A"
+
+    r_l = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_li']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_l.status_code == 200
+    assert len(r_l.json()["items"]) == 1
+    assert r_l.json()["items"][0]["primary_kp_snapshot"] == "动能定理"
+
+    r_w = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_wang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_w.status_code == 404
+
+    # 3. full_paper & selected_units 模式按实际范围选人
+    r_sel = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "selected_units",
+            "unit_ids": ["q1"],
+            "content": "第1题专项订正",
+            "assigned_date": "2026-11-12",
+        },
+    )
+    assert r_sel.status_code == 200, r_sel.text
+    assert r_sel.json()["expected_student_count"] == 3
+    assert all([it["item_id"] for it in s["items"]] == ["q1"] for s in r_sel.json()["students"])
+
+    r_full = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "full_paper",
+            "content": "期中全卷订正",
+            "assigned_date": "2026-11-12",
+        },
+    )
+    assert r_full.status_code == 200, r_full.text
+    assert r_full.json()["expected_student_count"] == 3
+    assert all(s["item_count"] == 3 for s in r_full.json()["students"])
+
+    r_sub = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "full_paper",
+            "identity_ids": [env["s_wang"]],
+            "content": "王芳全卷复核",
+            "assigned_date": "2026-11-12",
+        },
+    )
+    assert r_sub.status_code == 200, r_sub.text
+    assert r_sub.json()["expected_student_count"] == 1
+    assert r_sub.json()["students"][0]["identity_id"] == env["s_wang"]
+
+    # 4. 无明细普通订正（manual）仍可登记，无需种类或专题
+    r_man_prev = client.post(
+        f"{API_HW}/preview",
+        json={
+            "mode": "teaching",
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "content": "随堂小测订正",
+            "source": "correction",
+            "correction_mode": "manual",
+            "source_exam_name": "随堂小测",
+            "source_exam_date": "2026-11-13",
+            "assigned_date": "2026-11-14",
+            "input": {"kind": "full", "exceptions": []},
+        },
+    )
+    assert r_man_prev.status_code == 200, r_man_prev.text
+    r_man_conf = client.post(f"{API_HW}/confirm", json={"token": r_man_prev.json()["token"]})
+    assert r_man_conf.status_code == 200, r_man_conf.text
+    man_aid = r_man_conf.json()["assignment_id"]
+    db = SessionLocal()
+    try:
+        m = db.get(HomeworkAssignment, man_aid)
+        assert m.source == "correction"
+        assert m.correction_mode == "manual"
+        assert m.source_paper_version_id is None
+        assert m.homework_type is None
+        assert m.source_exam_name == "随堂小测"
+    finally:
+        db.close()
+
+
+def test_cancel_idempotency_concurrent_regrade_transfer_and_revoke(client):
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="t2")
+        paper = _seed_paper(db, env)
+    finally:
+        db.close()
+
+    # 1. 取消预览：零写入 + 确认被 409 拒绝
+    p1 = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    ).json()
+    rc = client.post(f"{API_HW}/correction/preview/{p1['token']}/cancel")
+    assert rc.status_code == 200 and rc.json()["status"] == "cancelled"
+    assert client.post(f"{API_HW}/correction/confirm", json={"token": p1["token"]}).status_code == 409
+    db = SessionLocal()
+    try:
+        assert (
+            db.query(HomeworkAssignment)
+            .filter(HomeworkAssignment.class_ref_id == env["cls1_id"])
+            .count()
+            == 0
+        )
+    finally:
+        db.close()
+
+    # 2. 并发改分（原地改 WsPaperItemScore，不改 revision_counter）→ confirm 409 零写入
+    p2 = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    ).json()
+    db = SessionLocal()
+    try:
+        sc_row = db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q1")])
+        sc_row.score = 4.0
+        sc_row.score_status = "scored"
+        db.commit()
+    finally:
+        db.close()
+    assert client.post(f"{API_HW}/correction/confirm", json={"token": p2["token"]}).status_code == 409
+    db = SessionLocal()
+    try:
+        assert (
+            db.query(HomeworkAssignment)
+            .filter(HomeworkAssignment.class_ref_id == env["cls1_id"])
+            .count()
+            == 0
+        )
+        # 还原得分
+        sc_row = db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q1")])
+        sc_row.score = 0.0
+        sc_row.score_status = "zero"
+        db.commit()
+    finally:
+        db.close()
+
+    # 3. 并发修订 revision_counter → confirm 409 零写入
+    p3 = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    ).json()
+    db = SessionLocal()
+    try:
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 2
+        db.commit()
+    finally:
+        db.close()
+    assert client.post(f"{API_HW}/correction/confirm", json={"token": p3["token"]}).status_code == 409
+
+    # 4. 重复点击 / 超时重试：同 token 确认两次幂等返回同一批次
+    p4 = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    ).json()
+    c1 = client.post(f"{API_HW}/correction/confirm", json={"token": p4["token"]})
+    c2 = client.post(f"{API_HW}/correction/confirm", json={"token": p4["token"]})
+    assert c1.status_code == 200 and c2.status_code == 200
+    assert c1.json()["assignment_id"] == c2.json()["assignment_id"]
+    assert c1.json()["idempotent_replay"] is False
+    assert c2.json()["idempotent_replay"] is True
+    aid = c1.json()["assignment_id"]
+
+    # 5. 撤销：未编辑干净批次可直接删除且原成绩不受影响
+    r_del = client.delete(
+        f"{API_HW}/assignments/{aid}",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_del.status_code == 200, r_del.text
+    db = SessionLocal()
+    try:
+        assert (
+            db.query(HomeworkAssignment)
+            .filter(HomeworkAssignment.id == aid)
+            .count()
+            == 0
+        )
+        assert (
+            db.query(WsHomeworkCorrectionItem)
+            .filter(WsHomeworkCorrectionItem.assignment_id == aid)
+            .count()
+            == 0
+        )
+        assert (
+            db.query(WsHomeworkCorrectionRevision)
+            .filter(WsHomeworkCorrectionRevision.assignment_id == aid)
+            .count()
+            == 0
+        )
+        assert db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q1")]).score == 0.0
+    finally:
+        db.close()
+
+    # 6. 转班：预览→确认之间转班拦截 409
+    p5 = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    ).json()
+    db = SessionLocal()
+    try:
+        m_wang = (
+            db.query(TeachingClassMember)
+            .filter_by(teaching_class_id=env["cls1_id"], identity_id=env["s_wang"])
+            .one()
+        )
+        m_wang.valid_to = date(2026, 11, 10)
+        db.commit()
+    finally:
+        db.close()
+    assert client.post(f"{API_HW}/correction/confirm", json={"token": p5["token"]}).status_code == 409
+
+
+def test_separation_immutability_regrade_sync_and_cross_scope_isolation(client):
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="t3")
+        paper = _seed_paper(db, env)
+    finally:
+        db.close()
+
+    prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-11",
+        },
+    ).json()
+    aid = client.post(f"{API_HW}/correction/confirm", json={"token": prev["token"]}).json()["assignment_id"]
+
+    # 1. 他班 / 他科 / 跨域 homeroom 均无法读取题单或同步
+    assert (
+        client.get(
+            f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+            params={"mode": "teaching", "teaching_class_id": env["cls2_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+            params={"mode": "teaching", "teaching_class_id": env["cls_chem_id"], "academic_year_id": env["ay_id"], "subject": "化学"},
+        ).status_code
+        == 404
+    )
+    # 绑定当前测试行政班（否则 resolve_workspace_context 会报 409 未配置）
+    from app.db.models import HomeworkSetting, Teacher
+    db = SessionLocal()
+    try:
+        db.merge(HomeworkSetting(key="active_grade", value="2"))
+        t = db.query(Teacher).first()
+        t.target_class_high2 = 1
+        db.commit()
+    finally:
+        db.close()
+    r_hr_items = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['h_zhang']}/correction-items",
+        params={"mode": "homeroom", "class_id": env["adm_id"], "academic_year_id": env["ay_id"]},
+    )
+    assert r_hr_items.status_code == 404, r_hr_items.text
+    assert (
+        client.get(
+            f"{API_HW}/correction/papers",
+            params={"teaching_class_id": env["cls2_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        ).json()["papers"]
+        == []
+    )
+    # 跨域 detail 不泄露 source_paper_version_id 与逐题进度
+    r_hr_detail = client.get(
+        f"{API_HW}/assignments/{aid}",
+        params={"mode": "homeroom", "class_id": env["adm_id"], "academic_year_id": env["ay_id"]},
+    )
+    assert r_hr_detail.status_code == 200
+    assert r_hr_detail.json()["source_paper_version_id"] is None
+    assert r_hr_detail.json()["has_correction_items"] is False
+
+    # 2. 提交与逐题改对严格分离，原考试成绩不动
+    detail = client.get(
+        f"{API_HW}/assignments/{aid}",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    ).json()
+    # 先把张明与李华都标记为「已交」
+    r_patch_sub = client.patch(
+        f"{API_HW}/assignments/{aid}",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        json={
+            "revision": detail["revision"],
+            "rows": [
+                {"person_id": env["s_zhang"], "status": "submitted"},
+                {"person_id": env["s_li"], "status": "submitted"},
+            ],
+        },
+    )
+    assert r_patch_sub.status_code == 200, r_patch_sub.text
+
+    z_items = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    ).json()
+    assert z_items["submission_status"] == "submitted"
+    assert all(it["correction_status"] == "pending" for it in z_items["items"])
+
+    # 把张明 Q3 标为「已改对」，验证不改变提交状态和原分数
+    q3_uid = next(it["unit_id"] for it in z_items["items"] if it["question_no"] == "3")
+    r_patch_item = client.patch(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        json={
+            "revision": z_items["assignment_revision"],
+            "items": [{"unit_id": q3_uid, "correction_status": "corrected", "correction_note": "思路清晰"}],
+        },
+    )
+    assert r_patch_item.status_code == 200, r_patch_item.text
+
+    # 已编辑后撤销被 409 拦住
+    assert (
+        client.delete(
+            f"{API_HW}/assignments/{aid}",
+            params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        ).status_code
+        == 409
+    )
+
+    # 3. 重新核分：
+    #    - 张明 Q1 改为满分 4（原失分题应移出，但 Q3 仍失分且保留 corrected）
+    #    - 李华 Q2 改为满分 6（全对，但因李华已交，应保留在应交名单与已交状态！）
+    #    - 王芳 Q1 改为 0 分（新增应交学生）
+    db = SessionLocal()
+    try:
+        db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q1")]).score = 4.0
+        db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q1")]).score_status = "scored"
+        db.get(WsPaperItemScore, paper["scores"][(env["s_li"], "q2")]).score = 6.0
+        db.get(WsPaperItemScore, paper["scores"][(env["s_wang"], "q1")]).score = 0.0
+        db.get(WsPaperItemScore, paper["scores"][(env["s_wang"], "q1")]).score_status = "zero"
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 2
+        db.commit()
+    finally:
+        db.close()
+
+    # 确认同步前，原快照不变，但 detail 标记 paper_regraded=True
+    d_before = client.get(
+        f"{API_HW}/assignments/{aid}",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    ).json()
+    assert d_before["paper_regraded"] is True
+    z_before = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    ).json()
+    assert len(z_before["items"]) == 2
+
+    # 差异预览
+    r_sp = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/preview",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_sp.status_code == 200, r_sp.text
+    sp = r_sp.json()
+    assert sp["has_changes"] is True
+    assert [x["person_id"] for x in sp["added_students"]] == [env["s_wang"]]
+    assert [x["person_id"] for x in sp["removed_students"]] == [env["s_li"]]
+    assert sp["removed_students"][0]["will_preserve_submitted"] is True
+    assert len(sp["student_diffs"]) == 1
+    assert sp["student_diffs"][0]["person_id"] == env["s_zhang"]
+    assert len(sp["student_diffs"][0]["removed_items"]) == 1
+
+    # 教师确认同步
+    r_sc = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/confirm",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        json={"token": sp["token"]},
+    )
+    assert r_sc.status_code == 200, r_sc.text
+    assert r_sc.json()["snapshot_version"] == 2
+    assert r_sc.json()["expected_count"] == 3  # 张明 + 王芳 + 保留已交的李华
+
+    # 张明：Q3 仍在且保留 corrected；Q1 移入 removed_items（is_active=0）
+    z_after = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    ).json()
+    assert z_after["snapshot_version"] == 2
+    assert len(z_after["items"]) == 1
+    assert z_after["items"][0]["correction_status"] == "corrected"
+    assert len(z_after["removed_items"]) == 1
+    assert z_after["removed_items"][0]["removed_at_revision"] == 2
+    assert len(z_after["revision_history"]) == 2
+
+    # 李华：仍保留已交状态，题目归档至历史
+    l_after = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_li']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    ).json()
+    assert l_after["submission_status"] == "submitted"
+    assert len(l_after["items"]) == 0
+    assert len(l_after["removed_items"]) == 1
+
+    # 4. 确认后转班：张明从物理1班转到物理2班
+    #    - 物理1班原批次快照与题单完整保留
+    #    - 物理2班无权读取原批次或题单（404）
+    db = SessionLocal()
+    try:
+        m_z = (
+            db.query(TeachingClassMember)
+            .filter_by(teaching_class_id=env["cls1_id"], identity_id=env["s_zhang"])
+            .one()
+        )
+        m_z.valid_to = date(2026, 11, 12)
+        db.add(
+            TeachingClassMember(
+                teaching_class_id=env["cls2_id"],
+                identity_id=env["s_zhang"],
+                valid_from=date(2026, 11, 13),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    assert (
+        client.get(
+            f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+            params={"mode": "teaching", "teaching_class_id": env["cls2_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+        ).status_code
+        == 404
+    )
+    z_still = client.get(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert z_still.status_code == 200
+    assert len(z_still.json()["items"]) == 1
+    assert z_still.json()["items"][0]["correction_status"] == "corrected"
+
+    # 5. subset 订正：学生转班（且已无当前班考试/名册记录）后仍可安全预览重新核分差异（不触发 404 ResourceOutOfScope）
+    sub_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "identity_ids": [env["s_wang"]],
+            "content": "王芳个人订正",
+            "assigned_date": "2026-11-12",
+        },
+    )
+    assert sub_prev.status_code == 200, sub_prev.text
+    sub_aid = client.post(f"{API_HW}/correction/confirm", json={"token": sub_prev.json()["token"]}).json()["assignment_id"]
+    db = SessionLocal()
+    try:
+        m_w = (
+            db.query(TeachingClassMember)
+            .filter_by(teaching_class_id=env["cls1_id"], identity_id=env["s_wang"])
+            .one()
+        )
+        m_w.valid_to = date(2026, 11, 12)
+        # 模拟考试后核分修正：王芳的 Q1 被改回满分（已无失分题）且已离班
+        db.get(WsPaperItemScore, paper["scores"][(env["s_wang"], "q1")]).score = 4.0
+        db.get(WsPaperItemScore, paper["scores"][(env["s_wang"], "q1")]).score_status = "scored"
+        db.commit()
+    finally:
+        db.close()
+    r_sub_sync = client.post(
+        f"{API_HW}/assignments/{sub_aid}/correction-sync/preview",
+        params={"mode": "teaching", "teaching_class_id": env["cls1_id"], "academic_year_id": env["ay_id"], "subject": "物理"},
+    )
+    assert r_sub_sync.status_code == 200, r_sub_sync.text
+    assert [x["person_id"] for x in r_sub_sync.json()["removed_students"]] == [env["s_wang"]]
+
+
+def test_post_exam_correction_excluded_from_pre_exam_homework(client):
+    """考后订正不混入本场考前作业，但上一场订正在下一场考前窗口仍正常计入。"""
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="t4", extra_students=[("陈一", "T004"), ("周二", "T005")])
+        paper = _seed_paper(db, env, exam_date=date(2026, 11, 10))
+        # 为 5 人补充期末测试（2026-12-10）成绩
+        for idx, pid in enumerate([env["s_zhang"], env["s_li"], env["s_wang"], *env["extras"]], start=1):
+            db.add(
+                ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=env["ay_id"],
+                    subject="物理",
+                    exam_event_id=env["ev2_id"],
+                    exam_name="期末测试",
+                    exam_date=date(2026, 12, 10),
+                    class_ref_id=env["cls1_id"],
+                    identity_id=pid,
+                    score=60.0 + idx * 8.0,
+                )
+            )
+        # 1) 考前普通作业（2026-11-05，全交）
+        a_pre = HomeworkAssignment(
+            data_domain="teaching",
+            class_ref_id=env["cls1_id"],
+            academic_year_id=env["ay_id"],
+            subject="物理",
+            content="考前练习",
+            source="teacher",
+            assigned_date=date(2026, 11, 5),
+            batch_token="pre-exam-normal-1",
+            expected_members_json=json.dumps([env["s_zhang"], env["s_li"], env["s_wang"], *env["extras"]]),
+            revision=1,
+            status="active",
+        )
+        # 2) 本场（期中测试）考后订正，故意填到考前日期 2026-11-08 模拟倒填/月精度窗口
+        a_corr_backdated = HomeworkAssignment(
+            data_domain="teaching",
+            class_ref_id=env["cls1_id"],
+            academic_year_id=env["ay_id"],
+            subject="物理",
+            content="期中测试 订正",
+            source="correction",
+            source_paper_version_id=paper["pv_id"],
+            source_exam_event_id=env["ev1_id"],
+            source_exam_name="期中测试",
+            source_exam_date=date(2026, 11, 10),
+            correction_mode="personal_loss",
+            assigned_date=date(2026, 11, 8),
+            batch_token="corr-midterm-backdated",
+            expected_members_json=json.dumps([env["s_zhang"], env["s_li"]]),
+            revision=1,
+            status="active",
+        )
+        # 3) 正常考后（2026-11-12）布置的期中订正：不进期中考前，但应计入期末考前窗口
+        a_corr_after = HomeworkAssignment(
+            data_domain="teaching",
+            class_ref_id=env["cls1_id"],
+            academic_year_id=env["ay_id"],
+            subject="物理",
+            content="期中测试 考后订正",
+            source="correction",
+            source_paper_version_id=paper["pv_id"],
+            source_exam_event_id=env["ev1_id"],
+            source_exam_name="期中测试",
+            source_exam_date=date(2026, 11, 10),
+            correction_mode="personal_loss",
+            assigned_date=date(2026, 11, 12),
+            batch_token="corr-midterm-after",
+            expected_members_json=json.dumps([env["s_zhang"], env["s_li"]]),
+            revision=1,
+            status="active",
+        )
+        db.add_all([a_pre, a_corr_backdated, a_corr_after])
+        db.flush()
+        # 该倒填订正标为缺交：如果误混入考前窗口，张明提交率会从 1.0 降为 0.5
+        db.add(
+            HomeworkSubmission(
+                assignment_id=a_corr_backdated.id,
+                person_id=env["s_zhang"],
+                submission_status="missing",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # 1) homework_correlation：张明在「期中测试」的提交率必须为 1.0（排除本场订正）
+    r_hc = client.get(
+        f"{API_HW}/correlation",
+        params={
+            "mode": "teaching",
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "exam_name": "期中测试",
+        },
+    )
+    assert r_hc.status_code == 200, r_hc.text
+    pairs_mid = {p["person_id"]: p["x"] for p in r_hc.json()["pairs"]}
+    assert pairs_mid[env["s_zhang"]] == 1.0
+
+    # 2) diagnosis/correlation：期中测试考前窗口排除本场订正 → 张明 x == 1.0
+    r_dc = client.get(
+        "/api/v1/teaching/diagnosis/correlation",
+        params={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "exam_name": "期中测试",
+            "window_days": 14,
+            "metric": "subject:物理",
+        },
+    )
+    assert r_dc.status_code == 200, r_dc.text
+    dc_pairs = {p["person_id"]: p["x"] for p in r_dc.json()["pairs"]}
+    assert dc_pairs[env["s_zhang"]] == 1.0
+
+    # 3) student_homework：期中测试排除本场订正（eligible=1）；期末测试包含上一场（期中）订正
+    r_sh = client.get(
+        "/api/v1/teaching/diagnosis/homework-students",
+        params={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "person_id": env["s_zhang"],
+            "window_days": 30,
+            "window_mode": "between_exams",
+        },
+    )
+    assert r_sh.status_code == 200, r_sh.text
+    timeline = {pt["exam_name"]: pt for pt in r_sh.json()["students"][0]["timeline"]}
+    assert timeline["期中测试"]["homework"]["eligible"] == 1
+    assert timeline["期中测试"]["homework"]["missing"] == 0
+    assert timeline["期末测试"]["homework"]["eligible"] == 1
+    assert timeline["期末测试"]["homework"]["submitted"] == 1
+
+
+def test_migration_0031_to_0032_idempotent_backup_restore_and_downgrade():
+    """旧库 0031 → 0032 升级兼容旧批次、幂等重跑、备份恢复完整性及可逆降级。"""
+    def _alembic(data_dir: Path, *args: str):
+        env = dict(os.environ)
+        env["EXAM_TRACKER_DIR"] = str(data_dir)
+        env["EXAM_TRACKER_BACKUP_DIR"] = str(data_dir / "backups")
+        proc = subprocess.run(
+            [sys.executable, "-m", "alembic", *args],
+            cwd=BACKEND_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, f"alembic {args} failed:\n{proc.stdout}\n{proc.stderr}"
+
+    with tempfile.TemporaryDirectory(prefix="exam-tracker-e2-mig-") as tmp:
+        data_dir = Path(tmp) / "data"
+        data_dir.mkdir(parents=True)
+        db_path = data_dir / "db.sqlite"
+
+        # 建到 0031，写入旧版 homework_assignment（含旧种类与 C1 内容两种）
+        _alembic(data_dir, "upgrade", "0031")
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute(
+                "INSERT INTO academic_year (id, name, start_date, end_date) "
+                "VALUES (1, '2026-2027', '2026-09-01', '2027-07-01')"
+            )
+            con.execute(
+                "INSERT INTO homework_assignment "
+                "(id, data_domain, class_ref_id, academic_year_id, subject, homework_type, content, source, "
+                "assigned_date, batch_token, expected_members_json, revision, status) VALUES "
+                "(1, 'teaching', 10, 1, '物理', '日常作业', NULL, 'teacher', '2026-10-01', 'legacy-1', '[]', 1, 'active'),"
+                "(2, 'teaching', 10, 1, '物理', NULL, '练习册第42页', 'teacher', '2026-10-02', 'c1-1', '[]', 1, 'active')"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # 升级至 0032 + 重复执行幂等
+        _alembic(data_dir, "upgrade", "head")
+        _alembic(data_dir, "upgrade", "head")
+
+        con = sqlite3.connect(str(db_path))
+        try:
+            rows = con.execute(
+                "SELECT id, homework_type, content, source, source_paper_version_id, source_include_zero_loss "
+                "FROM homework_assignment ORDER BY id"
+            ).fetchall()
+            assert rows == [
+                (1, "日常作业", None, "teacher", None, 0),
+                (2, None, "练习册第42页", "teacher", None, 0),
+            ]
+            assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            con.close()
+
+        # 备份与恢复完整性
+        bak_path = Path(tmp) / "db.backup.sqlite"
+        shutil.copy2(db_path, bak_path)
+        restore_path = Path(tmp) / "db.restored.sqlite"
+        shutil.copy2(bak_path, restore_path)
+        con = sqlite3.connect(str(restore_path))
+        try:
+            tables = {
+                r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            assert "ws_homework_correction_item" in tables
+            assert "ws_homework_correction_revision" in tables
+            assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            con.close()
+
+        # 可逆降级到 0031 再升回 head
+        _alembic(data_dir, "downgrade", "0031")
+        con = sqlite3.connect(str(db_path))
+        try:
+            tables = {
+                r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            assert "ws_homework_correction_item" not in tables
+            assert "ws_homework_correction_revision" not in tables
+            cols = {r[1] for r in con.execute("PRAGMA table_info(homework_assignment)").fetchall()}
+            assert "source_paper_version_id" not in cols
+            assert con.execute("SELECT COUNT(*) FROM homework_assignment").fetchone()[0] == 2
+            assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            con.close()
+
+        _alembic(data_dir, "upgrade", "head")
