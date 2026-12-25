@@ -634,3 +634,54 @@ test('P2 实跑：刷新页面可恢复活跃任务与上次通过结果；非�
   assert.ok(findByTestId(h2.getTree(), 'items-preview'), '刷新后应恢复上次通过结果')
   assert.ok(findByTestId(h2.getTree(), 'open-d3-review'), '恢复的结果应可直接进入核对页')
 })
+
+test('同卷重生成任务后丢弃旧校验和文件读取，新任务仍可校验', async () => {
+  const item = { item_id: 'I001', source_label: '第一题' }
+  const oldPreview = deferred()
+  const oldFile = deferred()
+  let seq = 0
+  const result = task_id => ({
+    ok: true, task_id, issues: [], summary: 'ok', verifiable_total: false, verified_total: null,
+    payload: { task_id, items: [{ ...item, max_points: 4, points_source: 'paper', reference_answer: task_id }] },
+  })
+  const mocks = {
+    fetchItemAnalysisOverview: async () => ({
+      paper_versions: [{ id: 10, paper_variant: 'A卷', version_no: 1, status: 'draft' }],
+    }),
+    fetchPaperReview: async () => makeReview(10, 'A卷', [item]),
+    generatePaperPrompt: async req => ({
+      task: { task_id: 'T' + ++seq, items: req.columns },
+      prompt: 'PROMPT', warnings: [], item_count: 1, prompt_chars: 6,
+    }),
+    previewPaperResult: async task => task.task_id === 'T1' ? oldPreview.promise : result(task.task_id),
+  }
+  const h = mountPanel({ mocks, search: '?paper_version_id=10&exam_key=event:1' })
+  const get = id => findByTestId(h.getTree(), id)
+  const click = async id => {
+    assert.ok(!get(id).props.disabled, id)
+    get(id).props.onClick()
+    await h.settle()
+  }
+  await h.settle()
+  await click('generate-prompt')
+  get('response-input').props.onChange({ target: { value: '{}' } })
+  await h.settle()
+  await click('validate-response')
+  get('response-file').props.onChange({ target: { files: [
+    { name: 'old.json', size: 2, arrayBuffer: () => oldFile.promise },
+  ] } })
+  await click('generate-prompt')
+  assert.equal(seq, 2)
+  assert.equal(get('validate-response').props.disabled, false)
+  oldPreview.resolve(result('T1'))
+  oldFile.resolve(new Uint8Array([123, 125]).buffer)
+  await h.settle()
+  assert.equal(get('items-preview'), null)
+  assert.equal(get('open-d3-review'), null)
+  assert.equal(get('response-input').props.value, '')
+  get('response-input').props.onChange({ target: { value: '{}' } })
+  await h.settle()
+  await click('validate-response')
+  assert.ok(get('items-preview'))
+  assert.ok(get('open-d3-review'))
+})

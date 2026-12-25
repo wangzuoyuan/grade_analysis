@@ -175,6 +175,7 @@ export function ExternalAiParsePanel() {
   // 请求序号：切换关联卷/解除关联时递增，丢弃所有在途迟到的加载、生成与校验响应
   const linkedReqIdRef = useRef(0)
   const genReqIdRef = useRef(0)
+  const fileReqIdRef = useRef(0)
   const previewReqIdRef = useRef(0)
   const [urlReady, setUrlReady] = useState(false)
 
@@ -189,12 +190,17 @@ export function ExternalAiParsePanel() {
 
   function resetTaskAndCandidateState() {
     genReqIdRef.current += 1
-    previewReqIdRef.current += 1
     setGenBusy(false)
-    setPreviewBusy(false)
     setGen(null)
     setGenPaperVersionId(null)
     setGenError(null)
+    resetCandidateState()
+  }
+
+  function resetCandidateState() {
+    previewReqIdRef.current += 1
+    fileReqIdRef.current += 1
+    setPreviewBusy(false)
     setPreview(null)
     setPreviewError(null)
     setLastValid(null)
@@ -360,13 +366,8 @@ export function ExternalAiParsePanel() {
       setGen(res)
       setGenPaperVersionId(originPaperVersionId)
       saveActiveTask(originPaperVersionId, res)
-      setPreview(null)
-      setPreviewError(null)
-      setLastValid(null)
-      setShowReviewPanel(false)
-      setResponseText('')
-      setResponseFileName(null)
-      setReviewKey(k => k + 1)
+      // 同一试卷也可以生成新任务，旧任务的校验和文件读取不能回填新任务。
+      resetCandidateState()
     } catch (err) {
       if (reqId !== genReqIdRef.current) return
       setGenError(err instanceof PaperChannelError ? err.message : '生成失败，请稍后重试')
@@ -395,6 +396,7 @@ export function ExternalAiParsePanel() {
   }
 
   function handleFile(file: File | null) {
+    const reqId = ++fileReqIdRef.current
     setFileError(null)
     if (!file) return
     if (file.size > MAX_RESPONSE_BYTES) {
@@ -404,11 +406,15 @@ export function ExternalAiParsePanel() {
     file
       .arrayBuffer()
       .then(buf => {
+        if (reqId !== fileReqIdRef.current) return
         const text = decodeStrictUtf8(buf)
         setResponseText(text)
         setResponseFileName(file.name)
       })
-      .catch(() => setFileError('文件读取失败，请确认是 UTF-8 编码的文本文件（检测到非法 UTF-8 字节）'))
+      .catch(() => {
+        if (reqId !== fileReqIdRef.current) return
+        setFileError('文件读取失败，请确认是 UTF-8 编码的文本文件（检测到非法 UTF-8 字节）')
+      })
   }
 
   async function handlePreview() {
@@ -425,6 +431,10 @@ export function ExternalAiParsePanel() {
     try {
       const res = await previewPaperResult(activeTask, responseText)
       if (reqId !== previewReqIdRef.current) return
+      if (res.ok && (res.task_id !== activeTask.task_id || res.payload?.task_id !== activeTask.task_id)) {
+        setPreviewError('校验结果与当前任务不一致，请重新校验')
+        return
+      }
       setPreview(res)
       if (res.ok && res.payload) {
         const record: LastValidResult = {
@@ -571,9 +581,9 @@ export function ExternalAiParsePanel() {
   }
 
   const shownItemsSource: { payload: Record<string, unknown> | null; label: string } =
-    preview?.ok && preview.payload
+    gen && preview?.ok && preview.task_id === gen.task.task_id && preview.payload
       ? { payload: preview.payload, label: '本次校验通过的解析结果（未写入正式数据）' }
-      : lastValid
+      : gen && lastValid && lastValid.task_id === gen.task.task_id
         ? { payload: lastValid.payload, label: '上次校验通过的结果（本场保留，未写入正式数据）' }
         : { payload: null, label: '' }
 
@@ -809,6 +819,7 @@ export function ExternalAiParsePanel() {
             className="h-40 w-full rounded-md border border-slate-200 px-2 py-1.5 font-mono text-sm"
             value={responseText}
             onChange={e => {
+              fileReqIdRef.current += 1
               setResponseText(e.target.value)
               setResponseFileName(null)
             }}
