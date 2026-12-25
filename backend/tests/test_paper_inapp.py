@@ -1504,3 +1504,120 @@ def test_historical_academic_year_preview_url_loads_without_extra_params(env):
     assert img_resp.status_code == 200, img_resp.text
     assert img_resp.headers["content-type"] == "image/png"
     env.client.delete(f"{API}/sessions/{sid}", params={"academic_year_id": env.other_ay_id})
+
+
+def test_cancel_interleaved_during_start_preserves_old_candidate(env, monkeypatch):
+    """[P2 回归] 启动已写盘 running、尚未登记 _ACTIVE_RUNS 时交错发起 /cancel：
+    取消成功后放行模拟模型响应，状态仍保持 cancelled 且旧有效候选不被替换。"""
+    db = SessionLocal()
+    try:
+        _clear_ai_bindings(db)
+        _bind_parse_model(db, name="交错取消测试模型", provider="openai", api_key=FAKE_KEY_PARSE, image_status="ok")
+    finally:
+        db.close()
+
+    session = _create_and_upload_paper(env.client, env.ay_id)
+    sid = session["session_id"]
+    task_id = session["task"]["task_id"]
+    prep = env.client.post(f"{API}/sessions/{sid}/prepare", json={"academic_year_id": env.ay_id}).json()
+
+    base_payload = {
+        "schema_version": "1.0",
+        "task_id": task_id,
+        "answer_layout": "none",
+        "answer_regions": [],
+        "paper_max": 15.0,
+        "paper_max_ref": "文件1 第1页 卷首共15分",
+        "items": [
+            _make_d1_item("I001", "第1题", reference_answer=None, answer_ref=None),
+            _make_d1_item(
+                "I002", "第21题", question_path="第21题", max_points=12.0,
+                points_ref="文件1 第2页 题21（12分）", reference_answer=None, answer_ref=None,
+            ),
+        ],
+        "groups": [],
+        "unmatched_questions": [],
+        "warnings": ["OLD_VALID_CANDIDATE"],
+    }
+
+    # 1) 先成功一次，产生旧有效候选
+    monkeypatch.setattr(
+        vs,
+        "_invoke_vision_provider",
+        lambda *a, **kw: (json.dumps(base_payload, ensure_ascii=False), "simulated"),
+    )
+    r_first = env.client.post(
+        f"{API}/sessions/{sid}/run",
+        json={"academic_year_id": env.ay_id, "confirmed": True, "confirm_token": prep["confirm_token"]},
+    )
+    assert r_first.status_code == 200, r_first.text
+    first_done = _wait_terminal(env.client, sid, env.ay_id)
+    assert first_done["run"]["status"] == "succeeded"
+    old_saved_at = first_done["last_valid_result"]["saved_at"]
+
+    # 2) 第二次 /run：在 save_session(running) 后、_ACTIVE_RUNS 登记前用同步屏障触发 /cancel
+    start_saved_running = threading.Barrier(2)
+    cancel_entered = threading.Event()
+    release_provider = threading.Event()
+    worker_finished = threading.Event()
+
+    orig_save = vs.save_session
+    armed = {"once": True}
+
+    def _hooked_save(s_id, data):
+        out = orig_save(s_id, data)
+        if armed["once"] and s_id == sid and data.get("run", {}).get("status") == "running":
+            armed["once"] = False
+            start_saved_running.wait(timeout=3.0)
+            # 等取消线程进入 cancel_parse_run（阻塞在会话锁上）再继续登记 _ACTIVE_RUNS
+            cancel_entered.wait(timeout=2.0)
+            time.sleep(0.05)
+        return out
+
+    monkeypatch.setattr(vs, "save_session", _hooked_save)
+
+    new_payload = json.loads(json.dumps(base_payload, ensure_ascii=False))
+    new_payload["warnings"] = ["NEW_SHOULD_BE_DISCARDED"]
+
+    def _delayed_provider(*a, **kw):
+        try:
+            release_provider.wait(timeout=3.0)
+            return json.dumps(new_payload, ensure_ascii=False), "simulated"
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(vs, "_invoke_vision_provider", _delayed_provider)
+
+    cancel_result: dict = {}
+
+    def _cancel_thread():
+        start_saved_running.wait(timeout=3.0)
+        cancel_entered.set()
+        resp = env.client.post(f"{API}/sessions/{sid}/cancel", json={"academic_year_id": env.ay_id})
+        cancel_result["status_code"] = resp.status_code
+        cancel_result["body"] = resp.json()
+
+    t_cancel = threading.Thread(target=_cancel_thread, daemon=True)
+    t_cancel.start()
+
+    r_second = env.client.post(
+        f"{API}/sessions/{sid}/run",
+        json={"academic_year_id": env.ay_id, "confirmed": True, "confirm_token": prep["confirm_token"]},
+    )
+    assert r_second.status_code == 200, r_second.text
+    t_cancel.join(timeout=5.0)
+    assert cancel_result.get("status_code") == 200
+    assert cancel_result["body"]["run"]["status"] == "cancelled"
+
+    # 放行模拟模型响应并等待后台线程收尾
+    release_provider.set()
+    worker_finished.wait(timeout=3.0)
+    time.sleep(0.15)
+
+    final_state = env.client.get(f"{API}/sessions/{sid}", params={"academic_year_id": env.ay_id}).json()
+    assert final_state["run"]["status"] == "cancelled", final_state["run"]
+    assert final_state["last_valid_result"]["saved_at"] == old_saved_at
+    assert final_state["last_valid_result"]["payload"]["warnings"] == ["OLD_VALID_CANDIDATE"]
+    assert "NEW_SHOULD_BE_DISCARDED" not in json.dumps(final_state, ensure_ascii=False)
+
+    env.client.delete(f"{API}/sessions/{sid}", params={"academic_year_id": env.ay_id})

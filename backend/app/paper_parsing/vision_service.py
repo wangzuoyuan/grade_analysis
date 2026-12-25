@@ -89,8 +89,10 @@ class _ActiveRun:
             except Exception:
                 pass
 
-    def abort(self) -> None:
+    def mark_cancelled(self) -> None:
         self.cancel_event.set()
+
+    def close_client(self) -> None:
         with self._lock:
             fn = self._close_fn
         if fn is not None:
@@ -98,6 +100,10 @@ class _ActiveRun:
                 fn()
             except Exception:
                 pass
+
+    def abort(self) -> None:
+        self.mark_cancelled()
+        self.close_client()
 
 
 _RUNS_LOCK = threading.Lock()
@@ -607,8 +613,12 @@ def _execute_run_worker(
                 data = load_session(session_id)
             except Exception:
                 return  # 会话已被清理
-            if data["run"].get("run_id") != run_id or active_run.cancel_event.is_set():
-                return  # 已取消或已被新运行替代
+            if (
+                data["run"].get("run_id") != run_id
+                or data["run"].get("status") != "running"
+                or active_run.cancel_event.is_set()
+            ):
+                return  # 已取消、非运行态或已被新运行替代
             if ok and normalized is not None:
                 data["run"] = {
                     "status": "succeeded",
@@ -662,7 +672,10 @@ def _execute_run_worker(
                 data = load_session(session_id)
             except Exception:
                 return
-            if data["run"].get("run_id") != run_id:
+            if (
+                data["run"].get("run_id") != run_id
+                or data["run"].get("status") != "running"
+            ):
                 return
             if err.code == "cancelled" or active_run.cancel_event.is_set():
                 data["run"] = {
@@ -804,28 +817,39 @@ def start_parse_run(
 
 
 def cancel_parse_run(session_id: str) -> dict[str, Any]:
-    """取消在途解析任务（立即标记 cancelled 并保留已有有效候选）。"""
-    with _RUNS_LOCK:
-        active = _ACTIVE_RUNS.get(session_id)
-    if active is not None:
-        active.abort()
+    """取消在途解析任务：按与 start_parse_run 相同的锁序在会话锁内按 run_id 标记取消，
+    锁外关闭底层客户端连接，确保启动与取消交错时绝不会让迟到结果覆写 cancelled 状态。"""
+    active_to_close: _ActiveRun | None = None
     lock = get_session_lock(session_id)
     with lock:
         data = load_session(session_id)
         if data["run"]["status"] == "running":
+            current_run_id = data["run"].get("run_id")
+            with _RUNS_LOCK:
+                active = _ACTIVE_RUNS.get(session_id)
+                if active is not None and active.run_id == current_run_id:
+                    active.mark_cancelled()
+                    active_to_close = active
             data["run"]["status"] = "cancelled"
             data["run"]["finished_at"] = _now_iso()
             data["run"]["error_code"] = "cancelled"
             data["run"]["error_message"] = "解析任务已取消，已保留上次有效候选结果"
             data["run"]["retryable"] = True
             data["run"]["summary"] = "解析已取消"
-            save_session(session_id, data)
-        return data
+            data = save_session(session_id, data)
+    if active_to_close is not None:
+        active_to_close.close_client()
+    return data
 
 
 def abort_active_run_quietly(session_id: str) -> None:
-    """清理会话前静默中止在途线程。"""
-    with _RUNS_LOCK:
-        active = _ACTIVE_RUNS.pop(session_id, None)
-    if active is not None:
-        active.abort()
+    """清理会话前按统一锁序静默中止在途线程（锁外关闭连接）。"""
+    active_to_close: _ActiveRun | None = None
+    lock = get_session_lock(session_id)
+    with lock:
+        with _RUNS_LOCK:
+            active_to_close = _ACTIVE_RUNS.pop(session_id, None)
+            if active_to_close is not None:
+                active_to_close.mark_cancelled()
+    if active_to_close is not None:
+        active_to_close.close_client()
