@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   ArrowDownUp,
+  BookOpen,
   Download,
   Filter,
   Loader2,
@@ -21,6 +22,7 @@ import {
 
 import { apiErrorMessage } from '@/components/link/error-text'
 import { CorrectionAssignDialog } from '@/components/homework/CorrectionAssignDialog'
+import { HomeworkKpLinkDrawer } from '@/components/scores/HomeworkKpLinkDrawer'
 import { StudentItemDetailDrawer } from '@/components/scores/StudentItemDetailDrawer'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -115,6 +117,11 @@ export function ItemStatsWorkspace({
   const [corrOpen, setCorrOpen] = useState(false)
   const [corrPresetIdentityIds, setCorrPresetIdentityIds] = useState<number[] | undefined>(undefined)
   const [corrPresetStudentLabel, setCorrPresetStudentLabel] = useState<string | null>(null)
+  // E3 (#26) 考后按需关联作业与知识点侧栏
+  const [hwLinkOpen, setHwLinkOpen] = useState(false)
+  const [hwLinkTab, setHwLinkTab] = useState<'manage' | 'question' | 'student'>('manage')
+  const [hwLinkQuestionId, setHwLinkQuestionId] = useState<number | null>(null)
+  const [hwLinkStudentId, setHwLinkStudentId] = useState<number | null>(null)
 
   // 切卷时清空旧筛选与侧栏状态
   useEffect(() => {
@@ -125,6 +132,9 @@ export function ItemStatsWorkspace({
     setCorrOpen(false)
     setCorrPresetIdentityIds(undefined)
     setCorrPresetStudentLabel(null)
+    setHwLinkOpen(false)
+    setHwLinkQuestionId(null)
+    setHwLinkStudentId(null)
   }, [paperVersionId])
 
   useEffect(() => {
@@ -294,6 +304,21 @@ export function ItemStatsWorkspace({
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setHwLinkTab('manage')
+                  setHwLinkQuestionId(null)
+                  setHwLinkStudentId(null)
+                  setHwLinkOpen(true)
+                }}
+                data-slot="item-stats-homework-link-entry"
+                data-testid="item-stats-hw-link-btn"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                关联考前作业
+              </Button>
               <Button
                 size="sm"
                 variant="outline"
@@ -708,12 +733,27 @@ export function ItemStatsWorkspace({
                                     </Badge>
                                   ) : null}
                                 </div>
-                                <div className="mt-0.5 flex flex-wrap gap-x-2 text-[11px] text-slate-500">
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500">
                                   {u.page_label || u.paper_path ? (
                                     <span>{u.paper_path ?? u.page_label}</span>
                                   ) : null}
                                   {u.primary_kp ? <span>考点：{u.primary_kp}</span> : null}
                                   {u.question_type ? <span>{u.question_type}</span> : null}
+                                  {u.scoring_item_id != null ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        setHwLinkTab('question')
+                                        setHwLinkQuestionId(u.scoring_item_id)
+                                        setHwLinkOpen(true)
+                                      }}
+                                      className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0 text-[10px] text-sky-700 hover:bg-sky-100"
+                                      data-testid={`unit-hw-link-${u.unit_id}`}
+                                    >
+                                      相关练习
+                                    </button>
+                                  ) : null}
                                 </div>
                               </TableCell>
                               <TableCell className="align-top whitespace-nowrap text-xs tabular-nums">
@@ -1065,6 +1105,27 @@ export function ItemStatsWorkspace({
         presetIdentityIds={corrPresetIdentityIds}
         presetStudentLabel={corrPresetStudentLabel}
         defaultMode={filters.unitIds.length > 0 && !corrPresetIdentityIds ? 'selected_units' : 'personal_loss'}
+      />
+
+      <HomeworkKpLinkDrawer
+        open={hwLinkOpen}
+        onOpenChange={setHwLinkOpen}
+        paperVersionId={paperVersionId}
+        academicYearId={academicYearId}
+        subject={pv.subject}
+        teachingClassId={
+          filters.teachingClassIds.length === 1 ? filters.teachingClassIds[0] : null
+        }
+        initialTab={hwLinkTab}
+        initialScoringItemId={hwLinkQuestionId}
+        initialStudentId={hwLinkStudentId}
+        studentOptions={rawStats.matrix.students
+          .filter((s): s is ItemStatsStudentRow & { identity_id: number } => s.identity_id != null)
+          .map((s) => ({
+            identity_id: s.identity_id,
+            student_name: s.student_name,
+            class_label: s.class_label,
+          }))}
       />
     </div>
   )

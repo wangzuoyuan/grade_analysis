@@ -29,6 +29,10 @@ import {
   type ItemDetailCategory,
   type StudentPaperDetailResponse,
 } from '@/lib/item-stats-api'
+import {
+  fetchStudentHomeworkStatus,
+  type StudentHomeworkStatusResponse,
+} from '@/lib/homework-kp-link-api'
 
 export type StudentDetailCategoryFilter = 'lost' | 'all' | ItemDetailCategory
 
@@ -94,10 +98,18 @@ export function StudentItemDetailDrawer({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [categoryFilter, setCategoryFilter] = useState<StudentDetailCategoryFilter>(defaultCategory)
+  // E3 (#26) 按需查看该生实际应交考前练习批次（仅客观提交状态，不推断错因）
+  const [hwStatusOpen, setHwStatusOpen] = useState(false)
+  const [hwStatusLoading, setHwStatusLoading] = useState(false)
+  const [hwStatusError, setHwStatusError] = useState<string | null>(null)
+  const [hwStatusData, setHwStatusData] = useState<StudentHomeworkStatusResponse | null>(null)
 
   useEffect(() => {
     if (!open) return
     setCategoryFilter(defaultCategory)
+    setHwStatusOpen(false)
+    setHwStatusData(null)
+    setHwStatusError(null)
     if (paperVersionId == null || identityId == null) {
       setDetail(null)
       setError(null)
@@ -136,6 +148,31 @@ export function StudentItemDetailDrawer({
     if (categoryFilter === 'lost') return item.is_lost
     return item.category === categoryFilter
   })
+
+  async function handleToggleHwStatus() {
+    if (hwStatusOpen) {
+      setHwStatusOpen(false)
+      return
+    }
+    setHwStatusOpen(true)
+    if (paperVersionId == null || identityId == null || hwStatusData) return
+    setHwStatusLoading(true)
+    setHwStatusError(null)
+    try {
+      const res = await fetchStudentHomeworkStatus({
+        paperVersionId,
+        identityId,
+        academicYearId,
+        subject,
+        teachingClassId,
+      })
+      setHwStatusData(res)
+    } catch (err) {
+      setHwStatusError(apiErrorMessage(err))
+    } finally {
+      setHwStatusLoading(false)
+    }
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -397,6 +434,81 @@ export function StudentItemDetailDrawer({
                   })
                 )}
               </div>
+
+              {/* E3 (#26)：按需展开考前相关练习（仅实际应交与客观提交状态） */}
+              {paperVersionId != null && identityId != null ? (
+                <div
+                  className="mt-4 rounded-md border border-slate-200 bg-slate-50/70 p-3 text-xs"
+                  data-slot="student-drawer-homework-status"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-800">
+                      考前相关练习（仅实际应交与提交状态）
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={handleToggleHwStatus}
+                      data-testid="student-drawer-hw-toggle"
+                    >
+                      {hwStatusOpen ? '收起' : '查看应交批次'}
+                    </Button>
+                  </div>
+                  {hwStatusOpen ? (
+                    <div className="mt-2 space-y-2">
+                      {hwStatusLoading ? (
+                        <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          正在加载实际应交批次…
+                        </div>
+                      ) : hwStatusError ? (
+                        <div className="text-[11px] text-rose-700">{hwStatusError}</div>
+                      ) : hwStatusData ? (
+                        <>
+                          <div className="rounded bg-white px-2 py-1.5 text-[11px] text-slate-600">
+                            {hwStatusData.disclaimer}
+                          </div>
+                          {hwStatusData.batches.length === 0 ? (
+                            <div className="text-[11px] text-slate-500">
+                              当前窗口内无该生实际应交的已确认考前练习批次。
+                            </div>
+                          ) : (
+                            hwStatusData.batches.map((b) => (
+                              <div
+                                key={b.assignment_id}
+                                className="rounded border border-slate-200 bg-white px-2.5 py-2 text-[11px]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-slate-900">
+                                    {b.content || `批次 #${String(b.assignment_id)}`}
+                                  </span>
+                                  <Badge
+                                    variant={
+                                      b.submission_status === 'missing'
+                                        ? 'destructive'
+                                        : b.submission_status === 'excused'
+                                          ? 'warning'
+                                          : 'outline'
+                                    }
+                                    className="text-[10px]"
+                                  >
+                                    {b.submission_status_label}
+                                  </Badge>
+                                </div>
+                                <div className="mt-0.5 text-slate-500">
+                                  布置 {b.assigned_date} · 截止 {b.due_date ?? '未知'}
+                                  {b.attendance_note ? ` · 出勤：${b.attendance_note}` : ''}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </>
           ) : null}
         </div>
