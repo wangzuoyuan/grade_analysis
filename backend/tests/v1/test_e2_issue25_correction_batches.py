@@ -1859,3 +1859,166 @@ def test_review_selected_units_group_transition_reconciles_sync(client):
     r_sp2 = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
     assert r_sp2.status_code == 200, r_sp2.text
     assert r_sp2.json()["has_changes"] is False
+
+
+def test_review_r2_p2_removed_correction_students_all_and_partial_and_isolation(client):
+    """二轮复审 P2：全部移出与部分移出均返回独立只读 removed_correction_students，且不污染分母与跨域。"""
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_r2_p2")
+        paper = _seed_paper(db, env, exam_date=date(2026, 11, 10), rev=1)
+    finally:
+        db.close()
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+
+    # ── 场景 1：仅给张明布置个人失分题，保持默认 missing，核分全对后确认同步（全部移出） ──
+    r_prev_all = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "identity_ids": [env["s_zhang"]],
+            "assigned_date": "2026-11-15",
+            "initial_status": "missing",
+            "content": "期中测试 张明个人订正",
+        },
+    )
+    assert r_prev_all.status_code == 200, r_prev_all.text
+    r_conf_all = client.post(
+        f"{API_HW}/correction/confirm", json={"token": r_prev_all.json()["token"]}
+    )
+    assert r_conf_all.status_code == 200, r_conf_all.text
+    aid_all = r_conf_all.json()["assignment_id"]
+
+    # ── 场景 2：再建一个全班批次（张明+李华），张明标 submitted，李华保持 missing（部分移出） ──
+    r_prev_part = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-16",
+            "initial_status": "missing",
+            "content": "期中测试 班级订正",
+        },
+    )
+    assert r_prev_part.status_code == 200, r_prev_part.text
+    r_conf_part = client.post(
+        f"{API_HW}/correction/confirm", json={"token": r_prev_part.json()["token"]}
+    )
+    assert r_conf_part.status_code == 200, r_conf_part.text
+    aid_part = r_conf_part.json()["assignment_id"]
+    rev_part = r_conf_part.json()["revision"]
+
+    r_mark_sub = client.patch(
+        f"{API_HW}/assignments/{aid_part}",
+        params=scope,
+        json={"revision": rev_part, "rows": [{"person_id": env["s_zhang"], "status": "submitted"}]},
+    )
+    assert r_mark_sub.status_code == 200, r_mark_sub.text
+
+    # 核分 r2：张明和李华全部改为满分（全部移出批次应交归零；部分移出批次李华移出、张明因已交保留）
+    db = SessionLocal()
+    try:
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 2
+        for (pid, item_id, full_score) in [
+            (env["s_zhang"], "q1", 4.0),
+            (env["s_zhang"], "q3", 10.0),
+            (env["s_li"], "q2", 6.0),
+        ]:
+            sc = db.get(WsPaperItemScore, paper["scores"][(pid, item_id)])
+            sc.score = full_score
+            sc.score_status = "scored"
+        db.commit()
+    finally:
+        db.close()
+
+    # 确认同步：全部移出批次
+    r_sp_all = client.post(f"{API_HW}/assignments/{aid_all}/correction-sync/preview", params=scope)
+    assert r_sp_all.status_code == 200, r_sp_all.text
+    r_sc_all = client.post(
+        f"{API_HW}/assignments/{aid_all}/correction-sync/confirm",
+        params=scope,
+        json={"token": r_sp_all.json()["token"]},
+    )
+    assert r_sc_all.status_code == 200, r_sc_all.text
+
+    det_all = client.get(f"{API_HW}/assignments/{aid_all}", params=scope).json()
+    assert det_all["expected_count"] == 0
+    assert det_all["submitted"] == 0
+    assert det_all["missing"] == 0
+    assert det_all["rate_unavailable"] is True
+    assert det_all["submissions"] == []
+    assert det_all["has_correction_items"] is True
+    assert det_all["removed_correction_students"] == [
+        {
+            "person_id": env["s_zhang"],
+            "name": "张明",
+            "removed_item_count": 2,
+            "historical_submission_status": "missing",
+            "removed_at_revision": 2,
+        }
+    ]
+
+    r_zh_hist = client.get(
+        f"{API_HW}/assignments/{aid_all}/students/{env['s_zhang']}/correction-items",
+        params=scope,
+    )
+    assert r_zh_hist.status_code == 200
+    assert r_zh_hist.json()["submission_status"] == "removed"
+    assert r_zh_hist.json()["historical_submission_status"] == "missing"
+    assert r_zh_hist.json()["removed_count"] == 2
+
+    # 确认同步：部分移出批次
+    r_sp_part = client.post(f"{API_HW}/assignments/{aid_part}/correction-sync/preview", params=scope)
+    assert r_sp_part.status_code == 200, r_sp_part.text
+    r_sc_part = client.post(
+        f"{API_HW}/assignments/{aid_part}/correction-sync/confirm",
+        params=scope,
+        json={"token": r_sp_part.json()["token"]},
+    )
+    assert r_sc_part.status_code == 200, r_sc_part.text
+
+    det_part = client.get(f"{API_HW}/assignments/{aid_part}", params=scope).json()
+    assert det_part["expected_count"] == 1
+    assert det_part["submitted"] == 1
+    assert det_part["missing"] == 0
+    assert det_part["submission_rate"] == 1.0
+    assert [s["person_id"] for s in det_part["submissions"]] == [env["s_zhang"]]
+    assert det_part["removed_correction_students"] == [
+        {
+            "person_id": env["s_li"],
+            "name": "李华",
+            "removed_item_count": 1,
+            "historical_submission_status": "missing",
+            "removed_at_revision": 2,
+        }
+    ]
+
+    # ── 场景 3：跨域 homeroom 视角严禁泄露 removed_correction_students ──
+    homeroom_scope = {
+        "mode": "homeroom",
+        "class_id": env["adm_id"],
+        "academic_year_id": env["ay_id"],
+    }
+    r_hr_all = client.get(f"{API_HW}/assignments/{aid_all}", params=homeroom_scope)
+    assert r_hr_all.status_code == 200, r_hr_all.text
+    assert r_hr_all.json()["removed_correction_students"] == []
+    assert r_hr_all.json()["has_correction_items"] is False
+
+    r_hr_part = client.get(f"{API_HW}/assignments/{aid_part}", params=homeroom_scope)
+    assert r_hr_part.status_code == 200, r_hr_part.text
+    assert r_hr_part.json()["removed_correction_students"] == []
+    assert r_hr_part.json()["has_correction_items"] is False

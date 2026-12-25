@@ -10,7 +10,7 @@
  *      持久化 source='correction'、correction_mode='manual' 与可选关联考试名称/日期。
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, Loader2, RefreshCw } from 'lucide-react'
 
 import { apiErrorMessage } from '@/components/link/error-text'
@@ -80,19 +80,74 @@ export function HomeworkCorrectionEntryCard({
   const [manualPreview, setManualPreview] = useState<HomeworkPreviewResponse | null>(null)
   const [manualResult, setManualResult] = useState<HomeworkConfirmResponse | null>(null)
 
-  // ── 试卷订正预览/确认 ──
-  const [paperPreview, setPaperPreview] = useState<HomeworkCorrectionPreviewResponse | null>(null)
+  // ── 试卷订正预览/确认（绑定表单签名与请求序号，防慢响应错绑） ──
+  const [paperPreviewState, setPaperPreviewState] = useState<{
+    preview: HomeworkCorrectionPreviewResponse
+    formKey: string
+  } | null>(null)
   const [paperResult, setPaperResult] = useState<HomeworkCorrectionConfirmResponse | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const paperReqSeqRef = useRef(0)
+  const manualReqSeqRef = useRef(0)
+  const activePaperPreviewRef = useRef<{
+    preview: HomeworkCorrectionPreviewResponse
+    formKey: string
+  } | null>(null)
+
+  const currentPaperFormKey = JSON.stringify({
+    mode,
+    teachingClassId: typeof teachingClassId === 'number' ? teachingClassId : null,
+    academicYearId: typeof academicYearId === 'number' ? academicYearId : null,
+    subject: scopeSubject ?? null,
+    paperVersionId: selectedPaperId,
+    corrMode,
+    unitIds: corrMode === 'selected_units' ? [...new Set(selectedUnitIds)].sort() : [],
+    includeZeroLoss: corrMode === 'personal_loss' ? includeZeroLoss : false,
+    content: content.trim(),
+    assignedDate,
+    dueDate,
+    initialStatus,
+  })
+  const currentPaperFormKeyRef = useRef(currentPaperFormKey)
+  currentPaperFormKeyRef.current = currentPaperFormKey
+
+  function invalidatePaperPreview() {
+    paperReqSeqRef.current += 1
+    const active = activePaperPreviewRef.current
+    activePaperPreviewRef.current = null
+    setPaperPreviewState(null)
+    setBusy(false)
+    if (active) {
+      void homeworkCorrectionCancelPreview(active.preview.token).catch(() => undefined)
+    }
+  }
+
+  function invalidateManualPreview() {
+    manualReqSeqRef.current += 1
+    setManualPreview(null)
+    setBusy(false)
+  }
 
   useEffect(() => {
     setError(null)
-    setPaperPreview(null)
+    invalidatePaperPreview()
+    invalidateManualPreview()
     setPaperResult(null)
-    setManualPreview(null)
     setManualResult(null)
   }, [mode, teachingClassId, academicYearId])
+
+  useEffect(() => {
+    return () => {
+      paperReqSeqRef.current += 1
+      manualReqSeqRef.current += 1
+      const active = activePaperPreviewRef.current
+      activePaperPreviewRef.current = null
+      if (active) {
+        void homeworkCorrectionCancelPreview(active.preview.token).catch(() => undefined)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (mode !== 'paper' || typeof teachingClassId !== 'number') {
@@ -131,16 +186,20 @@ export function HomeworkCorrectionEntryCard({
   }, [mode, teachingClassId, academicYearId, scopeSubject])
 
   const activePaper = papers.find((p) => p.id === selectedPaperId) ?? null
+  const isPaperPreviewMatched = Boolean(
+    paperPreviewState != null &&
+      paperPreviewState.formKey === currentPaperFormKey &&
+      paperPreviewState.preview.teaching_class_id === teachingClassId &&
+      paperPreviewState.preview.paper_version.id === selectedPaperId &&
+      paperPreviewState.preview.assigned_date === assignedDate &&
+      (paperPreviewState.preview.due_date ?? '') === dueDate &&
+      paperPreviewState.preview.initial_status === initialStatus &&
+      paperPreviewState.preview.correction_mode === corrMode,
+  )
+  const paperPreview = isPaperPreviewMatched && paperPreviewState ? paperPreviewState.preview : null
 
   async function handleCancelPaperPreview() {
-    if (!paperPreview) return
-    const tok = paperPreview.token
-    setPaperPreview(null)
-    try {
-      await homeworkCorrectionCancelPreview(tok)
-    } catch {
-      // 忽略清理失败
-    }
+    invalidatePaperPreview()
   }
 
   async function handlePaperPreview() {
@@ -156,6 +215,9 @@ export function HomeworkCorrectionEntryCard({
       setError('请至少选择一道要订正的题目')
       return
     }
+    invalidatePaperPreview()
+    const reqSeq = paperReqSeqRef.current
+    const reqFormKey = currentPaperFormKeyRef.current
     setBusy(true)
     setError(null)
     setPaperResult(null)
@@ -174,24 +236,56 @@ export function HomeworkCorrectionEntryCard({
         initial_status: initialStatus,
         expected_revision_counter: activePaper.revision_counter,
       })
-      setPaperPreview(resp)
+      if (
+        paperReqSeqRef.current !== reqSeq ||
+        currentPaperFormKeyRef.current !== reqFormKey
+      ) {
+        void homeworkCorrectionCancelPreview(resp.token).catch(() => undefined)
+        return
+      }
+      const bound = { preview: resp, formKey: reqFormKey }
+      activePaperPreviewRef.current = bound
+      setPaperPreviewState(bound)
     } catch (err) {
-      setError(apiErrorMessage(err))
+      if (paperReqSeqRef.current === reqSeq) {
+        setError(apiErrorMessage(err))
+      }
     } finally {
-      setBusy(false)
+      if (paperReqSeqRef.current === reqSeq) {
+        setBusy(false)
+      }
     }
   }
 
   async function handlePaperConfirm() {
-    if (!paperPreview || !paperPreview.can_confirm || busy) return
+    const active = activePaperPreviewRef.current
+    if (
+      !isPaperPreviewMatched ||
+      !paperPreview ||
+      !active ||
+      active.formKey !== currentPaperFormKeyRef.current ||
+      !paperPreview.can_confirm ||
+      busy
+    ) {
+      if (active && active.formKey !== currentPaperFormKeyRef.current) {
+        invalidatePaperPreview()
+      }
+      return
+    }
+    const tok = paperPreview.token
     setBusy(true)
     setError(null)
     try {
-      const res = await homeworkCorrectionConfirm(paperPreview.token)
+      const res = await homeworkCorrectionConfirm(tok)
+      activePaperPreviewRef.current = null
+      setPaperPreviewState(null)
       setPaperResult(res)
-      setPaperPreview(null)
       onConfirmed()
     } catch (err) {
+      if (err instanceof ApiV1Error && err.status === 409) {
+        activePaperPreviewRef.current = null
+        setPaperPreviewState(null)
+      }
       setError(
         err instanceof ApiV1Error && err.status === 409
           ? '试卷已重新核分、班级成员变动或预览已失效，请重新预览后再确认。'
@@ -213,6 +307,8 @@ export function HomeworkCorrectionEntryCard({
     }
     const effContent =
       content.trim() || (manualExamName.trim() ? `${manualExamName.trim()} 订正` : '试卷订正')
+    invalidateManualPreview()
+    const reqSeq = manualReqSeqRef.current
     setBusy(true)
     setError(null)
     setManualResult(null)
@@ -231,11 +327,16 @@ export function HomeworkCorrectionEntryCard({
         ...(dueDate ? { due_date: dueDate } : {}),
         input: { kind: 'full', exceptions: [] },
       })
+      if (manualReqSeqRef.current !== reqSeq) return
       setManualPreview(resp)
     } catch (err) {
-      setError(apiErrorMessage(err))
+      if (manualReqSeqRef.current === reqSeq) {
+        setError(apiErrorMessage(err))
+      }
     } finally {
-      setBusy(false)
+      if (manualReqSeqRef.current === reqSeq) {
+        setBusy(false)
+      }
     }
   }
 
@@ -289,8 +390,8 @@ export function HomeworkCorrectionEntryCard({
                 id="manual-corr-exam"
                 value={manualExamName}
                 onChange={(e) => {
+                  invalidateManualPreview()
                   setManualExamName(e.target.value)
-                  setManualPreview(null)
                 }}
                 placeholder="如 期中测试"
               />
@@ -304,8 +405,8 @@ export function HomeworkCorrectionEntryCard({
                 type="date"
                 value={manualExamDate}
                 onChange={(e) => {
+                  invalidateManualPreview()
                   setManualExamDate(e.target.value)
-                  setManualPreview(null)
                 }}
               />
             </div>
@@ -317,8 +418,8 @@ export function HomeworkCorrectionEntryCard({
                 id="manual-corr-content"
                 value={content}
                 onChange={(e) => {
+                  invalidateManualPreview()
                   setContent(e.target.value)
-                  setManualPreview(null)
                 }}
                 placeholder="如 期中试卷订正"
               />
@@ -332,8 +433,8 @@ export function HomeworkCorrectionEntryCard({
                 type="date"
                 value={assignedDate}
                 onChange={(e) => {
+                  invalidateManualPreview()
                   setAssignedDate(e.target.value)
-                  setManualPreview(null)
                 }}
               />
             </div>
@@ -416,9 +517,9 @@ export function HomeworkCorrectionEntryCard({
                   id="hw-corr-paper"
                   value={selectedPaperId ?? ''}
                   onChange={(e) => {
+                    invalidatePaperPreview()
                     setSelectedPaperId(e.target.value ? Number(e.target.value) : null)
                     setSelectedUnitIds([])
-                    setPaperPreview(null)
                   }}
                   className="h-9 w-full rounded-md border border-slate-200 bg-white pl-2.5 text-sm"
                 >
@@ -437,8 +538,8 @@ export function HomeworkCorrectionEntryCard({
                   id="hw-corr-content"
                   value={content}
                   onChange={(e) => {
+                    invalidatePaperPreview()
                     setContent(e.target.value)
-                    setPaperPreview(null)
                   }}
                   placeholder={activePaper ? `${activePaper.exam_name} 订正` : '订正内容'}
                 />
@@ -452,8 +553,8 @@ export function HomeworkCorrectionEntryCard({
                   type="date"
                   value={assignedDate}
                   onChange={(e) => {
+                    invalidatePaperPreview()
                     setAssignedDate(e.target.value)
-                    setPaperPreview(null)
                   }}
                 />
               </div>
@@ -465,8 +566,8 @@ export function HomeworkCorrectionEntryCard({
                   key={opt.value}
                   type="button"
                   onClick={() => {
+                    invalidatePaperPreview()
                     setCorrMode(opt.value)
-                    setPaperPreview(null)
                   }}
                   className={`rounded-md border px-3 py-1.5 text-xs font-medium transition ${
                     corrMode === opt.value
@@ -481,8 +582,8 @@ export function HomeworkCorrectionEntryCard({
                 aria-label="初始收交状态"
                 value={initialStatus}
                 onChange={(e) => {
+                  invalidatePaperPreview()
                   setInitialStatus(e.target.value as 'missing' | 'submitted')
-                  setPaperPreview(null)
                 }}
                 className="ml-auto rounded border border-slate-200 bg-white pl-2 py-1 text-xs"
               >
@@ -495,8 +596,8 @@ export function HomeworkCorrectionEntryCard({
                 className="h-8 w-40 text-xs"
                 value={dueDate}
                 onChange={(e) => {
+                  invalidatePaperPreview()
                   setDueDate(e.target.value)
-                  setPaperPreview(null)
                 }}
               />
             </div>
@@ -507,8 +608,8 @@ export function HomeworkCorrectionEntryCard({
                   type="checkbox"
                   checked={includeZeroLoss}
                   onChange={(e) => {
+                    invalidatePaperPreview()
                     setIncludeZeroLoss(e.target.checked)
-                    setPaperPreview(null)
                   }}
                 />
                 包含无失分题学生（默认排除全对、缺考或暂不可判断者）
@@ -524,10 +625,10 @@ export function HomeworkCorrectionEntryCard({
                       key={u.unit_id}
                       type="button"
                       onClick={() => {
+                        invalidatePaperPreview()
                         setSelectedUnitIds((prev) =>
                           prev.includes(u.unit_id) ? prev.filter((id) => id !== u.unit_id) : [...prev, u.unit_id],
                         )
-                        setPaperPreview(null)
                       }}
                       className={`rounded border px-2 py-0.5 text-xs ${
                         active
@@ -583,7 +684,7 @@ export function HomeworkCorrectionEntryCard({
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
-                    disabled={!paperPreview.can_confirm || busy}
+                    disabled={!isPaperPreviewMatched || !paperPreview.can_confirm || busy}
                     onClick={handlePaperConfirm}
                     data-testid="hw-entry-corr-confirm-btn"
                   >

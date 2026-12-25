@@ -71,6 +71,7 @@ from app.api.homework_schemas import (
     HomeworkPreviewRequest,
     HomeworkPreviewResponse,
     HomeworkRecentMissing,
+    HomeworkRemovedCorrectionStudent,
     HomeworkSemesterCurrentResponse,
     HomeworkSemesterEntry,
     HomeworkSemesterRestoreResponse,
@@ -1944,27 +1945,42 @@ def homework_assignment_detail(
     snapshot_version: Optional[int] = None
     paper_regraded = False
     corr_counts_by_pid: Dict[int, Dict[str, int]] = {}
+    removed_corr_students: List[HomeworkRemovedCorrectionStudent] = []
     if mapping is None:
         corr_rows = (
             db.query(
                 WsHomeworkCorrectionItem.person_id,
                 WsHomeworkCorrectionItem.correction_status,
                 WsHomeworkCorrectionItem.is_active,
+                WsHomeworkCorrectionItem.removed_at_revision,
             )
             .filter(WsHomeworkCorrectionItem.assignment_id == a.id)
             .all()
         )
-        for c_pid, c_status, c_active in corr_rows:
-            if c_active != 1:
-                continue
-            bucket = corr_counts_by_pid.setdefault(
-                int(c_pid), {"total": 0, "corrected": 0, "still_wrong": 0}
-            )
-            bucket["total"] += 1
-            if c_status == "corrected":
-                bucket["corrected"] += 1
-            elif c_status == "still_wrong":
-                bucket["still_wrong"] += 1
+        reader_id_set = set(reader_ids)
+        removed_agg: Dict[int, Dict[str, Optional[int]]] = {}
+        for c_pid, c_status, c_active, c_removed_rev in corr_rows:
+            pid_int = int(c_pid)
+            if c_active == 1:
+                bucket = corr_counts_by_pid.setdefault(
+                    pid_int, {"total": 0, "corrected": 0, "still_wrong": 0}
+                )
+                bucket["total"] += 1
+                if c_status == "corrected":
+                    bucket["corrected"] += 1
+                elif c_status == "still_wrong":
+                    bucket["still_wrong"] += 1
+            if pid_int not in reader_id_set:
+                rb = removed_agg.setdefault(
+                    pid_int, {"count": 0, "removed_at_revision": None}
+                )
+                if c_active == 0:
+                    rb["count"] = (rb["count"] or 0) + 1
+                if c_removed_rev is not None:
+                    rev_int = int(c_removed_rev)
+                    prev_rev = rb["removed_at_revision"]
+                    if prev_rev is None or rev_int > prev_rev:
+                        rb["removed_at_revision"] = rev_int
         latest_rev = (
             db.query(WsHomeworkCorrectionRevision.snapshot_version)
             .filter(WsHomeworkCorrectionRevision.assignment_id == a.id)
@@ -1973,6 +1989,39 @@ def homework_assignment_detail(
         )
         if latest_rev is not None:
             snapshot_version = int(latest_rev[0])
+        if removed_agg:
+            removed_pids = sorted(removed_agg.keys())
+            removed_names = q.names_for(db, removed_pids)
+            rev_payloads = (
+                db.query(WsHomeworkCorrectionRevision.snapshot_payload_json)
+                .filter(WsHomeworkCorrectionRevision.assignment_id == a.id)
+                .order_by(WsHomeworkCorrectionRevision.snapshot_version.desc())
+                .all()
+            )
+            hist_status_by_pid: Dict[int, str] = {}
+            hist_rev_by_pid: Dict[int, int] = {}
+            for (payload_json,) in rev_payloads:
+                rem_meta = (payload_json or {}).get("removed_expected_students") or {}
+                for pid_int in removed_pids:
+                    if pid_int in hist_status_by_pid:
+                        continue
+                    entry = rem_meta.get(str(pid_int))
+                    if isinstance(entry, dict):
+                        if entry.get("previous_submission_status"):
+                            hist_status_by_pid[pid_int] = str(entry["previous_submission_status"])
+                        if entry.get("removed_at_revision") is not None:
+                            hist_rev_by_pid[pid_int] = int(entry["removed_at_revision"])
+            for pid_int in removed_pids:
+                rb = removed_agg[pid_int]
+                removed_corr_students.append(
+                    HomeworkRemovedCorrectionStudent(
+                        person_id=pid_int,
+                        name=removed_names.get(pid_int),
+                        removed_item_count=int(rb["count"] or 0),
+                        historical_submission_status=hist_status_by_pid.get(pid_int, "missing"),
+                        removed_at_revision=hist_rev_by_pid.get(pid_int, rb["removed_at_revision"]),
+                    )
+                )
         # 归档题单与快照修订历史同样允许打开学生题单侧栏查看，不因有效题目归零而锁死历史入口
         has_corr_items = bool(corr_rows) or (latest_rev is not None)
         if (
@@ -2043,6 +2092,7 @@ def homework_assignment_detail(
             )
             for rid in reader_ids
         ],
+        removed_correction_students=removed_corr_students,
     )
 
 

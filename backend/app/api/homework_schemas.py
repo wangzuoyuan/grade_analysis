@@ -196,6 +196,15 @@ class HomeworkSubmissionOut(HomeworkSubmissionBrief):
     correction_still_wrong_count: Optional[int] = None
 
 
+class HomeworkRemovedCorrectionStudent(BaseModel):
+    """已因重新核分移出应交名单、仅保留历史题单的只读学生条目（E2 / #25）。"""
+    person_id: int
+    name: Optional[str] = None
+    removed_item_count: int = 0
+    historical_submission_status: Optional[str] = None
+    removed_at_revision: Optional[int] = None
+
+
 class HomeworkAssignmentDetail(HomeworkRateStats):
     metadata: Metadata
     assignment_id: int
@@ -224,6 +233,7 @@ class HomeworkAssignmentDetail(HomeworkRateStats):
     paper_regraded: bool = False
     expected_members: List[HomeworkPersonBrief]
     submissions: List[HomeworkSubmissionOut]
+    removed_correction_students: List[HomeworkRemovedCorrectionStudent] = []
 
 
 class HomeworkPatchResponse(BaseModel):

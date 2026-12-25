@@ -81,6 +81,53 @@ function todayISO(): string {
   return local.toISOString().slice(0, 10)
 }
 
+interface BoundCorrectionPreview {
+  preview: HomeworkCorrectionPreviewResponse
+  formKey: string
+  sessionSeq: number
+}
+
+function buildCorrectionPreviewFormKey(input: {
+  paperVersionId: number | null
+  academicYearId?: number | null
+  subject?: string | null
+  selectedClassId: number | null
+  correctionMode: HomeworkCorrectionMode
+  selectedUnitIds: string[]
+  presetIdentityIds?: number[]
+  includeZeroLoss: boolean
+  content: string
+  examName: string
+  assignedDate: string
+  dueDate: string
+  initialStatus: 'missing' | 'submitted'
+  revisionCounter?: number | null
+}): string {
+  const normUnits =
+    input.correctionMode === 'selected_units'
+      ? [...new Set(input.selectedUnitIds)].sort()
+      : []
+  const normIds =
+    input.presetIdentityIds && input.presetIdentityIds.length > 0
+      ? [...new Set(input.presetIdentityIds)].sort((a, b) => a - b)
+      : []
+  return JSON.stringify({
+    paperVersionId: input.paperVersionId,
+    academicYearId: typeof input.academicYearId === 'number' ? input.academicYearId : null,
+    subject: input.subject ?? null,
+    selectedClassId: input.selectedClassId,
+    correctionMode: input.correctionMode,
+    unitIds: normUnits,
+    identityIds: normIds,
+    includeZeroLoss: input.correctionMode === 'personal_loss' ? input.includeZeroLoss : false,
+    content: input.content.trim() || `${input.examName} 订正`,
+    assignedDate: input.assignedDate,
+    dueDate: input.dueDate,
+    initialStatus: input.initialStatus,
+    revisionCounter: typeof input.revisionCounter === 'number' ? input.revisionCounter : null,
+  })
+}
+
 export function CorrectionAssignDialog({
   open,
   onOpenChange,
@@ -109,18 +156,62 @@ export function CorrectionAssignDialog({
   const [dueDate, setDueDate] = useState('')
   const [initialStatus, setInitialStatus] = useState<'missing' | 'submitted'>('missing')
 
-  const [preview, setPreview] = useState<HomeworkCorrectionPreviewResponse | null>(null)
+  const [previewState, setPreviewState] = useState<BoundCorrectionPreview | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<HomeworkCorrectionConfirmResponse | null>(null)
   const [fetchedUnits, setFetchedUnits] = useState<CorrectionAssignUnitOption[]>([])
   const confirmingRef = useRef(false)
+  const sessionSeqRef = useRef(0)
+  const previewReqSeqRef = useRef(0)
+  const activePreviewRef = useRef<BoundCorrectionPreview | null>(null)
+  const openRef = useRef(open)
+  openRef.current = open
+
+  const currentFormKey = buildCorrectionPreviewFormKey({
+    paperVersionId,
+    academicYearId,
+    subject,
+    selectedClassId,
+    correctionMode,
+    selectedUnitIds,
+    presetIdentityIds,
+    includeZeroLoss,
+    content,
+    examName,
+    assignedDate,
+    dueDate,
+    initialStatus,
+    revisionCounter,
+  })
+  const currentFormKeyRef = useRef(currentFormKey)
+  currentFormKeyRef.current = currentFormKey
 
   const assignableUnits = useMemo(() => {
     const src = availableUnits.length > 0 ? availableUnits : fetchedUnits
     return src.filter((u) => u.scoring_mode !== 'excluded')
   }, [availableUnits, fetchedUnits])
+
+  async function cancelActivePreview(tok: string | null) {
+    if (!tok) return
+    try {
+      await homeworkCorrectionCancelPreview(tok)
+    } catch {
+      // 取消是尽力而为的清理，关闭窗口不阻塞用户
+    }
+  }
+
+  function invalidatePreview() {
+    previewReqSeqRef.current += 1
+    setPreviewing(false)
+    const active = activePreviewRef.current
+    activePreviewRef.current = null
+    setPreviewState(null)
+    if (active) {
+      void cancelActivePreview(active.preview.token)
+    }
+  }
 
   useEffect(() => {
     if (!open || availableUnits.length > 0 || paperVersionId == null || selectedClassId == null) {
@@ -156,6 +247,8 @@ export function CorrectionAssignDialog({
   }, [open, availableUnits.length, paperVersionId, selectedClassId, academicYearId, subject])
 
   useEffect(() => {
+    sessionSeqRef.current += 1
+    invalidatePreview()
     if (!open) return
     const initClass =
       defaultTeachingClassId ??
@@ -168,35 +261,53 @@ export function CorrectionAssignDialog({
     setAssignedDate(todayISO())
     setDueDate('')
     setInitialStatus('missing')
-    setPreview(null)
     setError(null)
     setResult(null)
     confirmingRef.current = false
   }, [open, defaultTeachingClassId, availableClasses, defaultMode, defaultUnitIds, examName])
 
-  async function cancelActivePreview(tok: string | null) {
-    if (!tok) return
-    try {
-      await homeworkCorrectionCancelPreview(tok)
-    } catch {
-      // 取消是尽力而为的清理，关闭窗口不阻塞用户
+  useEffect(() => {
+    return () => {
+      sessionSeqRef.current += 1
+      previewReqSeqRef.current += 1
+      const active = activePreviewRef.current
+      activePreviewRef.current = null
+      if (active) {
+        void cancelActivePreview(active.preview.token)
+      }
     }
-  }
+  }, [])
 
   function handleOpenChange(nextOpen: boolean) {
-    if (!nextOpen && preview && !result) {
-      void cancelActivePreview(preview.token)
-      setPreview(null)
+    if (!nextOpen) {
+      sessionSeqRef.current += 1
+      invalidatePreview()
     }
     onOpenChange(nextOpen)
   }
 
   function toggleUnit(unitId: string) {
+    invalidatePreview()
     setSelectedUnitIds((prev) =>
       prev.includes(unitId) ? prev.filter((id) => id !== unitId) : [...prev, unitId],
     )
-    setPreview(null)
   }
+
+  const isPreviewMatched = Boolean(
+    open &&
+      !previewing &&
+      previewState != null &&
+      previewState.sessionSeq === sessionSeqRef.current &&
+      previewState.formKey === currentFormKey &&
+      previewState.preview.teaching_class_id === selectedClassId &&
+      previewState.preview.assigned_date === assignedDate &&
+      (previewState.preview.due_date ?? '') === dueDate &&
+      previewState.preview.initial_status === initialStatus &&
+      previewState.preview.correction_mode === correctionMode &&
+      Boolean(previewState.preview.include_zero_loss) ===
+        (correctionMode === 'personal_loss' ? includeZeroLoss : false),
+  )
+  const preview = isPreviewMatched && previewState ? previewState.preview : null
 
   async function handlePreview() {
     if (paperVersionId == null) return
@@ -212,10 +323,10 @@ export function CorrectionAssignDialog({
       setError('请选择布置日期')
       return
     }
-    if (preview) {
-      void cancelActivePreview(preview.token)
-      setPreview(null)
-    }
+    invalidatePreview()
+    const reqSeq = previewReqSeqRef.current
+    const reqSessionSeq = sessionSeqRef.current
+    const reqFormKey = currentFormKeyRef.current
     setPreviewing(true)
     setError(null)
     setResult(null)
@@ -237,30 +348,78 @@ export function CorrectionAssignDialog({
         initial_status: initialStatus,
         ...(typeof revisionCounter === 'number' ? { expected_revision_counter: revisionCounter } : {}),
       })
-      setPreview(resp)
+      if (
+        !openRef.current ||
+        sessionSeqRef.current !== reqSessionSeq ||
+        previewReqSeqRef.current !== reqSeq ||
+        currentFormKeyRef.current !== reqFormKey
+      ) {
+        void cancelActivePreview(resp.token)
+        return
+      }
+      const bound: BoundCorrectionPreview = {
+        preview: resp,
+        formKey: reqFormKey,
+        sessionSeq: reqSessionSeq,
+      }
+      activePreviewRef.current = bound
+      setPreviewState(bound)
     } catch (err) {
+      if (
+        !openRef.current ||
+        sessionSeqRef.current !== reqSessionSeq ||
+        previewReqSeqRef.current !== reqSeq
+      ) {
+        return
+      }
       if (err instanceof ApiV1Error && err.status === 409) {
         setError('试卷已重新核分或版本发生变化，请刷新页面后重新预览')
       } else {
         setError(apiErrorMessage(err))
       }
     } finally {
-      setPreviewing(false)
+      if (
+        openRef.current &&
+        sessionSeqRef.current === reqSessionSeq &&
+        previewReqSeqRef.current === reqSeq
+      ) {
+        setPreviewing(false)
+      }
     }
   }
 
   async function handleConfirm() {
-    if (!preview || !preview.can_confirm || confirmingRef.current) return
+    const active = activePreviewRef.current
+    if (
+      !openRef.current ||
+      !isPreviewMatched ||
+      !preview ||
+      !active ||
+      active.sessionSeq !== sessionSeqRef.current ||
+      active.formKey !== currentFormKeyRef.current ||
+      active.preview.token !== preview.token ||
+      !preview.can_confirm ||
+      confirmingRef.current
+    ) {
+      if (active && (active.sessionSeq !== sessionSeqRef.current || active.formKey !== currentFormKeyRef.current)) {
+        invalidatePreview()
+      }
+      return
+    }
+    const tokenToConfirm = preview.token
     confirmingRef.current = true
     setConfirming(true)
     setError(null)
     try {
-      const res = await homeworkCorrectionConfirm(preview.token)
+      const res = await homeworkCorrectionConfirm(tokenToConfirm)
+      activePreviewRef.current = null
+      setPreviewState(null)
       setResult(res)
-      setPreview(null)
       onCreated?.(res)
     } catch (err) {
       if (err instanceof ApiV1Error && err.status === 409) {
+        activePreviewRef.current = null
+        setPreviewState(null)
         setError('试卷已改分、班级成员变动（如转班）或预览已失效，请重新预览后再确认。')
       } else {
         setError(apiErrorMessage(err))
@@ -330,8 +489,8 @@ export function CorrectionAssignDialog({
                   id="corr-class"
                   value={selectedClassId ?? ''}
                   onChange={(e) => {
+                    invalidatePreview()
                     setSelectedClassId(e.target.value ? Number(e.target.value) : null)
-                    setPreview(null)
                   }}
                   className="h-9 w-full rounded-md border border-slate-200 bg-white pl-2.5 text-sm"
                 >
@@ -354,8 +513,8 @@ export function CorrectionAssignDialog({
                   id="corr-content"
                   value={content}
                   onChange={(e) => {
+                    invalidatePreview()
                     setContent(e.target.value)
-                    setPreview(null)
                   }}
                   placeholder={`${examName} 订正`}
                 />
@@ -370,8 +529,8 @@ export function CorrectionAssignDialog({
                   type="date"
                   value={assignedDate}
                   onChange={(e) => {
+                    invalidatePreview()
                     setAssignedDate(e.target.value)
-                    setPreview(null)
                   }}
                 />
               </div>
@@ -385,8 +544,8 @@ export function CorrectionAssignDialog({
                   type="date"
                   value={dueDate}
                   onChange={(e) => {
+                    invalidatePreview()
                     setDueDate(e.target.value)
-                    setPreview(null)
                   }}
                 />
               </div>
@@ -400,8 +559,8 @@ export function CorrectionAssignDialog({
                       type="button"
                       data-testid={`corr-mode-${m}`}
                       onClick={() => {
+                        invalidatePreview()
                         setCorrectionMode(m)
-                        setPreview(null)
                       }}
                       className={`rounded-md border px-3 py-1.5 text-xs font-medium transition ${
                         correctionMode === m
@@ -418,8 +577,8 @@ export function CorrectionAssignDialog({
                       aria-label="初始收交状态"
                       value={initialStatus}
                       onChange={(e) => {
+                        invalidatePreview()
                         setInitialStatus(e.target.value as 'missing' | 'submitted')
-                        setPreview(null)
                       }}
                       className="rounded border border-slate-200 bg-white pl-2 py-1 text-xs"
                     >
@@ -436,8 +595,8 @@ export function CorrectionAssignDialog({
                     type="checkbox"
                     checked={includeZeroLoss}
                     onChange={(e) => {
+                      invalidatePreview()
                       setIncludeZeroLoss(e.target.checked)
-                      setPreview(null)
                     }}
                   />
                   包含无失分题学生（默认关闭：全对、缺考或暂不可判断者不进入应交名单）
@@ -453,8 +612,8 @@ export function CorrectionAssignDialog({
                         type="button"
                         className="text-sky-700 hover:underline"
                         onClick={() => {
+                          invalidatePreview()
                           setSelectedUnitIds(assignableUnits.map((u) => u.unit_id))
-                          setPreview(null)
                         }}
                       >
                         全选
@@ -463,8 +622,8 @@ export function CorrectionAssignDialog({
                         type="button"
                         className="text-slate-500 hover:underline"
                         onClick={() => {
+                          invalidatePreview()
                           setSelectedUnitIds([])
-                          setPreview(null)
                         }}
                       >
                         清空
@@ -620,7 +779,7 @@ export function CorrectionAssignDialog({
                     </Button>
                     <Button
                       type="button"
-                      disabled={!preview.can_confirm || confirming}
+                      disabled={!isPreviewMatched || !preview.can_confirm || confirming || previewing}
                       onClick={handleConfirm}
                       data-testid="correction-confirm-btn"
                     >

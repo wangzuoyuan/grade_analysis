@@ -1501,16 +1501,22 @@ function AssignmentDetailView({
       ) : null}
       {filteredSubmissions.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-6 text-center text-sm text-slate-500 bg-white rounded-md border border-dashed border-slate-200">
-          <p>当前分类下暂无人员记录</p>
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="mt-1 text-xs text-brand-600"
-            onClick={() => onFilterChange('all')}
-          >
-            查看全部学生名单 ({counts.all} 人)
-          </Button>
+          {detail.submissions.length === 0 && (detail.removed_correction_students?.length ?? 0) > 0 ? (
+            <p>当前应交名单为空（学生已在重新核分后移出，可在下方只读区查看历史题单）</p>
+          ) : (
+            <>
+              <p>当前分类下暂无人员记录</p>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="mt-1 text-xs text-brand-600"
+                onClick={() => onFilterChange('all')}
+              >
+                查看全部学生名单 ({counts.all} 人)
+              </Button>
+            </>
+          )}
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -1644,22 +1650,63 @@ function AssignmentDetailView({
           </Table>
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <Button type="button" size="sm" onClick={onSaveEdits} disabled={patching}>
-          {patching ? '保存中…' : '保存修改'}
-        </Button>
-        {activeFilter !== 'all' ? (
-          <span className="text-xs text-slate-400">
-            当前仅显示「{
-              activeFilter === 'missing' ? '缺交' :
-              activeFilter === 'forgot' ? '忘带' :
-              activeFilter === 'excused' ? '请假' :
-              activeFilter === 'submitted' ? '已交' :
-              activeFilter === 'attendance' ? '出勤异常' : '负面评价'
-            }」人员（共 {filteredSubmissions.length} 人）；如需核对全班可切回「全部」
-          </span>
-        ) : null}
-      </div>
+      {(detail.removed_correction_students?.length ?? 0) > 0 && onOpenCorrectionStudent ? (
+        <div
+          className="rounded-md border border-amber-200/80 bg-amber-50/40 px-3 py-2.5 text-xs"
+          data-testid="removed-correction-students-section"
+        >
+          <div className="mb-1.5 font-medium text-amber-900">
+            已移出应交名单的学生（仅查历史题单，不计入应交人数与提交率分母，共 {String(detail.removed_correction_students?.length ?? 0)} 人）
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {(detail.removed_correction_students ?? []).map((rs) => (
+              <div
+                key={String(rs.person_id)}
+                className="flex flex-wrap items-center gap-1.5 rounded border border-amber-200 bg-white px-2.5 py-1"
+              >
+                <button
+                  type="button"
+                  data-testid={`removed-correction-student-btn-${String(rs.person_id)}`}
+                  onClick={() => onOpenCorrectionStudent(rs.person_id, rs.name)}
+                  className="font-medium text-sky-700 hover:underline"
+                >
+                  {rs.name ?? '（未命名）'}
+                </button>
+                <Badge variant="outline" className="border-amber-200 bg-amber-50 text-[10px] font-normal text-amber-800">
+                  已移出名单
+                </Badge>
+                {rs.historical_submission_status ? (
+                  <span className="text-[11px] text-slate-500">
+                    移出前：{homeworkStatusLabel(rs.historical_submission_status)}
+                  </span>
+                ) : null}
+                <span className="text-[11px] tabular-nums text-slate-500">
+                  归档 {String(rs.removed_item_count)} 题
+                  {rs.removed_at_revision != null ? `（快照 v${String(rs.removed_at_revision)}）` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {detail.submissions.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <Button type="button" size="sm" onClick={onSaveEdits} disabled={patching}>
+            {patching ? '保存中…' : '保存修改'}
+          </Button>
+          {activeFilter !== 'all' ? (
+            <span className="text-xs text-slate-400">
+              当前仅显示「{
+                activeFilter === 'missing' ? '缺交' :
+                activeFilter === 'forgot' ? '忘带' :
+                activeFilter === 'excused' ? '请假' :
+                activeFilter === 'submitted' ? '已交' :
+                activeFilter === 'attendance' ? '出勤异常' : '负面评价'
+              }」人员（共 {filteredSubmissions.length} 人）；如需核对全班可切回「全部」
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }

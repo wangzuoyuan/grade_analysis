@@ -3128,6 +3128,14 @@ export interface HomeworkSubmissionOut extends HomeworkSubmissionBrief {
   correction_still_wrong_count?: number | null
 }
 
+export interface HomeworkRemovedCorrectionStudent {
+  person_id: number
+  name: string | null
+  removed_item_count: number
+  historical_submission_status: string | null
+  removed_at_revision: number | null
+}
+
 export interface HomeworkAssignmentDetail extends HomeworkRateStats {
   metadata: ResponseMetadata
   assignment_id: number
@@ -3156,6 +3164,7 @@ export interface HomeworkAssignmentDetail extends HomeworkRateStats {
   paper_regraded?: boolean
   expected_members: HomeworkPersonBrief[]
   submissions: HomeworkSubmissionOut[]
+  removed_correction_students?: HomeworkRemovedCorrectionStudent[]
 }
 
 export interface HomeworkDashboardGroup extends HomeworkRateStats {

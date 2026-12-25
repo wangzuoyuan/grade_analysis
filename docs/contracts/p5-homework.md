@@ -281,7 +281,8 @@ H06（学期自动/手工/重复编辑 4xx）→ §5 测试。
     `score_fact`）。已因重新核分移出应交名单的历史学生返回
     `submission_status='removed'`、`in_expected_members=false`、`removed_from_expected=true`
     及 `historical_submission_status`，绝不误显示为默认已交；归档题单与修订历史仍允许查看
-    （`has_correction_items=true`）。
+    （`has_correction_items=true`），且 `GET /homework/assignments/{id}` 仅向归属教学班额外返回
+    只读的 `removed_correction_students` 列表（不计入应交人数、提交率分母和可编辑 `submissions`）。
   - `POST /api/v1/homework/assignments/{id}/correction-sync/preview` 与
     `/correction-sync/confirm`：重新核分后对比增删与分值差异（基于 `expected_members_json`
     与活跃题单共同识别存量学生，避免 `include_zero_loss=true` 的 0 题全对生误报新增；
