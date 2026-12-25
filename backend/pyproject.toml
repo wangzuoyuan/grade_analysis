@@ -16,6 +16,9 @@ dependencies = [
     "mcp>=2.1.0,<3",
     # 学生名册「无学号按姓名拼音」排序（纯 Python）
     "pypinyin>=0.53.0",
+    # 系统内试卷解析（D5 #21）：本地 PDF 转图与图片校验/归一化
+    "Pillow>=10.0.0",
+    "pypdfium2>=4.30.0",
 ]
 
 [project.scripts]
