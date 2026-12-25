@@ -89,3 +89,23 @@ test('All entry points are wired: Matrix, Student Drawer, Student Profile, Homew
   assert.ok(TABLE_SRC.includes('data-testid="correction-sync-btn"'))
   assert.ok(TABLE_SRC.includes('correction-student-btn-'))
 })
+
+test('PR #51 review fixes: sheet reset/guard, removed status label, correction_mode gate, group reconcile', () => {
+  const SHARED_SRC = read('../src/components/homework/shared.ts')
+  assert.ok(SHARED_SRC.includes("removed: '已移出名单'"))
+
+  // 切换学生或关闭时立即清空 data/drafts，并按当前 target 守卫保存与渲染
+  assert.ok(SHEET_SRC.includes('isCurrentTargetLoaded'))
+  assert.ok(SHEET_SRC.includes('data.person_id === personId'))
+  assert.ok(SHEET_SRC.includes('data.assignment_id === assignmentId'))
+  assert.ok(SHEET_SRC.includes('removed_from_expected'))
+  assert.ok(SHEET_SRC.includes('historical_submission_status'))
+
+  // 普通练习即便挂接 source_paper_version_id 也不误标为试卷订正
+  assert.ok(TABLE_SRC.includes("detail.correction_mode !== 'manual'"))
+  assert.ok(TABLE_SRC.includes("item.correction_mode !== 'manual'"))
+
+  // 同步弹窗提示题组口径自动对齐
+  assert.ok(SYNC_SRC.includes('reconciled_units'))
+  assert.ok(SYNC_SRC.includes('题组口径已自动对齐'))
+})

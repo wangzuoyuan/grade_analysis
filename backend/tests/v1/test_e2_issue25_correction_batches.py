@@ -48,6 +48,7 @@ from app.db.workspace_models import (
     WsHomeworkCorrectionItem,
     WsHomeworkCorrectionRevision,
     WsPaperClassImport,
+    WsPaperItemGroup,
     WsPaperItemScore,
     WsPaperScoringItem,
     WsPaperStudentResponse,
@@ -1143,3 +1144,718 @@ def test_migration_0031_to_0032_idempotent_backup_restore_and_downgrade():
             con.close()
 
         _alembic(data_dir, "upgrade", "head")
+
+
+# ─────────────────────────── PR #51 审核意见专项回归测试 ───────────────────────────
+
+
+def test_review_p1_sync_rejects_departed_student_and_drift(client):
+    """P1：核分同步对新增应交者校验订正布置日班籍，且预览→确认间离班返回 409。"""
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_p1")
+        paper = _seed_paper(db, env, exam_date=date(2026, 11, 10), rev=1)
+    finally:
+        db.close()
+
+    # 11月15日布置个人失分订正：张明、李华应交（王芳全对排除）
+    r_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-15",
+            "initial_status": "missing",
+        },
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    r_conf = client.post(
+        f"{API_HW}/correction/confirm",
+        json={"token": r_prev.json()["token"]},
+    )
+    assert r_conf.status_code == 200, r_conf.text
+    aid = r_conf.json()["assignment_id"]
+    assert r_conf.json()["expected_count"] == 2
+
+    # 核分修订 r2：王芳 Q1 改为 0 分（失 4 分），进入 added_students
+    db = SessionLocal()
+    try:
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 2
+        wang_q1 = db.get(WsPaperItemScore, paper["scores"][(env["s_wang"], "q1")])
+        wang_q1.score = 0.0
+        wang_q1.score_status = "zero"
+        db.commit()
+    finally:
+        db.close()
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+    r_sp1 = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp1.status_code == 200, r_sp1.text
+    sp1 = r_sp1.json()
+    assert [s["person_id"] for s in sp1["added_students"]] == [env["s_wang"]]
+
+    # 预览与确认之间，将王芳的原班成员 valid_to 改为 2026-11-12（早于布置日 11-15）
+    db = SessionLocal()
+    try:
+        mem = (
+            db.query(TeachingClassMember)
+            .filter(
+                TeachingClassMember.teaching_class_id == env["cls1_id"],
+                TeachingClassMember.identity_id == env["s_wang"],
+            )
+            .one()
+        )
+        mem.valid_to = date(2026, 11, 12)
+        db.commit()
+    finally:
+        db.close()
+
+    # 使用过期预览确认 → 必须 409 拒绝，快照与应交名单不变
+    r_sc1 = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/confirm",
+        params=scope,
+        json={"token": sp1["token"]},
+    )
+    assert r_sc1.status_code == 409, r_sc1.text
+
+    r_det_after_reject = client.get(f"{API_HW}/assignments/{aid}", params=scope)
+    assert r_det_after_reject.status_code == 200
+    assert r_det_after_reject.json()["expected_count"] == 2
+    assert r_det_after_reject.json()["snapshot_version"] == 1
+
+    # 重新发起同步预览：王芳布置日已离班，绝不进入 added_students
+    r_sp2 = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp2.status_code == 200, r_sp2.text
+    sp2 = r_sp2.json()
+    assert sp2["added_students"] == []
+
+    # 确认同步成功，保留原 2 人与 snapshot_version=2
+    r_sc2 = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/confirm",
+        params=scope,
+        json={"token": sp2["token"]},
+    )
+    assert r_sc2.status_code == 200, r_sc2.text
+    assert r_sc2.json()["snapshot_version"] == 2
+    assert r_sc2.json()["expected_count"] == 2
+
+    # 相邻场景：首次布置预览也应排除布置日已离班学生（王芳）
+    r_init_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-16",
+            "initial_status": "missing",
+            "content": "期中测试 二次订正",
+        },
+    )
+    assert r_init_prev.status_code == 200, r_init_prev.text
+    init_prev = r_init_prev.json()
+    assert env["s_wang"] not in [s["identity_id"] for s in init_prev["students"]]
+    assert any(
+        ex["identity_id"] == env["s_wang"] and "2026-11-16" in ex["exclude_reason"]
+        for ex in init_prev["excluded_students"]
+    )
+    # 首次预览→确认间若张明 valid_to 提前离班 → 确认必须 409
+    db = SessionLocal()
+    try:
+        mem_z = (
+            db.query(TeachingClassMember)
+            .filter(
+                TeachingClassMember.teaching_class_id == env["cls1_id"],
+                TeachingClassMember.identity_id == env["s_zhang"],
+            )
+            .one()
+        )
+        mem_z.valid_to = date(2026, 11, 14)
+        db.commit()
+    finally:
+        db.close()
+    r_init_conf = client.post(
+        f"{API_HW}/correction/confirm",
+        json={"token": init_prev["token"]},
+    )
+    assert r_init_conf.status_code == 409, r_init_conf.text
+
+
+def test_review_p2_removed_student_status_and_archived_history_access(client):
+    """P2：核分移出后历史题单明确返回 removed + 历史状态；全部归档后仍保留 has_correction_items。"""
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_p2")
+        paper = _seed_paper(db, env, exam_date=date(2026, 11, 10), rev=1)
+    finally:
+        db.close()
+
+    r_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-15",
+            "initial_status": "missing",
+        },
+    )
+    assert r_prev.status_code == 200
+    r_conf = client.post(f"{API_HW}/correction/confirm", json={"token": r_prev.json()["token"]})
+    assert r_conf.status_code == 200
+    aid = r_conf.json()["assignment_id"]
+    rev = r_conf.json()["revision"]
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+
+    # 张明改为 submitted，李华保留默认 missing 且不编辑
+    r_patch_sub = client.patch(
+        f"{API_HW}/assignments/{aid}",
+        params=scope,
+        json={"revision": rev, "rows": [{"person_id": env["s_zhang"], "status": "submitted"}]},
+    )
+    assert r_patch_sub.status_code == 200, r_patch_sub.text
+
+    # 移出前统计与李华状态
+    r_det0 = client.get(f"{API_HW}/assignments/{aid}", params=scope).json()
+    assert r_det0["expected_count"] == 2
+    assert r_det0["submitted"] == 1
+    assert r_det0["missing"] == 1
+    r_li0 = client.get(f"{API_HW}/assignments/{aid}/students/{env['s_li']}/correction-items", params=scope).json()
+    assert r_li0["submission_status"] == "missing"
+
+    # 核分 r2：李华 Q2 改为满分 6（全对，将被移出应交名单）
+    db = SessionLocal()
+    try:
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 2
+        li_q2 = db.get(WsPaperItemScore, paper["scores"][(env["s_li"], "q2")])
+        li_q2.score = 6.0
+        li_q2.score_status = "scored"
+        db.commit()
+    finally:
+        db.close()
+
+    r_sp = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp.status_code == 200
+    rem_li = [s for s in r_sp.json()["removed_students"] if s["person_id"] == env["s_li"]][0]
+    assert rem_li["current_submission_status"] == "missing"
+    assert rem_li["will_preserve_submitted"] is False
+
+    r_sc = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/confirm",
+        params=scope,
+        json={"token": r_sp.json()["token"]},
+    )
+    assert r_sc.status_code == 200
+    assert r_sc.json()["expected_count"] == 1
+
+    # 移出后：李华历史题单返回 removed（绝不是 submitted）与 historical_submission_status='missing'
+    r_li1 = client.get(f"{API_HW}/assignments/{aid}/students/{env['s_li']}/correction-items", params=scope)
+    assert r_li1.status_code == 200, r_li1.text
+    li1 = r_li1.json()
+    assert li1["removed_count"] == 1
+    assert li1["active_count"] == 0
+    assert li1["submission_status"] == "removed"
+    assert li1["in_expected_members"] is False
+    assert li1["removed_from_expected"] is True
+    assert li1["historical_submission_status"] == "missing"
+
+    # 移出后统计：分母不包含李华
+    r_det1 = client.get(f"{API_HW}/assignments/{aid}", params=scope).json()
+    assert r_det1["expected_count"] == 1
+    assert r_det1["submitted"] == 1
+    assert r_det1["missing"] == 0
+    assert r_det1["submission_rate"] == 1.0
+
+    # 核分 r3：张明（已交）也全对 → 有效题目归零，但因已交仍保留在应交名单与历史题单中
+    db = SessionLocal()
+    try:
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 3
+        z_q1 = db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q1")])
+        z_q1.score = 4.0
+        z_q1.score_status = "scored"
+        z_q3 = db.get(WsPaperItemScore, paper["scores"][(env["s_zhang"], "q3")])
+        z_q3.score = 10.0
+        z_q3.score_status = "scored"
+        db.commit()
+    finally:
+        db.close()
+
+    r_sp2 = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp2.status_code == 200
+    r_sc2 = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/confirm",
+        params=scope,
+        json={"token": r_sp2.json()["token"]},
+    )
+    assert r_sc2.status_code == 200
+
+    # 全部有效题目归零后，detail 与 list 仍返回 has_correction_items=True
+    r_det2 = client.get(f"{API_HW}/assignments/{aid}", params=scope).json()
+    assert r_det2["has_correction_items"] is True
+    assert r_det2["expected_count"] == 1
+    r_list = client.get(f"{API_HW}/assignments", params=scope).json()
+    row_item = [x for x in r_list["items"] if x["assignment_id"] == aid][0]
+    assert row_item["has_correction_items"] is True
+
+    # 张明历史题单仍可读（active=0, removed=2, submission_status='submitted'）
+    r_zh = client.get(f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items", params=scope).json()
+    assert r_zh["active_count"] == 0
+    assert r_zh["removed_count"] == 2
+    assert r_zh["submission_status"] == "submitted"
+
+    # 再次同步预览不应再把张明重复列为 removed_students
+    r_sp3 = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp3.status_code == 200
+    assert r_sp3.json()["has_changes"] is False
+    assert r_sp3.json()["removed_students"] == []
+    assert r_sp3.json()["added_students"] == []
+
+
+def test_review_plain_practice_with_source_paper_not_treated_as_correction(client):
+    """两单集成：关联往期试卷的普通练习（source='teacher', correction_mode=None）不视为订正。"""
+    from app.homework.correction import is_correction_assignment, is_post_exam_correction_for
+
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_plain")
+        paper = _seed_paper(db, env, exam_date=date(2026, 11, 10), rev=1)
+        a_plain = HomeworkAssignment(
+            data_domain="teaching",
+            class_ref_id=env["cls1_id"],
+            academic_year_id=env["ay_id"],
+            subject="物理",
+            content="期中同类题强化练习",
+            source="teacher",
+            source_paper_version_id=paper["pv_id"],
+            source_exam_event_id=env["ev1_id"],
+            source_exam_name="期中测试",
+            source_exam_date=date(2026, 11, 10),
+            correction_mode=None,
+            assigned_date=date(2026, 11, 8),
+            batch_token="plain-linked-paper",
+            expected_members_json=json.dumps([env["s_zhang"], env["s_li"]]),
+            revision=1,
+            status="active",
+        )
+        db.add(a_plain)
+        db.flush()
+        db.add(
+            HomeworkSubmission(
+                assignment_id=a_plain.id,
+                person_id=env["s_zhang"],
+                submission_status="missing",
+            )
+        )
+        # 试卷已升级修订号，普通练习也不应显示 paper_regraded
+        pv = db.get(WsPaperVersion, paper["pv_id"])
+        pv.revision_counter = 2
+        db.commit()
+
+        assert is_correction_assignment(a_plain) is False
+        assert is_post_exam_correction_for(db, a_plain, exam_event_id=env["ev1_id"]) is False
+        plain_id = a_plain.id
+    finally:
+        db.close()
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+    # 不出现在 existing_correction_batches
+    r_papers = client.get(f"{API_HW}/correction/papers", params=scope)
+    assert r_papers.status_code == 200
+    assert r_papers.json()["papers"][0]["existing_correction_batches"] == []
+
+    # 详情不提示 paper_regraded，同步预览拒绝（422）
+    r_det = client.get(f"{API_HW}/assignments/{plain_id}", params=scope).json()
+    assert r_det["paper_regraded"] is False
+    assert r_det["has_correction_items"] is False
+    r_sync = client.post(f"{API_HW}/assignments/{plain_id}/correction-sync/preview", params=scope)
+    assert r_sync.status_code == 422
+
+    # 考前作业相关性仍计入该普通练习（张明缺交 → x == 0.0）
+    r_hc = client.get(f"{API_HW}/correlation", params={**scope, "exam_name": "期中测试"})
+    assert r_hc.status_code == 200, r_hc.text
+    pairs = {p["person_id"]: p["x"] for p in r_hc.json()["pairs"]}
+    assert pairs[env["s_zhang"]] == 0.0
+
+
+def test_review_patch_preserves_omitted_note_and_atomic_revision_conflict(client):
+    """Codex [2]/[4]：PATCH 省略 correction_note 保留原备注；显式 null 清空；并发 revision 原子冲突 409。"""
+    from app.core.errors import LinkVersionConflict
+    from app.homework.correction import patch_student_correction_items
+
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_patch")
+        paper = _seed_paper(db, env)
+    finally:
+        db.close()
+
+    r_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "assigned_date": "2026-11-15",
+        },
+    )
+    r_conf = client.post(f"{API_HW}/correction/confirm", json={"token": r_prev.json()["token"]})
+    aid = r_conf.json()["assignment_id"]
+    rev = r_conf.json()["revision"]
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+    # 1. 写入初始备注
+    r1 = client.patch(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params=scope,
+        json={
+            "revision": rev,
+            "items": [{"unit_id": "q1", "correction_status": "corrected", "correction_note": "画受力图"}],
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    rev = r1.json()["revision"]
+
+    # 2. 省略 correction_note → 原备注必须保留
+    r2 = client.patch(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params=scope,
+        json={
+            "revision": rev,
+            "items": [{"unit_id": "q1", "correction_status": "still_wrong"}],
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    rev = r2.json()["revision"]
+    it_q1 = [
+        it
+        for it in client.get(
+            f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items", params=scope
+        ).json()["items"]
+        if it["unit_id"] == "q1"
+    ][0]
+    assert it_q1["correction_status"] == "still_wrong"
+    assert it_q1["correction_note"] == "画受力图"
+
+    # 3. 显式传 null → 清空备注
+    r3 = client.patch(
+        f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items",
+        params=scope,
+        json={
+            "revision": rev,
+            "items": [{"unit_id": "q1", "correction_status": "corrected", "correction_note": None}],
+        },
+    )
+    assert r3.status_code == 200, r3.text
+    rev = r3.json()["revision"]
+    it_q1_cleared = [
+        it
+        for it in client.get(
+            f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items", params=scope
+        ).json()["items"]
+        if it["unit_id"] == "q1"
+    ][0]
+    assert it_q1_cleared["correction_note"] is None
+
+    # 4. 两个独立 Session 模拟并发读取同一 revision，先后执行条件更新 → 后者必须抛 LinkVersionConflict
+    db1 = SessionLocal()
+    db2 = SessionLocal()
+    try:
+        a1 = db1.get(HomeworkAssignment, aid)
+        a2 = db2.get(HomeworkAssignment, aid)
+        assert a1.revision == rev and a2.revision == rev
+        res1 = patch_student_correction_items(
+            db1,
+            a1,
+            env["s_zhang"],
+            rev,
+            [{"unit_id": "q1", "correction_status": "still_wrong", "correction_note": "首写保留"}],
+        )
+        assert res1["revision"] == rev + 1
+        try:
+            patch_student_correction_items(
+                db2,
+                a2,
+                env["s_zhang"],
+                rev,
+                [{"unit_id": "q1", "correction_status": "corrected", "correction_note": "并发覆盖"}],
+            )
+            raise AssertionError("stale concurrent PATCH must raise LinkVersionConflict")
+        except LinkVersionConflict:
+            pass
+    finally:
+        db1.close()
+        db2.close()
+
+    # 校验数据库仍保留首写内容
+    it_final = [
+        it
+        for it in client.get(
+            f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items", params=scope
+        ).json()["items"]
+        if it["unit_id"] == "q1"
+    ][0]
+    assert it_final["correction_status"] == "still_wrong"
+    assert it_final["correction_note"] == "首写保留"
+
+
+def test_review_include_zero_loss_sync_no_phantom_added_students(client):
+    """Codex [5]：include_zero_loss=True 的 0 题全对生在无改动同步预览中不误报为 added_students。"""
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_zero")
+        paper = _seed_paper(db, env)
+    finally:
+        db.close()
+
+    r_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": paper["pv_id"],
+            "correction_mode": "personal_loss",
+            "include_zero_loss": True,
+            "assigned_date": "2026-11-15",
+        },
+    )
+    assert r_prev.status_code == 200
+    assert r_prev.json()["expected_student_count"] == 3
+    r_conf = client.post(f"{API_HW}/correction/confirm", json={"token": r_prev.json()["token"]})
+    assert r_conf.status_code == 200
+    aid = r_conf.json()["assignment_id"]
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+    r_sp = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp.status_code == 200, r_sp.text
+    sp = r_sp.json()
+    assert sp["added_students"] == []
+    assert sp["removed_students"] == []
+    assert sp["student_diffs"] == []
+    assert sp["has_changes"] is False
+
+
+def test_review_selected_units_group_transition_reconciles_sync(client):
+    """Codex [6]：selected_units 含 group:<key> 在子题满分全部确认后自动展开对齐，不报 422。"""
+    db = SessionLocal()
+    try:
+        env = _seed_physics_env(db, tag="rev_grp")
+        pv = WsPaperVersion(
+            academic_year_id=env["ay_id"],
+            exam_event_id=env["ev1_id"],
+            exam_name="期中测试",
+            exam_date=date(2026, 11, 10),
+            subject="物理",
+            paper_variant="A卷",
+            version_no=1,
+            revision_counter=1,
+            status="confirmed",
+        )
+        db.add(pv)
+        db.flush()
+        ci = WsPaperClassImport(
+            paper_version_id=pv.id,
+            teaching_class_id=env["cls1_id"],
+            academic_year_id=env["ay_id"],
+            exam_event_id=env["ev1_id"],
+            filename="group_scores.xlsx",
+            file_format="xlsx",
+            content_digest="grp-v1",
+            status="confirmed",
+        )
+        db.add(ci)
+        db.flush()
+        it_a = WsPaperScoringItem(
+            paper_version_id=pv.id,
+            item_id="q18_1",
+            col_key="c1",
+            source_col_index=1,
+            source_label="第18(1)题",
+            question_no="18",
+            sub_no="1",
+            group_key="g18",
+            group_label="第18题",
+            max_points=None,
+            max_points_source="unknown",
+            review_status="review",
+            scoring_mode="regular",
+            sort_order=1,
+        )
+        it_b = WsPaperScoringItem(
+            paper_version_id=pv.id,
+            item_id="q18_2",
+            col_key="c2",
+            source_col_index=2,
+            source_label="第18(2)题",
+            question_no="18",
+            sub_no="2",
+            group_key="g18",
+            group_label="第18题",
+            max_points=None,
+            max_points_source="unknown",
+            review_status="review",
+            scoring_mode="regular",
+            sort_order=2,
+        )
+        db.add_all([it_a, it_b])
+        db.flush()
+        grp = WsPaperItemGroup(
+            paper_version_id=pv.id,
+            group_key="g18",
+            group_label="第18题",
+            max_points=8.0,
+            max_points_source="paper_text",
+            max_points_evidence="卷面标注8分",
+            member_item_ids=["q18_1", "q18_2"],
+            confirm_seq=1,
+        )
+        db.add(grp)
+        for idx, (pid, nm, sid, sa, sb) in enumerate(
+            [
+                (env["s_zhang"], "张明", "T001", 2.0, 3.0),
+                (env["s_li"], "李华", "T002", 3.0, 5.0),
+            ],
+            start=1,
+        ):
+            resp = WsPaperStudentResponse(
+                paper_version_id=pv.id,
+                class_import_id=ci.id,
+                teaching_class_id=env["cls1_id"],
+                identity_id=pid,
+                row_index=idx,
+                student_name=nm,
+                student_id_text=sid,
+                match_status="matched",
+                row_status="committed",
+                reported_total=sa + sb,
+            )
+            db.add(resp)
+            db.flush()
+            db.add_all([
+                WsPaperItemScore(
+                    paper_version_id=pv.id,
+                    response_id=resp.id,
+                    scoring_item_id=it_a.id,
+                    identity_id=pid,
+                    score=sa,
+                    score_status="scored",
+                    raw_score_text=str(int(sa)),
+                ),
+                WsPaperItemScore(
+                    paper_version_id=pv.id,
+                    response_id=resp.id,
+                    scoring_item_id=it_b.id,
+                    identity_id=pid,
+                    score=sb,
+                    score_status="scored",
+                    raw_score_text=str(int(sb)),
+                ),
+            ])
+        db.commit()
+        pv_id, it_a_id, it_b_id = pv.id, it_a.id, it_b.id
+    finally:
+        db.close()
+
+    # 1. 以 group:g18 布置 selected_units 订正
+    r_prev = client.post(
+        f"{API_HW}/correction/preview",
+        json={
+            "teaching_class_id": env["cls1_id"],
+            "academic_year_id": env["ay_id"],
+            "subject": "物理",
+            "paper_version_id": pv_id,
+            "correction_mode": "selected_units",
+            "unit_ids": ["group:g18"],
+            "assigned_date": "2026-11-15",
+        },
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    r_conf = client.post(f"{API_HW}/correction/confirm", json={"token": r_prev.json()["token"]})
+    assert r_conf.status_code == 200, r_conf.text
+    aid = r_conf.json()["assignment_id"]
+
+    # 2. 确认两个子题满分 3 和 5，item_stats 切换为 children_confirmed（不再输出 group:g18）
+    db = SessionLocal()
+    try:
+        pv = db.get(WsPaperVersion, pv_id)
+        pv.revision_counter = 2
+        a_obj = db.get(WsPaperScoringItem, it_a_id)
+        b_obj = db.get(WsPaperScoringItem, it_b_id)
+        a_obj.max_points = 3.0
+        a_obj.max_points_source = "teacher_manual"
+        a_obj.review_status = "confirmed"
+        b_obj.max_points = 5.0
+        b_obj.max_points_source = "teacher_manual"
+        b_obj.review_status = "confirmed"
+        db.commit()
+    finally:
+        db.close()
+
+    scope = {
+        "mode": "teaching",
+        "teaching_class_id": env["cls1_id"],
+        "academic_year_id": env["ay_id"],
+        "subject": "物理",
+    }
+    r_sp = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp.status_code == 200, r_sp.text
+    sp = r_sp.json()
+    assert sp["has_changes"] is True
+    assert len(sp["reconciled_units"]) == 1
+    assert sp["reconciled_units"][0]["from_unit_id"] == "group:g18"
+    assert sp["reconciled_units"][0]["to_unit_ids"] == ["q18_1", "q18_2"]
+
+    r_sc = client.post(
+        f"{API_HW}/assignments/{aid}/correction-sync/confirm",
+        params=scope,
+        json={"token": sp["token"]},
+    )
+    assert r_sc.status_code == 200, r_sc.text
+    assert r_sc.json()["snapshot_version"] == 2
+
+    # 校验张明题单：group:g18 已归档，q18_1/q18_2 成为活跃题单
+    r_zh = client.get(f"{API_HW}/assignments/{aid}/students/{env['s_zhang']}/correction-items", params=scope).json()
+    assert [it["unit_id"] for it in r_zh["items"]] == ["q18_1", "q18_2"]
+    assert [it["unit_id"] for it in r_zh["removed_items"]] == ["group:g18"]
+
+    # 再次同步预览无报错且无多余差异
+    r_sp2 = client.post(f"{API_HW}/assignments/{aid}/correction-sync/preview", params=scope)
+    assert r_sp2.status_code == 200, r_sp2.text
+    assert r_sp2.json()["has_changes"] is False

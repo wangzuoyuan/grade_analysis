@@ -716,10 +716,8 @@ class HomeworkAssignment(Base):
     # E2 订正布置）经 preview 请求 source 字段持久化，UI 不采集。
     # server_default 保证裸 SQL 写入方（迁移/备份恢复脚本）不受影响（同 0010 惯例）
     source = Column(String(32), nullable=False, default="teacher", server_default="teacher")
-    # ── E2 / #25 来源试卷与订正快照元数据（E3 / #26 约定来源字段） ──
-    source_paper_version_id = Column(
-        Integer, ForeignKey("ws_paper_version.id", ondelete="SET NULL"), nullable=True
-    )
+    # ── E2 / #25 来源试卷与订正快照元数据（E3 / #26 共享 source_paper_version_id，不建表级 FK） ──
+    source_paper_version_id = Column(Integer, nullable=True)
     source_exam_event_id = Column(
         Integer, ForeignKey("workspace_exam_event.id", ondelete="SET NULL"), nullable=True
     )

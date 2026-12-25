@@ -4345,6 +4345,9 @@ export interface HomeworkStudentCorrectionItemsResponse {
   person_id: number
   name: string | null
   submission_status: string
+  in_expected_members?: boolean
+  removed_from_expected?: boolean
+  historical_submission_status?: string | null
   evaluation: string | null
   attendance: string | null
   content: string
@@ -4390,6 +4393,13 @@ export interface HomeworkCorrectionSyncPreviewResponse {
   from_paper_revision: number
   to_paper_revision: number
   fingerprint_changed: boolean
+  reconciled_units?: Array<{
+    from_unit_id: string
+    to_unit_ids: string[]
+    group_label: string
+    reason: string
+  }>
+  dropped_unit_ids?: string[]
   added_students: Array<{
     person_id: number
     name: string | null

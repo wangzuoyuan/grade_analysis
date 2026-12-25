@@ -1443,7 +1443,10 @@ function AssignmentDetailView({
             {subjectWithContent(detail.subject, batchContent(detail))}
             {' · '}{detail.assigned_date}
           </span>
-          {detail.source_paper_version_id != null && detail.source_paper_version_no != null ? (
+          {detail.source_paper_version_id != null &&
+          detail.source_paper_version_no != null &&
+          detail.correction_mode != null &&
+          detail.correction_mode !== 'manual' ? (
             <Badge variant="outline" className="border-sky-200 bg-sky-50 text-[11px] font-normal text-sky-800">
               试卷订正 · v{String(detail.source_paper_version_no)}·r{String(detail.source_paper_revision ?? 1)}
               {detail.snapshot_version != null ? `（快照 v${String(detail.snapshot_version)}）` : ''}
@@ -1453,7 +1456,10 @@ function AssignmentDetailView({
               订正
             </Badge>
           ) : null}
-          {onOpenCorrectionSync && detail.source_paper_version_id != null ? (
+          {onOpenCorrectionSync &&
+          detail.source_paper_version_id != null &&
+          detail.correction_mode != null &&
+          detail.correction_mode !== 'manual' ? (
             <Button
               type="button"
               size="sm"
@@ -2537,7 +2543,10 @@ function FragmentRow({
         <TableCell className="whitespace-nowrap text-sm">
           <div className="flex flex-wrap items-center gap-1.5">
             <span>{displayHomeworkContent(batchContent(item))}</span>
-            {item.source_paper_version_id != null && item.source_paper_version_no != null ? (
+            {item.source_paper_version_id != null &&
+            item.source_paper_version_no != null &&
+            item.correction_mode != null &&
+            item.correction_mode !== 'manual' ? (
               <Badge variant="outline" className="border-sky-200 bg-sky-50 text-[10px] font-normal text-sky-800">
                 试卷订正 · v{String(item.source_paper_version_no)}·r{String(item.source_paper_revision ?? 1)}
               </Badge>

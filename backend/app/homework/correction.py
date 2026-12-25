@@ -16,7 +16,7 @@ import secrets
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -38,6 +38,7 @@ from app.db.workspace_models import (
     HomeworkSubmission,
     ImportBatch,
     TeachingClass,
+    TeachingClassMember,
     WsHomeworkCorrectionItem,
     WsHomeworkCorrectionRevision,
     WsPaperClassImport,
@@ -57,10 +58,10 @@ VALID_INITIAL_STATUSES = ("missing", "submitted")
 
 
 def is_correction_assignment(a: HomeworkAssignment) -> bool:
-    """是否为订正批次（手工普通订正或关联试卷订正）。"""
+    """是否为订正批次（仅凭明确的 source='correction' 或 correction_mode 判定；
+    普通练习即使关联 source_paper_version_id 也不视为订正）。"""
     return (
         (a.source or "") == "correction"
-        or getattr(a, "source_paper_version_id", None) is not None
         or getattr(a, "correction_mode", None) is not None
     )
 
@@ -113,7 +114,8 @@ def is_post_exam_correction_for(
 ) -> bool:
     """判断某个作业批次是否为目标考试的「考后订正」批次。
 
-    - 仅订正批次（source='correction' 或挂接 source_paper_version_id 或有 correction_mode）可能返回 True；
+    - 仅订正批次（source='correction' 或有明确 correction_mode）可能返回 True，
+      普通练习即便挂接往期 source_paper_version_id 也不视为订正；
     - 优先按归并后的规范考试事件 ID（canonical_id）比对；
     - 否则按考试名称（source_exam_name）+ 兼容日期比对（任一缺日期视为名称匹配）。
     """
@@ -228,6 +230,86 @@ def _require_owned_paper(
     return pv
 
 
+def _teaching_member_ids_on_date(
+    db: Session,
+    teaching_class_id: int,
+    target_date: date,
+) -> Set[int]:
+    """查询某教学班在指定日期（如订正布置日）有效在班的学生身份集合。"""
+    rows = (
+        db.query(TeachingClassMember.identity_id)
+        .filter(
+            TeachingClassMember.teaching_class_id == teaching_class_id,
+            TeachingClassMember.valid_from <= target_date,
+            or_(
+                TeachingClassMember.valid_to.is_(None),
+                TeachingClassMember.valid_to >= target_date,
+            ),
+        )
+        .all()
+    )
+    return {int(row[0]) for row in rows}
+
+
+def _reconcile_selected_unit_ids(
+    stats: Dict[str, Any],
+    unit_ids: Optional[Sequence[str]],
+) -> Tuple[List[str], List[Dict[str, Any]], List[str]]:
+    """把订正快照保存的 selected_units 对齐到当前试卷修订版本的可用计分单元。
+
+    典型场景：布置时某题组处于 group_whole（unit_id='group:<key>'），重新核分确认
+    全部子题满分后，item_stats 切换为 children_confirmed 不再输出 group:<key>，
+    此处自动展开为对应的有效子项 unit_id，避免同步预览永久 422。
+    """
+    if not unit_ids:
+        return [], [], []
+    units_list = list(stats.get("units") or [])
+    units_by_id = {u["unit_id"]: u for u in units_list}
+    groups_by_key = {g["group_key"]: g for g in (stats.get("groups") or []) if g.get("group_key")}
+
+    resolved: List[str] = []
+    seen: Set[str] = set()
+    reconciled: List[Dict[str, Any]] = []
+    dropped: List[str] = []
+
+    for raw_uid in unit_ids:
+        uid = (raw_uid or "").strip()
+        if not uid:
+            continue
+        if uid in units_by_id:
+            if uid not in seen:
+                seen.add(uid)
+                resolved.append(uid)
+            continue
+        if uid.startswith("group:"):
+            gkey = uid[len("group:"):]
+            grp = groups_by_key.get(gkey)
+            if grp is not None:
+                expanded = [
+                    str(mid)
+                    for mid in (grp.get("member_item_ids") or [])
+                    if str(mid) in units_by_id
+                    and units_by_id[str(mid)].get("scoring_mode") != "excluded"
+                ]
+                if expanded:
+                    for mid in expanded:
+                        if mid not in seen:
+                            seen.add(mid)
+                            resolved.append(mid)
+                    reconciled.append(
+                        {
+                            "from_unit_id": uid,
+                            "to_unit_ids": expanded,
+                            "group_label": grp.get("group_label") or gkey,
+                            "reason": f"题组「{grp.get('group_label') or gkey}」已切换为子项计分，自动展开为对应子题",
+                        }
+                    )
+                    continue
+        dropped.append(uid)
+
+    return resolved, reconciled, dropped
+
+
 def _existing_correction_batches_for(
     db: Session,
     teaching_class_id: int,
@@ -239,6 +321,10 @@ def _existing_correction_batches_for(
             HomeworkAssignment.data_domain == "teaching",
             HomeworkAssignment.class_ref_id == teaching_class_id,
             HomeworkAssignment.source_paper_version_id == paper_version_id,
+            or_(
+                HomeworkAssignment.source == "correction",
+                HomeworkAssignment.correction_mode.isnot(None),
+            ),
             HomeworkAssignment.status == "active",
         )
         .order_by(HomeworkAssignment.assigned_date.desc(), HomeworkAssignment.id.desc())
@@ -372,6 +458,8 @@ def check_paper_regraded(
     if (
         ctx.mode != "teaching"
         or a.data_domain != "teaching"
+        or not is_correction_assignment(a)
+        or a.correction_mode not in VALID_CORRECTION_MODES
         or a.source_paper_version_id is None
         or a.class_ref_id not in ctx.class_ids
     ):
@@ -561,8 +649,26 @@ def create_correction_preview(
     existing_same_day = existing_same_day_fn(db, ctx, ctx.subject, assigned_date)
     existing_corr = _existing_correction_batches_for(db, teaching_class_id, pv.id)
 
-    assigned_students: List[Dict[str, Any]] = list(preview.get("students") or [])
+    assigned_day_members = _teaching_member_ids_on_date(db, teaching_class_id, assigned_date)
+    raw_assigned: List[Dict[str, Any]] = list(preview.get("students") or [])
     excluded_students: List[Dict[str, Any]] = list(preview.get("excluded_students") or [])
+    assigned_students: List[Dict[str, Any]] = []
+    for s in raw_assigned:
+        pid = int(s["identity_id"])
+        if pid not in assigned_day_members:
+            excluded_students.append(
+                {
+                    "identity_id": pid,
+                    "student_key": s.get("student_key") or f"c{teaching_class_id}:p{pid}",
+                    "student_name": s.get("student_name") or "",
+                    "student_id_text": s.get("student_id_text"),
+                    "teaching_class_id": teaching_class_id,
+                    "class_label": s.get("class_label") or "",
+                    "exclude_reason": f"该生在订正布置日（{assigned_date.isoformat()}）已不在本教学班名册内，不进入应交名单",
+                }
+            )
+            continue
+        assigned_students.append(s)
     expected_member_ids = [int(s["identity_id"]) for s in assigned_students]
     total_item_count = sum(len(s.get("items") or []) for s in assigned_students)
     data_fingerprint = (preview.get("cache") or {}).get("data_fingerprint")
@@ -614,6 +720,7 @@ def create_correction_preview(
         "source_data_fingerprint": data_fingerprint,
         "ctx_class_ids": list(ctx.class_ids),
         "ctx_member_ids": list(ctx.member_person_ids),
+        "assigned_day_member_ids": sorted(assigned_day_members),
         "ctx_subject": ctx.subject,
         "ctx_link_id": ctx.link_id,
         "ctx_link_version": ctx.link_version,
@@ -796,6 +903,12 @@ def confirm_correction_preview(
         drift["class_ids"] = [snapshot.get("ctx_class_ids"), list(ctx.class_ids)]
     if sorted(ctx.member_person_ids) != sorted(snapshot.get("ctx_member_ids") or []):
         drift["member_person_ids"] = "班级成员已发生变化（如转班/退班）"
+    if snapshot.get("assigned_day_member_ids") is not None:
+        live_assigned_day_members = _teaching_member_ids_on_date(
+            db, int(snapshot["class_ref_id"]), date.fromisoformat(snapshot["assigned_date"])
+        )
+        if sorted(live_assigned_day_members) != sorted(snapshot.get("assigned_day_member_ids") or []):
+            drift["assigned_day_member_ids"] = "订正布置日的班级成员已发生变化（如转班/离班）"
     if (ctx.subject or None) != (snapshot.get("ctx_subject") or None):
         drift["subject"] = [snapshot.get("ctx_subject"), ctx.subject]
     if ctx.link_id != snapshot.get("ctx_link_id"):
@@ -975,11 +1088,14 @@ def get_student_correction_items(
     a: HomeworkAssignment,
     person_id: int,
     student_name: Optional[str],
-    submission_status: str,
+    submission_status: Optional[str],
     evaluation: Optional[str],
     attendance: Optional[str],
+    *,
+    in_expected_members: Optional[bool] = None,
 ) -> Dict[str, Any]:
     expected_ids = set(_parse_expected_ids(a.expected_members_json))
+    in_expected = (person_id in expected_ids) if in_expected_members is None else bool(in_expected_members)
     all_rows = (
         db.query(WsHomeworkCorrectionItem)
         .filter(
@@ -989,7 +1105,7 @@ def get_student_correction_items(
         .order_by(WsHomeworkCorrectionItem.display_order.asc(), WsHomeworkCorrectionItem.id.asc())
         .all()
     )
-    if person_id not in expected_ids and not all_rows:
+    if not in_expected and not all_rows:
         raise ResourceOutOfScope("该学生不在此订正批次应交名单中")
 
     active_items = [_serialize_item_row(r) for r in all_rows if r.is_active == 1]
@@ -1005,14 +1121,37 @@ def get_student_correction_items(
         .all()
     )
 
+    removed_from_expected = not in_expected
+    historical_submission_status: Optional[str] = None
+    if removed_from_expected:
+        # 学生已因重新核分移出应交名单：绝不把空提交行误算为默认已交，明确返回 removed 并附移出前历史状态
+        for rev in revs:
+            rem_meta = (rev.snapshot_payload_json or {}).get("removed_expected_students") or {}
+            entry = rem_meta.get(str(person_id))
+            if isinstance(entry, dict) and entry.get("previous_submission_status"):
+                historical_submission_status = str(entry["previous_submission_status"])
+                break
+        if historical_submission_status is None:
+            historical_submission_status = "missing"
+        eff_submission_status = "removed"
+        eff_evaluation = None
+        eff_attendance = None
+    else:
+        eff_submission_status = submission_status or "submitted"
+        eff_evaluation = evaluation
+        eff_attendance = attendance
+
     return {
         "assignment_id": a.id,
         "assignment_revision": a.revision,
         "person_id": person_id,
         "name": student_name,
-        "submission_status": submission_status,
-        "evaluation": evaluation,
-        "attendance": attendance,
+        "submission_status": eff_submission_status,
+        "in_expected_members": in_expected,
+        "removed_from_expected": removed_from_expected,
+        "historical_submission_status": historical_submission_status,
+        "evaluation": eff_evaluation,
+        "attendance": eff_attendance,
         "content": a.content or a.homework_type or "",
         "assigned_date": a.assigned_date.isoformat(),
         "due_date": a.due_date.isoformat() if a.due_date else None,
@@ -1076,7 +1215,7 @@ def patch_student_correction_items(
         raise ResourceOutOfScope("该学生在此批次中没有可更新的订正题目")
 
     now = datetime.utcnow()
-    updated_count = 0
+    validated: List[Tuple[WsHomeworkCorrectionItem, str, bool, Optional[str]]] = []
     for u in updates:
         unit_id = (u.get("unit_id") or "").strip()
         status = (u.get("correction_status") or "").strip()
@@ -1085,24 +1224,47 @@ def patch_student_correction_items(
         row = by_unit.get(unit_id)
         if row is None:
             raise InvalidScopeParam(f"题目不在该学生当前有效题单中：{unit_id}")
+        has_note = "correction_note" in u
+        note = ((u.get("correction_note") or "").strip() or None) if has_note else None
+        validated.append((row, status, has_note, note))
+
+    # 在同一事务内用数据库条件更新原子比较并递增 revision，杜绝并发 PATCH 互相覆盖
+    next_revision = int(revision) + 1
+    bumped = db.execute(
+        update(HomeworkAssignment)
+        .where(
+            HomeworkAssignment.id == a.id,
+            HomeworkAssignment.status == "active",
+            HomeworkAssignment.revision == revision,
+        )
+        .values(revision=next_revision, updated_at=now)
+    )
+    if bumped.rowcount != 1:
+        db.rollback()
+        current = db.get(HomeworkAssignment, a.id)
+        if current is None or current.status != "active":
+            raise LinkVersionConflict("该订正批次已失效")
+        raise LinkVersionConflict(
+            "订正批次已被更新，请刷新后重试",
+            details={"assignment_id": a.id, "current_revision": current.revision},
+        )
+
+    for row, status, has_note, note in validated:
         row.correction_status = status
-        if "correction_note" in u:
-            note = (u.get("correction_note") or "").strip() or None
+        if has_note:
             row.correction_note = note
         if status == "corrected":
             row.corrected_at = now
         elif status == "pending":
             row.corrected_at = None
         row.updated_at = now
-        updated_count += 1
 
-    a.revision = (a.revision or 1) + 1
     db.commit()
     return {
         "assignment_id": a.id,
         "person_id": person_id,
-        "revision": a.revision,
-        "updated": updated_count,
+        "revision": next_revision,
+        "updated": len(validated),
     }
 
 
@@ -1114,8 +1276,12 @@ def preview_correction_regrade_sync(
     ctx: WorkspaceContext,
     a: HomeworkAssignment,
 ) -> Dict[str, Any]:
-    if a.source_paper_version_id is None or a.correction_mode not in VALID_CORRECTION_MODES:
-        raise InvalidScopeParam("普通订正批次未关联试卷明细，不支持重新核分差异对比")
+    if (
+        not is_correction_assignment(a)
+        or a.source_paper_version_id is None
+        or a.correction_mode not in VALID_CORRECTION_MODES
+    ):
+        raise InvalidScopeParam("普通订正或非订正批次未关联试卷明细，不支持重新核分差异对比")
 
     pv = _require_owned_paper(db, ctx, a.source_paper_version_id, a.class_ref_id)
     latest_rev = _latest_revision(db, a.id)
@@ -1138,34 +1304,41 @@ def preview_correction_regrade_sync(
         except ValueError:
             unit_ids = None
 
+    live_stats = compute_paper_item_stats(
+        db, ctx, pv.id, teaching_class_ids=[a.class_ref_id]
+    )
+    reconciled_units: List[Dict[str, Any]] = []
+    dropped_unit_ids: List[str] = []
+    effective_unit_ids = unit_ids
+    if a.correction_mode == "selected_units":
+        effective_unit_ids, reconciled_units, dropped_unit_ids = _reconcile_selected_unit_ids(
+            live_stats, unit_ids
+        )
+
     # subset 模式不直接把 scope_identity_ids 传给 preview_paper_loss_lists，
     # 避免原范围内个别学生转班/移出导入后触发 ResourceOutOfScope；改为拉取全班后
     # 仅保留仍在原范围内的学生，使转班者自然归入 removed_students。
-    preview = preview_paper_loss_lists(
-        db,
-        ctx,
-        pv.id,
-        teaching_class_ids=[a.class_ref_id],
-        identity_ids=None,
-        mode=a.correction_mode,
-        unit_ids=unit_ids,
-        include_zero_loss=bool(a.source_include_zero_loss),
-    )
-
-    raw_students: List[Dict[str, Any]] = list(preview.get("students") or [])
-    if scope_identity_ids is not None:
-        scope_id_set = set(scope_identity_ids)
-        new_students = [
-            s for s in raw_students
-            if s.get("identity_id") is not None and int(s["identity_id"]) in scope_id_set
-        ]
+    if a.correction_mode == "selected_units" and not effective_unit_ids:
+        preview = {
+            "paper_version": live_stats["paper_version"],
+            "cache": live_stats.get("cache"),
+            "students": [],
+            "excluded_students": [],
+        }
     else:
-        new_students = raw_students
-    new_by_pid = {int(s["identity_id"]): s for s in new_students}
-    to_paper_rev = int((preview.get("paper_version") or {}).get("revision_counter") or 1)
-    to_fp = (preview.get("cache") or {}).get("data_fingerprint")
+        preview = preview_paper_loss_lists(
+            db,
+            ctx,
+            pv.id,
+            teaching_class_ids=[a.class_ref_id],
+            identity_ids=None,
+            mode=a.correction_mode,
+            unit_ids=effective_unit_ids if a.correction_mode == "selected_units" else None,
+            include_zero_loss=bool(a.source_include_zero_loss),
+        )
 
     expected_old_ids = _parse_expected_ids(a.expected_members_json)
+    expected_old_set = set(expected_old_ids)
     subs = {
         r.person_id: r
         for r in db.query(HomeworkSubmission)
@@ -1184,8 +1357,44 @@ def preview_correction_regrade_sync(
     old_items_by_pid: Dict[int, Dict[str, WsHomeworkCorrectionItem]] = {}
     for row in active_items_rows:
         old_items_by_pid.setdefault(row.person_id, {})[row.unit_id] = row
+    existing_student_ids = expected_old_set | set(old_items_by_pid.keys())
 
-    all_pids = sorted(set(expected_old_ids) | set(old_items_by_pid.keys()) | set(new_by_pid.keys()))
+    assigned_day_members = _teaching_member_ids_on_date(db, a.class_ref_id, a.assigned_date)
+    raw_students: List[Dict[str, Any]] = list(preview.get("students") or [])
+    excluded_students: List[Dict[str, Any]] = list(preview.get("excluded_students") or [])
+    if scope_identity_ids is not None:
+        scope_id_set = set(scope_identity_ids)
+        scoped_students = [
+            s for s in raw_students
+            if s.get("identity_id") is not None and int(s["identity_id"]) in scope_id_set
+        ]
+    else:
+        scoped_students = raw_students
+
+    # 对新增应交者严格校验订正布置日班籍：考试日在班、但布置日前已离班者绝不新增进应交名单
+    new_students: List[Dict[str, Any]] = []
+    for s in scoped_students:
+        pid = int(s["identity_id"])
+        if pid not in existing_student_ids and pid not in assigned_day_members:
+            excluded_students.append(
+                {
+                    "identity_id": pid,
+                    "student_key": s.get("student_key") or f"c{a.class_ref_id}:p{pid}",
+                    "student_name": s.get("student_name") or "",
+                    "student_id_text": s.get("student_id_text"),
+                    "teaching_class_id": a.class_ref_id,
+                    "class_label": s.get("class_label") or "",
+                    "exclude_reason": f"该生在订正布置日（{a.assigned_date.isoformat()}）已不在本教学班名册内，不新增到应交名单",
+                }
+            )
+            continue
+        new_students.append(s)
+
+    new_by_pid = {int(s["identity_id"]): s for s in new_students}
+    to_paper_rev = int((preview.get("paper_version") or {}).get("revision_counter") or 1)
+    to_fp = (preview.get("cache") or {}).get("data_fingerprint")
+
+    all_pids = sorted(existing_student_ids | set(new_by_pid.keys()))
     from app.api import _queries as q
 
     names = q.names_for(db, all_pids)
@@ -1205,7 +1414,8 @@ def preview_correction_regrade_sync(
             or (sub_row.revision or 1) > 1
         )
 
-        if pid not in old_items_by_pid and new_s is not None:
+        # 用现有应交名单与活跃题单共同判定存量学生，避免 include_zero_loss=true 的 0 题全对生被重复识别为新增
+        if pid not in existing_student_ids and new_s is not None:
             added_students.append(
                 {
                     "person_id": pid,
@@ -1225,7 +1435,9 @@ def preview_correction_regrade_sync(
             )
             continue
 
-        if pid in old_items_by_pid and new_s is None:
+        if new_s is None and (
+            pid in old_items_by_pid or (pid in expected_old_set and not sub_edited)
+        ):
             removed_students.append(
                 {
                     "person_id": pid,
@@ -1315,10 +1527,12 @@ def preview_correction_regrade_sync(
     fingerprint_changed = bool(
         a.source_data_fingerprint and to_fp and a.source_data_fingerprint != to_fp
     )
+    units_reconciled = bool(reconciled_units or dropped_unit_ids)
     has_changes = bool(
         added_students
         or removed_students
         or student_diffs
+        or units_reconciled
         or int(a.source_paper_revision or 0) != to_paper_rev
         or fingerprint_changed
     )
@@ -1332,6 +1546,9 @@ def preview_correction_regrade_sync(
         "class_ref_id": a.class_ref_id,
         "academic_year_id": a.academic_year_id,
         "subject": a.subject,
+        "assigned_date": a.assigned_date.isoformat(),
+        "assigned_day_member_ids": sorted(assigned_day_members),
+        "ctx_member_ids": sorted(ctx.member_person_ids),
         "base_assignment_revision": a.revision,
         "from_snapshot_version": from_snapshot_version,
         "from_paper_revision": int(a.source_paper_revision or 0),
@@ -1340,10 +1557,12 @@ def preview_correction_regrade_sync(
         "scope_mode": scope_mode,
         "scope_identity_ids": scope_identity_ids,
         "correction_mode": a.correction_mode,
-        "unit_ids": unit_ids,
+        "unit_ids": effective_unit_ids if a.correction_mode == "selected_units" else None,
+        "reconciled_units": reconciled_units,
+        "dropped_unit_ids": dropped_unit_ids,
         "include_zero_loss": bool(a.source_include_zero_loss),
         "students": new_students,
-        "excluded_students": preview.get("excluded_students") or [],
+        "excluded_students": excluded_students,
         "diff_summary": {
             "added_students": len(added_students),
             "removed_students": len(removed_students),
@@ -1372,6 +1591,8 @@ def preview_correction_regrade_sync(
         "from_paper_revision": int(a.source_paper_revision or 0),
         "to_paper_revision": to_paper_rev,
         "fingerprint_changed": fingerprint_changed,
+        "reconciled_units": reconciled_units,
+        "dropped_unit_ids": dropped_unit_ids,
         "added_students": added_students,
         "removed_students": removed_students,
         "student_diffs": student_diffs,
@@ -1417,6 +1638,23 @@ def confirm_correction_regrade_sync(
             details={"current_revision": a.revision},
         )
 
+    # 复核预览→确认期间班级成员变化（包括布置日班籍 valid_to 变更与当前在班成员漂移）
+    live_assigned_day_members = _teaching_member_ids_on_date(db, a.class_ref_id, a.assigned_date)
+    sync_drift: Dict[str, Any] = {}
+    if snap.get("assigned_day_member_ids") is not None and sorted(live_assigned_day_members) != sorted(
+        snap.get("assigned_day_member_ids") or []
+    ):
+        sync_drift["assigned_day_member_ids"] = "订正布置日的班级成员已发生变化（如学生转班/离班）"
+    if snap.get("ctx_member_ids") is not None and sorted(ctx.member_person_ids) != sorted(
+        snap.get("ctx_member_ids") or []
+    ):
+        sync_drift["member_person_ids"] = "当前班级成员已发生变化（如学生转班/离班）"
+    if sync_drift:
+        raise LinkVersionConflict(
+            "班级成员在预览后已发生变化（如学生离班/转班），请重新核对差异后再同步",
+            details={"drift": sync_drift},
+        )
+
     pv = _require_owned_paper(db, ctx, a.source_paper_version_id, a.class_ref_id)
     live_rev = int(pv.revision_counter or 1)
     if live_rev != int(snap["target_paper_revision"]):
@@ -1430,6 +1668,18 @@ def confirm_correction_regrade_sync(
     if snap.get("target_data_fingerprint") and live_fp and live_fp != snap["target_data_fingerprint"]:
         raise LinkVersionConflict("试卷小题得分在预览后再次更新，请重新核对差异后再同步")
 
+    old_expected = set(_parse_expected_ids(a.expected_members_json))
+    new_students: List[Dict[str, Any]] = list(snap.get("students") or [])
+    new_by_pid = {int(s["identity_id"]): s for s in new_students}
+    newly_added_pids = set(new_by_pid.keys()) - old_expected
+    invalid_added = sorted(pid for pid in newly_added_pids if pid not in live_assigned_day_members)
+    if invalid_added:
+        raise LinkVersionConflict(
+            "新增应交学生在订正布置日已不在本教学班，请重新核对差异后再同步",
+            details={"invalid_added_person_ids": invalid_added},
+        )
+
+    base_rev = int(snap["base_assignment_revision"])
     claimed = db.execute(
         update(ImportBatch)
         .where(ImportBatch.id == batch.id, ImportBatch.status == "pending")
@@ -1439,14 +1689,26 @@ def confirm_correction_regrade_sync(
         db.rollback()
         raise LinkVersionConflict("同步预览凭据已被处理，请刷新页面")
 
+    now = datetime.utcnow()
+    next_assignment_rev = base_rev + 1
+    bumped = db.execute(
+        update(HomeworkAssignment)
+        .where(
+            HomeworkAssignment.id == a.id,
+            HomeworkAssignment.status == "active",
+            HomeworkAssignment.revision == base_rev,
+        )
+        .values(revision=next_assignment_rev, updated_at=now)
+    )
+    if bumped.rowcount != 1:
+        db.rollback()
+        raise LinkVersionConflict("订正批次在同步确认期间已被并发修改，请重新核对差异")
+
     latest_rev = _latest_revision(db, a.id)
     new_snapshot_version = (latest_rev.snapshot_version if latest_rev else 1) + 1
     target_rev = int(snap["target_paper_revision"])
     target_fp = snap.get("target_data_fingerprint")
-    new_students: List[Dict[str, Any]] = list(snap.get("students") or [])
-    new_by_pid = {int(s["identity_id"]): s for s in new_students}
 
-    old_expected = set(_parse_expected_ids(a.expected_members_json))
     subs_by_pid = {
         r.person_id: r
         for r in db.query(HomeworkSubmission)
@@ -1462,7 +1724,6 @@ def confirm_correction_regrade_sync(
         (r.person_id, r.unit_id): r for r in all_item_rows
     }
 
-    now = datetime.utcnow()
     new_expected: Set[int] = set(new_by_pid.keys())
 
     # 1. 处理已有题目行：保留历史与逐题改对状态
@@ -1516,7 +1777,13 @@ def confirm_correction_regrade_sync(
                 )
             )
 
-    # 3. 退单学生处理：已交/请假/有评价或已编辑者必须保留在应交名单与提交行里
+    # 3. 退单学生处理：已交/请假/有评价或已编辑者必须保留在应交名单与提交行里；
+    #    未交且未编辑者移出应交名单并删除提交行（绝不重新计入分母），同时在历史修订中另存移出前状态。
+    prior_removed_meta: Dict[str, Any] = dict(
+        ((latest_rev.snapshot_payload_json or {}).get("removed_expected_students") or {})
+        if latest_rev is not None
+        else {}
+    )
     for pid in old_expected - set(new_by_pid.keys()):
         sub_r = subs_by_pid.get(pid)
         preserve = sub_r is not None and (
@@ -1526,15 +1793,27 @@ def confirm_correction_regrade_sync(
         )
         if preserve:
             new_expected.add(pid)
-        elif sub_r is not None:
-            # 未交且未编辑的学生从应交名单移出（题目历史仍保存在 ws_homework_correction_item is_active=0）
-            db.delete(sub_r)
+        else:
+            prev_status = sub_r.submission_status if sub_r is not None else "missing"
+            prior_removed_meta[str(pid)] = {
+                "previous_submission_status": prev_status,
+                "removed_at_revision": new_snapshot_version,
+            }
+            if sub_r is not None:
+                # 未交且未编辑的学生从应交名单移出（题目历史仍保存在 ws_homework_correction_item is_active=0）
+                db.delete(sub_r)
+
+    # 若之前移出的学生本次重新进入应交名单，则清除其移出标记
+    for pid in new_expected:
+        prior_removed_meta.pop(str(pid), None)
 
     sorted_expected = sorted(new_expected)
     a.expected_members_json = json.dumps(sorted_expected, ensure_ascii=False)
     a.source_paper_revision = target_rev
     a.source_data_fingerprint = target_fp
-    a.revision = (a.revision or 1) + 1
+    if a.correction_mode == "selected_units" and snap.get("unit_ids") is not None:
+        a.source_unit_ids_json = json.dumps(snap["unit_ids"], ensure_ascii=False)
+    a.revision = next_assignment_rev
 
     db.add(
         WsHomeworkCorrectionRevision(
@@ -1554,6 +1833,7 @@ def confirm_correction_regrade_sync(
                 "include_zero_loss": bool(a.source_include_zero_loss),
                 "students": new_students,
                 "excluded_students": snap.get("excluded_students") or [],
+                "removed_expected_students": prior_removed_meta,
             },
             actor_teacher_id=teacher_id,
         )
@@ -1562,7 +1842,7 @@ def confirm_correction_regrade_sync(
 
     return {
         "assignment_id": a.id,
-        "revision": a.revision,
+        "revision": next_assignment_rev,
         "snapshot_version": new_snapshot_version,
         "source_paper_revision": target_rev,
         "expected_count": len(sorted_expected),

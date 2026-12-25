@@ -154,6 +154,23 @@ export function CorrectionSyncDialog({
               </div>
             ) : (
               <div className="space-y-3">
+                {preview.reconciled_units && preview.reconciled_units.length > 0 ? (
+                  <div className="rounded-md border border-sky-200 bg-sky-50/60 p-2.5 text-sky-900">
+                    <div className="font-medium">题组口径已自动对齐</div>
+                    <ul className="mt-1 space-y-0.5 text-sky-800">
+                      {preview.reconciled_units.map((ru) => (
+                        <li key={ru.from_unit_id}>
+                          {ru.reason}（{ru.from_unit_id} → {ru.to_unit_ids.join('、')}）
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                {preview.dropped_unit_ids && preview.dropped_unit_ids.length > 0 ? (
+                  <div className="rounded-md border border-amber-200 bg-amber-50/60 p-2.5 text-amber-900">
+                    部分原选题目已不在最新试卷版本中，确认后将归档至历史：{preview.dropped_unit_ids.join('、')}
+                  </div>
+                ) : null}
                 {preview.added_students.length > 0 ? (
                   <div className="rounded-md border border-emerald-200 bg-emerald-50/50 p-2.5">
                     <div className="font-medium text-emerald-900">

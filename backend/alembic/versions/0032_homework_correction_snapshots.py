@@ -23,7 +23,8 @@ _HW_TABLE = "homework_assignment"
 _HW_TMP = "homework_assignment_downgrade_0032"
 
 _NEW_HW_COLUMNS = (
-    ("source_paper_version_id", "INTEGER REFERENCES ws_paper_version(id) ON DELETE SET NULL"),
+    # 与 E3 / #26 共享列定义对齐：不建表级 FK，便于后续迁移/降级兼容
+    ("source_paper_version_id", "INTEGER"),
     ("source_exam_event_id", "INTEGER REFERENCES workspace_exam_event(id) ON DELETE SET NULL"),
     ("source_exam_name", "VARCHAR(128)"),
     ("source_exam_date", "DATE"),

@@ -10,7 +10,7 @@
  * - 折叠区保留重新核分移出的历史题目与快照修订记录。
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react'
 
 import { apiErrorMessage } from '@/components/link/error-text'
@@ -72,10 +72,25 @@ export function CorrectionStudentSheet({
   const [drafts, setDrafts] = useState<
     Record<string, { status: HomeworkCorrectionItemStatus; note: string }>
   >({})
+  const targetRef = useRef<{ assignmentId: number | null; personId: number | null }>({
+    assignmentId,
+    personId,
+  })
+  targetRef.current = { assignmentId, personId }
 
   useEffect(() => {
-    if (!open || assignmentId == null || personId == null) return
+    if (!open || assignmentId == null || personId == null) {
+      setData(null)
+      setDrafts({})
+      setError(null)
+      setSavedNotice(false)
+      setLoading(false)
+      return
+    }
     let active = true
+    // 切换学生或重新打开时立即清空上一个学生的快照与草稿，防止加载期间串写到新学生
+    setData(null)
+    setDrafts({})
     setLoading(true)
     setError(null)
     setSavedNotice(false)
@@ -95,6 +110,7 @@ export function CorrectionStudentSheet({
       .catch((err) => {
         if (active) {
           setData(null)
+          setDrafts({})
           setError(apiErrorMessage(err))
         }
       })
@@ -106,21 +122,42 @@ export function CorrectionStudentSheet({
     }
   }, [open, assignmentId, personId, mode, scopeQ])
 
-  const dirtyItems = (data?.items ?? []).filter((it) => {
+  const isCurrentTargetLoaded = Boolean(
+    !loading &&
+      data != null &&
+      assignmentId != null &&
+      personId != null &&
+      data.assignment_id === assignmentId &&
+      data.person_id === personId,
+  )
+
+  const currentItems = isCurrentTargetLoaded && data ? data.items : []
+  const dirtyItems = currentItems.filter((it) => {
     const d = drafts[it.unit_id]
     if (!d) return false
     return d.status !== it.correction_status || d.note.trim() !== (it.correction_note ?? '').trim()
   })
 
   async function handleSave() {
-    if (!data || assignmentId == null || personId == null || dirtyItems.length === 0 || saving) return
+    if (
+      !isCurrentTargetLoaded ||
+      !data ||
+      assignmentId == null ||
+      personId == null ||
+      dirtyItems.length === 0 ||
+      saving
+    ) {
+      return
+    }
+    const reqAssignmentId = assignmentId
+    const reqPersonId = personId
     setSaving(true)
     setError(null)
     setSavedNotice(false)
     try {
       await homeworkPatchStudentCorrectionItems(
-        assignmentId,
-        personId,
+        reqAssignmentId,
+        reqPersonId,
         mode,
         {
           revision: data.assignment_revision,
@@ -132,7 +169,13 @@ export function CorrectionStudentSheet({
         },
         scopeQ,
       )
-      const fresh = await homeworkStudentCorrectionItems(assignmentId, personId, mode, scopeQ)
+      const fresh = await homeworkStudentCorrectionItems(reqAssignmentId, reqPersonId, mode, scopeQ)
+      if (
+        targetRef.current.assignmentId !== reqAssignmentId ||
+        targetRef.current.personId !== reqPersonId
+      ) {
+        return
+      }
       setData(fresh)
       const nextDrafts: Record<string, { status: HomeworkCorrectionItemStatus; note: string }> = {}
       for (const it of fresh.items) {
@@ -145,7 +188,12 @@ export function CorrectionStudentSheet({
       setSavedNotice(true)
       onUpdated?.()
     } catch (err) {
-      setError(apiErrorMessage(err))
+      if (
+        targetRef.current.assignmentId === reqAssignmentId &&
+        targetRef.current.personId === reqPersonId
+      ) {
+        setError(apiErrorMessage(err))
+      }
     } finally {
       setSaving(false)
     }
@@ -159,8 +207,8 @@ export function CorrectionStudentSheet({
       >
         <SheetHeader className="border-b border-slate-200 px-6 py-4">
           <SheetTitle className="flex flex-wrap items-center gap-2 text-base">
-            <span>{data?.name ?? studentNameHint ?? '学生'} · 订正题单快照</span>
-            {data ? (
+            <span>{(isCurrentTargetLoaded ? data?.name : null) ?? studentNameHint ?? '学生'} · 订正题单快照</span>
+            {isCurrentTargetLoaded && data ? (
               <Badge variant="outline" className="text-[11px] font-normal">
                 快照 v{String(data.snapshot_version)}
                 {data.source_paper_version_no != null && data.source_paper_revision != null
@@ -196,14 +244,24 @@ export function CorrectionStudentSheet({
             </div>
           ) : null}
 
-          {data ? (
+          {isCurrentTargetLoaded && data ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-slate-500">作业提交：</span>
-                  <Badge variant="secondary" data-testid="sheet-submission-status">
+                  <Badge
+                    variant={data.removed_from_expected || data.submission_status === 'removed' ? 'outline' : 'secondary'}
+                    data-testid="sheet-submission-status"
+                  >
                     {homeworkStatusLabel(data.submission_status)}
                   </Badge>
+                  {data.removed_from_expected || data.submission_status === 'removed' ? (
+                    <span className="text-[11px] text-amber-700">
+                      {data.historical_submission_status
+                        ? `移出前：${homeworkStatusLabel(data.historical_submission_status)} · 不计入分母`
+                        : '已不计入应交名单与统计分母'}
+                    </span>
+                  ) : null}
                   {data.attendance ? <Badge variant="outline">{data.attendance}</Badge> : null}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 tabular-nums">
@@ -343,7 +401,7 @@ export function CorrectionStudentSheet({
           ) : null}
         </div>
 
-        {data && data.items.length > 0 ? (
+        {isCurrentTargetLoaded && data && data.items.length > 0 ? (
           <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-6 py-3">
             <span className="text-xs text-slate-500">
               {dirtyItems.length > 0 ? `已修改 ${String(dirtyItems.length)} 道题` : '未改动'}
@@ -351,7 +409,7 @@ export function CorrectionStudentSheet({
             <Button
               type="button"
               size="sm"
-              disabled={dirtyItems.length === 0 || saving}
+              disabled={!isCurrentTargetLoaded || dirtyItems.length === 0 || saving}
               onClick={handleSave}
               data-testid="corr-item-save-btn"
             >

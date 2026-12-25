@@ -1949,24 +1949,22 @@ def homework_assignment_detail(
             db.query(
                 WsHomeworkCorrectionItem.person_id,
                 WsHomeworkCorrectionItem.correction_status,
+                WsHomeworkCorrectionItem.is_active,
             )
-            .filter(
-                WsHomeworkCorrectionItem.assignment_id == a.id,
-                WsHomeworkCorrectionItem.is_active == 1,
-            )
+            .filter(WsHomeworkCorrectionItem.assignment_id == a.id)
             .all()
         )
-        if corr_rows:
-            has_corr_items = True
-            for c_pid, c_status in corr_rows:
-                bucket = corr_counts_by_pid.setdefault(
-                    int(c_pid), {"total": 0, "corrected": 0, "still_wrong": 0}
-                )
-                bucket["total"] += 1
-                if c_status == "corrected":
-                    bucket["corrected"] += 1
-                elif c_status == "still_wrong":
-                    bucket["still_wrong"] += 1
+        for c_pid, c_status, c_active in corr_rows:
+            if c_active != 1:
+                continue
+            bucket = corr_counts_by_pid.setdefault(
+                int(c_pid), {"total": 0, "corrected": 0, "still_wrong": 0}
+            )
+            bucket["total"] += 1
+            if c_status == "corrected":
+                bucket["corrected"] += 1
+            elif c_status == "still_wrong":
+                bucket["still_wrong"] += 1
         latest_rev = (
             db.query(WsHomeworkCorrectionRevision.snapshot_version)
             .filter(WsHomeworkCorrectionRevision.assignment_id == a.id)
@@ -1975,7 +1973,14 @@ def homework_assignment_detail(
         )
         if latest_rev is not None:
             snapshot_version = int(latest_rev[0])
-        if a.source_paper_version_id is not None and ctx.mode == "teaching":
+        # 归档题单与快照修订历史同样允许打开学生题单侧栏查看，不因有效题目归零而锁死历史入口
+        has_corr_items = bool(corr_rows) or (latest_rev is not None)
+        if (
+            corr_svc.is_correction_assignment(a)
+            and a.correction_mode in corr_svc.VALID_CORRECTION_MODES
+            and a.source_paper_version_id is not None
+            and ctx.mode == "teaching"
+        ):
             paper_regraded = corr_svc.check_paper_regraded(db, ctx, a)
 
     return HomeworkAssignmentDetail(
@@ -2372,13 +2377,14 @@ def _list_item_of(
     if mapping is None:
         if prefetched_has_corr is not None:
             has_corr = bool(prefetched_has_corr)
-        elif a.source_paper_version_id is not None:
+        elif corr_svc.is_correction_assignment(a):
             has_corr = (
                 db.query(WsHomeworkCorrectionItem.id)
-                .filter(
-                    WsHomeworkCorrectionItem.assignment_id == a.id,
-                    WsHomeworkCorrectionItem.is_active == 1,
-                )
+                .filter(WsHomeworkCorrectionItem.assignment_id == a.id)
+                .first()
+                is not None
+                or db.query(WsHomeworkCorrectionRevision.id)
+                .filter(WsHomeworkCorrectionRevision.assignment_id == a.id)
                 .first()
                 is not None
             )
@@ -2486,10 +2492,13 @@ def homework_assignments_list(
         corr_present_set = {
             int(row[0])
             for row in db.query(WsHomeworkCorrectionItem.assignment_id)
-            .filter(
-                WsHomeworkCorrectionItem.assignment_id.in_(owned_corr_ids),
-                WsHomeworkCorrectionItem.is_active == 1,
-            )
+            .filter(WsHomeworkCorrectionItem.assignment_id.in_(owned_corr_ids))
+            .distinct()
+            .all()
+        } | {
+            int(row[0])
+            for row in db.query(WsHomeworkCorrectionRevision.assignment_id)
+            .filter(WsHomeworkCorrectionRevision.assignment_id.in_(owned_corr_ids))
             .distinct()
             .all()
         }
@@ -4105,6 +4114,8 @@ def homework_student_correction_items_get(
         db, teacher_id, mode, academic_year_id, class_id, teaching_class_id, subject
     )
     a = _load_owned_correction_assignment(db, ctx, assignment_id)
+    expected_ids = set(_parse_expected_ids(a.expected_members_json))
+    in_expected = person_id in expected_ids
     sub_row = (
         db.query(HomeworkSubmission)
         .filter(
@@ -4113,19 +4124,28 @@ def homework_student_correction_items_get(
         )
         .one_or_none()
     )
-    day_flags = _day_exception_flags(db, ctx, [a.assigned_date]).get(a.assigned_date)
-    adjusted = _adjusted_submission(
-        a, person_id, sub_row, (day_flags or {}).get(person_id)
-    )
     student_name = q.names_for(db, [person_id]).get(person_id)
+    if in_expected or sub_row is not None:
+        day_flags = _day_exception_flags(db, ctx, [a.assigned_date]).get(a.assigned_date)
+        adjusted = _adjusted_submission(
+            a, person_id, sub_row, (day_flags or {}).get(person_id)
+        )
+        sub_status = _effective_status(adjusted)
+        sub_eval = _quality_text(adjusted.evaluation) or None
+        sub_att = _attendance_of(adjusted.evaluation)
+    else:
+        sub_status = "removed"
+        sub_eval = None
+        sub_att = None
     return corr_svc.get_student_correction_items(
         db,
         a,
         person_id,
         student_name,
-        _effective_status(adjusted),
-        _quality_text(adjusted.evaluation) or None,
-        _attendance_of(adjusted.evaluation),
+        sub_status,
+        sub_eval,
+        sub_att,
+        in_expected_members=in_expected,
     )
 
 
@@ -4153,7 +4173,7 @@ def homework_student_correction_items_patch(
         a,
         person_id,
         req.revision,
-        [item.model_dump() for item in req.items],
+        [item.model_dump(exclude_unset=True) for item in req.items],
     )
 
 
