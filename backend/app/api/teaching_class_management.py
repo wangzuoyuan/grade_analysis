@@ -19,6 +19,7 @@ from app.db.workspace_models import (
     HomeworkSubmission, HomeroomTeachingLink, ImportBatch, LinkedStudent,
     ScoreFact, SourceMap, SourceProjectionMap, TeachingClass, TeachingClassMember,
     TeachingExamScope, TeachingComparisonRoster,
+    WsHomeworkCorrectionItem, WsHomeworkCorrectionRevision,
 )
 
 router = APIRouter(tags=["teaching-classes"])
@@ -82,8 +83,10 @@ def _plan(db, class_id):
         "homework_stats_exclusion": db.query(HomeworkStatsExclusion).filter_by(data_domain="teaching", class_ref_id=cls.id).order_by(HomeworkStatsExclusion.id).all(),
         "homeroom_teaching_link": db.query(HomeroomTeachingLink).filter_by(teaching_class_id=cls.id).order_by(HomeroomTeachingLink.id).all(),
     }
-    rows["homework_submission"] = db.query(HomeworkSubmission).filter(HomeworkSubmission.assignment_id.in_(
-        [r.id for r in rows["homework_assignment"]])).order_by(HomeworkSubmission.id).all()
+    hw_ids = [r.id for r in rows["homework_assignment"]]
+    rows["homework_submission"] = db.query(HomeworkSubmission).filter(HomeworkSubmission.assignment_id.in_(hw_ids)).order_by(HomeworkSubmission.id).all()
+    rows["ws_homework_correction_item"] = db.query(WsHomeworkCorrectionItem).filter(WsHomeworkCorrectionItem.assignment_id.in_(hw_ids)).order_by(WsHomeworkCorrectionItem.id).all()
+    rows["ws_homework_correction_revision"] = db.query(WsHomeworkCorrectionRevision).filter(WsHomeworkCorrectionRevision.assignment_id.in_(hw_ids)).order_by(WsHomeworkCorrectionRevision.id).all()
     link_ids = [r.id for r in rows["homeroom_teaching_link"]]
     rows["linked_student"] = db.query(LinkedStudent).filter(LinkedStudent.link_id.in_(link_ids)).order_by(LinkedStudent.id).all()
     # Official grade-wide statistics remain; detach their management pointer.
@@ -185,7 +188,8 @@ def confirm_class_delete(class_id: int, req: DeleteClassConfirm, db: Session = D
         for reference, field in references:
             setattr(reference, field, [{**c, "managed_class_id": None} if c.get("managed_class_id") == class_id else c
                                        for c in getattr(reference, field)])
-        for table in ("homework_submission", "linked_student", "score_fact", "homework_stats_exclusion",
+        for table in ("ws_homework_correction_item", "ws_homework_correction_revision",
+                      "homework_submission", "linked_student", "score_fact", "homework_stats_exclusion",
                       "homework_assignment", "teaching_class_member", "homeroom_teaching_link", "teaching_class"):
             for row in rows[table]:
                 db.delete(row)

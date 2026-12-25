@@ -716,6 +716,23 @@ class HomeworkAssignment(Base):
     # E2 订正布置）经 preview 请求 source 字段持久化，UI 不采集。
     # server_default 保证裸 SQL 写入方（迁移/备份恢复脚本）不受影响（同 0010 惯例）
     source = Column(String(32), nullable=False, default="teacher", server_default="teacher")
+    # ── E2 / #25 来源试卷与订正快照元数据（E3 / #26 共享 source_paper_version_id，不建表级 FK） ──
+    source_paper_version_id = Column(Integer, nullable=True)
+    source_exam_event_id = Column(
+        Integer, ForeignKey("workspace_exam_event.id", ondelete="SET NULL"), nullable=True
+    )
+    source_exam_name = Column(String(128), nullable=True)
+    source_exam_date = Column(Date, nullable=True)
+    # personal_loss | selected_units | full_paper | manual | None
+    correction_mode = Column(String(24), nullable=True)
+    source_paper_revision = Column(Integer, nullable=True)
+    source_paper_version_no = Column(Integer, nullable=True)
+    source_paper_variant = Column(String(64), nullable=True)
+    source_data_fingerprint = Column(String(64), nullable=True)
+    source_unit_ids_json = Column(Text, nullable=True)
+    source_include_zero_loss = Column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -729,6 +746,8 @@ class HomeworkAssignment(Base):
             name="ck_homework_assignment_status",
         ),
         Index("idx_homework_assignment_scope", "data_domain", "class_ref_id"),
+        Index("idx_homework_assignment_source_paper", "source_paper_version_id"),
+        Index("idx_homework_assignment_source_exam", "source_exam_event_id"),
     )
 
 
@@ -753,6 +772,105 @@ class HomeworkSubmission(Base):
         ),
         UniqueConstraint("assignment_id", "person_id", name="uq_homework_submission"),
         Index("idx_homework_submission_assignment", "assignment_id"),
+    )
+
+
+class WsHomeworkCorrectionItem(Base):
+    """订正批次的逐人逐题快照（E2 / #25，迁移 0032）。
+
+    设计要点：
+    - 冻结布置时的题目、得分、满分、失分、作答、参考答案、考点与来源试卷修订号；
+    - 作业收交状态（homework_submission.submission_status）与逐题改对状态
+      （correction_status: pending / corrected / still_wrong）严格分离，互不静默修改；
+    - 任何订正操作绝不回写原考试成绩（ws_paper_item_score / score_fact）；
+    - 重新核分经教师确认同步后，移出的题目保留 is_active=0 与 removed_at_revision。"""
+    __tablename__ = "ws_homework_correction_item"
+    id = Column(Integer, primary_key=True)
+    assignment_id = Column(
+        Integer, ForeignKey("homework_assignment.id", ondelete="CASCADE"), nullable=False
+    )
+    person_id = Column(Integer, ForeignKey("ws_student_identity.id"), nullable=False)
+    unit_id = Column(String(128), nullable=False)
+    unit_kind = Column(String(24), nullable=False, default="item")
+    item_id = Column(String(64), nullable=True)
+    group_key = Column(String(64), nullable=True)
+    label = Column(String(128), nullable=False)
+    question_no = Column(String(32), nullable=True)
+    sub_no = Column(String(32), nullable=True)
+    paper_path = Column(String(128), nullable=True)
+    page_label = Column(String(64), nullable=True)
+    question_type = Column(String(32), nullable=True)
+    scoring_mode = Column(String(24), nullable=True)
+    member_labels_json = Column(JSON, nullable=True)
+    score_snapshot = Column(Float, nullable=True)
+    max_points_snapshot = Column(Float, nullable=True)
+    loss_snapshot = Column(Float, nullable=True)
+    category_snapshot = Column(String(24), nullable=True)
+    status_snapshot = Column(String(32), nullable=True)
+    status_label_snapshot = Column(String(32), nullable=True)
+    raw_answer_snapshot = Column(Text, nullable=True)
+    reference_answer_snapshot = Column(Text, nullable=True)
+    primary_kp_snapshot = Column(String(128), nullable=True)
+    secondary_kps_json = Column(JSON, nullable=True)
+    max_points_source_snapshot = Column(String(32), nullable=True)
+    max_points_evidence_snapshot = Column(Text, nullable=True)
+    source_paper_revision = Column(Integer, nullable=False, default=1)
+    display_order = Column(Integer, nullable=False, default=0, server_default="0")
+    is_active = Column(Integer, nullable=False, default=1, server_default="1")
+    removed_at_revision = Column(Integer, nullable=True)
+    correction_status = Column(
+        String(24), nullable=False, default="pending", server_default="pending"
+    )
+    correction_note = Column(Text, nullable=True)
+    corrected_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint("is_active IN (0, 1)", name="ck_hw_corr_item_active"),
+        CheckConstraint(
+            "correction_status IN ('pending', 'corrected', 'still_wrong')",
+            name="ck_hw_corr_item_status",
+        ),
+        UniqueConstraint(
+            "assignment_id", "person_id", "unit_id", name="uq_hw_correction_item"
+        ),
+        Index(
+            "idx_hw_corr_item_assign_person",
+            "assignment_id",
+            "person_id",
+            "is_active",
+        ),
+    )
+
+
+class WsHomeworkCorrectionRevision(Base):
+    """订正批次快照修订历史（E2 / #25，迁移 0032）。
+
+    记录创建（action='created'）与重新核分教师确认同步（action='synced_regrade'）
+    时的完整逐人题单、应交名单、来源修订号/指纹以及原始布置范围（scope_mode /
+    scope_identity_ids），保证历史可回溯且同步不扩大/丢失原始范围。"""
+    __tablename__ = "ws_homework_correction_revision"
+    id = Column(Integer, primary_key=True)
+    assignment_id = Column(
+        Integer, ForeignKey("homework_assignment.id", ondelete="CASCADE"), nullable=False
+    )
+    snapshot_version = Column(Integer, nullable=False)
+    action = Column(String(24), nullable=False)
+    source_paper_version_id = Column(Integer, nullable=True)
+    source_paper_revision = Column(Integer, nullable=False)
+    source_data_fingerprint = Column(String(64), nullable=True)
+    expected_members_json = Column(Text, nullable=False)
+    diff_summary_json = Column(JSON, nullable=True)
+    snapshot_payload_json = Column(JSON, nullable=False)
+    actor_teacher_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "assignment_id", "snapshot_version", name="uq_hw_correction_rev"
+        ),
+        Index("idx_hw_corr_rev_assign", "assignment_id"),
     )
 
 

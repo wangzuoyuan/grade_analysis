@@ -36,6 +36,7 @@ const STATUS_LABELS: Record<string, string> = {
   submitted: '已交',
   missing: '缺交',
   excused: '请假免交',
+  removed: '已移出名单',
 }
 
 /** 状态中文标签；旧 unknown 统一按新的默认已交口径展示。 */

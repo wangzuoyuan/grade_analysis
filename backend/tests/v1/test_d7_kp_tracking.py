@@ -919,7 +919,7 @@ for expected in (
     assert expected in tables, f"missing table: {expected}"
 with engine.connect() as conn:
     assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD
-    assert ALEMBIC_HEAD == "0031"
+    assert ALEMBIC_HEAD == "0032"
     assert (
         conn.execute(text("SELECT exam_name FROM ws_paper_version WHERE id = 10")).scalar()
         == "旧库期中物理"
@@ -938,7 +938,7 @@ with engine.connect() as conn:
 
 command.upgrade(cfg, "0031")
 with engine.connect() as conn:
-    assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD
+    assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0031"
 print("MIGRATION_0031_OK")
 """
     env = {

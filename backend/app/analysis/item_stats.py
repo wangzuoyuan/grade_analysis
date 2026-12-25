@@ -1658,6 +1658,7 @@ def compute_paper_item_stats(
             "hit": True,
             "scope_key": scope_key,
             "revision_counter": int(cache_row.revision_counter),
+            "data_fingerprint": cache_row.data_fingerprint,
             "computed_at": cache_row.computed_at.isoformat() if cache_row.computed_at else None,
             "stats_stale_cleared": False,
         }
@@ -1703,6 +1704,7 @@ def compute_paper_item_stats(
             "hit": False,
             "scope_key": scope_key,
             "revision_counter": int(pv.revision_counter or 1),
+            "data_fingerprint": fp,
             "computed_at": now.isoformat(),
             "stats_stale_cleared": cleared_stale,
         }

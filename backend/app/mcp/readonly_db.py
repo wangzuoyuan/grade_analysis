@@ -132,6 +132,8 @@ DOMAIN_EXCLUSIVE_TABLES: dict[str, str] = {
 # 无直接 data_domain 列、通过父表 / 引用表判定归属域的关联表
 PARENT_DOMAIN_TABLES: frozenset[str] = frozenset({
     "homework_submission",
+    "ws_homework_correction_item",
+    "ws_homework_correction_revision",
     "ws_intervention_target",
     "workspace_exam_event",
 })
@@ -241,7 +243,7 @@ def table_domain_filter_sql(
     if has_data_domain:
         return f"{ref}.{quote_ident('data_domain')} IN ({ph})", domains
 
-    if low == "homework_submission":
+    if low in ("homework_submission", "ws_homework_correction_item", "ws_homework_correction_revision"):
         return (
             f"EXISTS (SELECT 1 FROM homework_assignment _ha "
             f"WHERE _ha.id = {ref}.assignment_id AND _ha.data_domain IN ({ph}))",

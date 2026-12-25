@@ -71,6 +71,8 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
+import { CorrectionStudentSheet } from './CorrectionStudentSheet'
+import { CorrectionSyncDialog } from './CorrectionSyncDialog'
 import { pureEvaluation } from './homework-vocab'
 import {
   HOMEWORK_STATUS_OPTIONS,
@@ -540,6 +542,16 @@ export function AssignmentTable({
   // 编辑批次弹窗状态（修改布置日期、作业种类/名称、学科等元数据）
   const [editingAssignment, setEditingAssignment] = useState<HomeworkAssignmentListItem | null>(null)
   const [editModalOpen, setEditModalOpen] = useState(false)
+
+  // E2 / #25：订正题单抽屉与重新核分差异弹窗
+  const [corrSheetOpen, setCorrSheetOpen] = useState(false)
+  const [corrSheetTarget, setCorrSheetTarget] = useState<{
+    assignmentId: number
+    personId: PersonId
+    name: string | null
+  } | null>(null)
+  const [corrSyncOpen, setCorrSyncOpen] = useState(false)
+  const [corrSyncAssignmentId, setCorrSyncAssignmentId] = useState<number | null>(null)
 
   const handleOpenEditModal = useCallback((item: HomeworkAssignmentListItem) => {
     setEditingAssignment(item)
@@ -1216,6 +1228,26 @@ export function AssignmentTable({
                           patching={patching}
                           patchError={expandedId === a.assignment_id ? patchError : null}
                           onSaveEdits={saveEdits}
+                          onOpenCorrectionStudent={
+                            mode === 'teaching'
+                              ? (personId, name) => {
+                                  setCorrSheetTarget({
+                                    assignmentId: a.assignment_id,
+                                    personId,
+                                    name,
+                                  })
+                                  setCorrSheetOpen(true)
+                                }
+                              : undefined
+                          }
+                          onOpenCorrectionSync={
+                            mode === 'teaching'
+                              ? () => {
+                                  setCorrSyncAssignmentId(a.assignment_id)
+                                  setCorrSyncOpen(true)
+                                }
+                              : undefined
+                          }
                         />
                       ))}
                 </TableBody>
@@ -1237,6 +1269,32 @@ export function AssignmentTable({
           reloadDetail()
         }}
       />
+
+      <CorrectionStudentSheet
+        open={corrSheetOpen}
+        onOpenChange={setCorrSheetOpen}
+        assignmentId={corrSheetTarget?.assignmentId ?? null}
+        personId={corrSheetTarget ? Number(corrSheetTarget.personId) : null}
+        studentNameHint={corrSheetTarget?.name ?? null}
+        mode={mode}
+        scopeQ={scopeQ}
+        onUpdated={() => {
+          reloadDetail()
+          reload()
+        }}
+      />
+
+      <CorrectionSyncDialog
+        open={corrSyncOpen}
+        onOpenChange={setCorrSyncOpen}
+        assignmentId={corrSyncAssignmentId}
+        mode={mode}
+        scopeQ={scopeQ}
+        onSynced={() => {
+          reloadDetail()
+          reload()
+        }}
+      />
     </div>
   )
 }
@@ -1255,6 +1313,8 @@ function AssignmentDetailView({
   onSaveEdits,
   onEditAssignment,
   onBackToOverview,
+  onOpenCorrectionStudent,
+  onOpenCorrectionSync,
 }: {
   item: HomeworkAssignmentListItem
   detail: HomeworkAssignmentDetail | null
@@ -1269,6 +1329,8 @@ function AssignmentDetailView({
   onEditAssignment?: (item: HomeworkAssignmentListItem) => void
   /** 按日合并且当日有多个批次时提供：点击回到该日全科透视并重置筛选。 */
   onBackToOverview?: () => void
+  onOpenCorrectionStudent?: (personId: PersonId, name: string | null) => void
+  onOpenCorrectionSync?: () => void
 }) {
   const counts = useMemo(() => {
     if (!detail) {
@@ -1381,6 +1443,37 @@ function AssignmentDetailView({
             {subjectWithContent(detail.subject, batchContent(detail))}
             {' · '}{detail.assigned_date}
           </span>
+          {detail.source_paper_version_id != null &&
+          detail.source_paper_version_no != null &&
+          detail.correction_mode != null &&
+          detail.correction_mode !== 'manual' ? (
+            <Badge variant="outline" className="border-sky-200 bg-sky-50 text-[11px] font-normal text-sky-800">
+              试卷订正 · v{String(detail.source_paper_version_no)}·r{String(detail.source_paper_revision ?? 1)}
+              {detail.snapshot_version != null ? `（快照 v${String(detail.snapshot_version)}）` : ''}
+            </Badge>
+          ) : detail.source === 'correction' ? (
+            <Badge variant="outline" className="text-[11px] font-normal">
+              订正
+            </Badge>
+          ) : null}
+          {onOpenCorrectionSync &&
+          detail.source_paper_version_id != null &&
+          detail.correction_mode != null &&
+          detail.correction_mode !== 'manual' ? (
+            <Button
+              type="button"
+              size="sm"
+              variant={detail.paper_regraded ? 'default' : 'outline'}
+              className={cn(
+                'h-6 px-2 text-xs',
+                detail.paper_regraded && 'bg-amber-600 text-white hover:bg-amber-700',
+              )}
+              data-testid="correction-sync-btn"
+              onClick={onOpenCorrectionSync}
+            >
+              {detail.paper_regraded ? '原卷已重新核分 · 核对差异' : '核对重新核分差异'}
+            </Button>
+          ) : null}
           {onEditAssignment && item.status === 'active' ? (
             <Button
               type="button"
@@ -1408,16 +1501,22 @@ function AssignmentDetailView({
       ) : null}
       {filteredSubmissions.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-6 text-center text-sm text-slate-500 bg-white rounded-md border border-dashed border-slate-200">
-          <p>当前分类下暂无人员记录</p>
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="mt-1 text-xs text-brand-600"
-            onClick={() => onFilterChange('all')}
-          >
-            查看全部学生名单 ({counts.all} 人)
-          </Button>
+          {detail.submissions.length === 0 && (detail.removed_correction_students?.length ?? 0) > 0 ? (
+            <p>当前应交名单为空（学生已在重新核分后移出，可在下方只读区查看历史题单）</p>
+          ) : (
+            <>
+              <p>当前分类下暂无人员记录</p>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="mt-1 text-xs text-brand-600"
+                onClick={() => onFilterChange('all')}
+              >
+                查看全部学生名单 ({counts.all} 人)
+              </Button>
+            </>
+          )}
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -1472,7 +1571,25 @@ function AssignmentDetailView({
                 return (
                   <TableRow key={String(s.person_id)} className={dirty ? 'bg-brand-50/50' : undefined}>
                     <TableCell className="whitespace-nowrap text-sm">
-                      {s.name ?? '（未命名）'}
+                      {detail.has_correction_items && onOpenCorrectionStudent ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`correction-student-btn-${String(s.person_id)}`}
+                            onClick={() => onOpenCorrectionStudent(s.person_id, s.name)}
+                            className="font-medium text-sky-700 hover:underline"
+                          >
+                            {s.name ?? '（未命名）'}
+                          </button>
+                          {typeof s.correction_item_count === 'number' && s.correction_item_count > 0 ? (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-600">
+                              {String(s.correction_item_count)} 题 · 已改对 {String(s.correction_corrected_count ?? 0)}/{String(s.correction_item_count)}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : (
+                        s.name ?? '（未命名）'
+                      )}
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1.5">
@@ -1533,22 +1650,63 @@ function AssignmentDetailView({
           </Table>
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <Button type="button" size="sm" onClick={onSaveEdits} disabled={patching}>
-          {patching ? '保存中…' : '保存修改'}
-        </Button>
-        {activeFilter !== 'all' ? (
-          <span className="text-xs text-slate-400">
-            当前仅显示「{
-              activeFilter === 'missing' ? '缺交' :
-              activeFilter === 'forgot' ? '忘带' :
-              activeFilter === 'excused' ? '请假' :
-              activeFilter === 'submitted' ? '已交' :
-              activeFilter === 'attendance' ? '出勤异常' : '负面评价'
-            }」人员（共 {filteredSubmissions.length} 人）；如需核对全班可切回「全部」
-          </span>
-        ) : null}
-      </div>
+      {(detail.removed_correction_students?.length ?? 0) > 0 && onOpenCorrectionStudent ? (
+        <div
+          className="rounded-md border border-amber-200/80 bg-amber-50/40 px-3 py-2.5 text-xs"
+          data-testid="removed-correction-students-section"
+        >
+          <div className="mb-1.5 font-medium text-amber-900">
+            已移出应交名单的学生（仅查历史题单，不计入应交人数与提交率分母，共 {String(detail.removed_correction_students?.length ?? 0)} 人）
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {(detail.removed_correction_students ?? []).map((rs) => (
+              <div
+                key={String(rs.person_id)}
+                className="flex flex-wrap items-center gap-1.5 rounded border border-amber-200 bg-white px-2.5 py-1"
+              >
+                <button
+                  type="button"
+                  data-testid={`removed-correction-student-btn-${String(rs.person_id)}`}
+                  onClick={() => onOpenCorrectionStudent(rs.person_id, rs.name)}
+                  className="font-medium text-sky-700 hover:underline"
+                >
+                  {rs.name ?? '（未命名）'}
+                </button>
+                <Badge variant="outline" className="border-amber-200 bg-amber-50 text-[10px] font-normal text-amber-800">
+                  已移出名单
+                </Badge>
+                {rs.historical_submission_status ? (
+                  <span className="text-[11px] text-slate-500">
+                    移出前：{homeworkStatusLabel(rs.historical_submission_status)}
+                  </span>
+                ) : null}
+                <span className="text-[11px] tabular-nums text-slate-500">
+                  归档 {String(rs.removed_item_count)} 题
+                  {rs.removed_at_revision != null ? `（快照 v${String(rs.removed_at_revision)}）` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {detail.submissions.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <Button type="button" size="sm" onClick={onSaveEdits} disabled={patching}>
+            {patching ? '保存中…' : '保存修改'}
+          </Button>
+          {activeFilter !== 'all' ? (
+            <span className="text-xs text-slate-400">
+              当前仅显示「{
+                activeFilter === 'missing' ? '缺交' :
+                activeFilter === 'forgot' ? '忘带' :
+                activeFilter === 'excused' ? '请假' :
+                activeFilter === 'submitted' ? '已交' :
+                activeFilter === 'attendance' ? '出勤异常' : '负面评价'
+              }」人员（共 {filteredSubmissions.length} 人）；如需核对全班可切回「全部」
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -2399,6 +2557,8 @@ function FragmentRow({
   patching,
   patchError,
   onSaveEdits,
+  onOpenCorrectionStudent,
+  onOpenCorrectionSync,
 }: {
   mode: WorkspaceMode
   item: HomeworkAssignmentListItem
@@ -2417,6 +2577,8 @@ function FragmentRow({
   patching: boolean
   patchError: string | null
   onSaveEdits: () => void
+  onOpenCorrectionStudent?: (personId: PersonId, name: string | null) => void
+  onOpenCorrectionSync?: () => void
 }) {
   // 出勤异常数以例外学生 ID 去重为准（考勤批次的未注明缺勤也计入）
   const attAnomalyCount = item.attendance_ids?.length ?? item.attendance_count
@@ -2425,7 +2587,23 @@ function FragmentRow({
       <TableRow className="cursor-pointer" aria-expanded={expanded} onClick={onToggle}>
         <TableCell className="whitespace-nowrap text-sm">{item.assigned_date}</TableCell>
         <TableCell className="whitespace-nowrap text-sm">{item.subject}</TableCell>
-        <TableCell className="whitespace-nowrap text-sm">{displayHomeworkContent(batchContent(item))}</TableCell>
+        <TableCell className="whitespace-nowrap text-sm">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>{displayHomeworkContent(batchContent(item))}</span>
+            {item.source_paper_version_id != null &&
+            item.source_paper_version_no != null &&
+            item.correction_mode != null &&
+            item.correction_mode !== 'manual' ? (
+              <Badge variant="outline" className="border-sky-200 bg-sky-50 text-[10px] font-normal text-sky-800">
+                试卷订正 · v{String(item.source_paper_version_no)}·r{String(item.source_paper_revision ?? 1)}
+              </Badge>
+            ) : item.source === 'correction' ? (
+              <Badge variant="outline" className="text-[10px] font-normal">
+                订正
+              </Badge>
+            ) : null}
+          </div>
+        </TableCell>
         <TableCell className="whitespace-nowrap text-sm">
           <Badge variant={item.status === 'active' ? 'secondary' : 'outline'}>
             {assignmentStatusLabel(item.status)}
@@ -2518,6 +2696,8 @@ function FragmentRow({
               patchError={patchError}
               onSaveEdits={onSaveEdits}
               onEditAssignment={onEdit ? () => onEdit() : undefined}
+              onOpenCorrectionStudent={onOpenCorrectionStudent}
+              onOpenCorrectionSync={onOpenCorrectionSync}
             />
           </TableCell>
         </TableRow>

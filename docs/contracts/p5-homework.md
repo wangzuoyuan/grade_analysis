@@ -1,4 +1,4 @@
-# P5 接口契约：作业批次 / 双向共享 / 预警 / 相关性 / 学期（v1.9，2026-12-24 C2/#15 预警窗口统计与相关性移入教研（因果排名取消）；v1.8，2026-12-24 #14 作业改为按内容与批次录入（content 新字段、homework_type 废弃为兼容别名、取消面向教师的种类选择/自动分类/按种类筛选，批次来源 source 为 E2 预留）；v1.7=2026-11-09 PATCH 学科修改补教学域授权校验（原校验引用不存在的 ctx.authorized_subjects 必 500，从未生效）；v1.6=2026-11-05 出勤异常注记扩展到已交行；v1.5=2026-10-27 按天映射跨学科扩展；v1.4=2026-10-26 删除改物理删除 + 按天映射；v1.3=2026-10-25 冲突配对收窄到同作业种类）
+# P5 接口契约：作业批次 / 双向共享 / 预警 / 相关性 / 学期（v1.10，2026-12-25 E2/#25 试卷订正与逐人题单快照；v1.9，2026-12-24 C2/#15 预警窗口统计与相关性移入教研（因果排名取消）；v1.8，2026-12-24 #14 作业改为按内容与批次录入（content 新字段、homework_type 废弃为兼容别名、取消面向教师的种类选择/自动分类/按种类筛选，批次来源 source 为 E2 预留）；v1.7=2026-11-09 PATCH 学科修改补教学域授权校验（原校验引用不存在的 ctx.authorized_subjects 必 500，从未生效）；v1.6=2026-11-05 出勤异常注记扩展到已交行；v1.5=2026-10-27 按天映射跨学科扩展；v1.4=2026-10-26 删除改物理删除 + 按天映射；v1.3=2026-10-25 冲突配对收窄到同作业种类）
 
 依 `docs/planning/03-architecture.md` §4、`05-acceptance.md`（H01–H06）、
 ADR-008 与 `docs/baseline/api-diff.md`（B5/D3）起草；表结构沿用 p1-api.md v2 §2.1（R10 已落地，
@@ -244,3 +244,54 @@ H06（学期自动/手工/重复编辑 4xx）→ §5 测试。
   新页面遵循 [逐人契约](student-homework-analysis.md)。
 - 学期设置卡（自动/手工切换、重复编辑错误提示）。
 - 沿用 P2/P3/P4 组件与风格；旧 /homework 系列页迁移替换。
+
+## 8. 试卷订正与逐人题单快照（v1.10，E2 / #25，迁移 0032）
+
+- **来源字段约定（供 E3 / #26 复用）**：`homework_assignment` 新增可空/默认值列
+  `source_paper_version_id`（与 E3 共用，不建表级 FK）、`source_exam_event_id`、
+  `source_exam_name`、`source_exam_date`、`correction_mode`（`personal_loss` /
+  `selected_units` / `full_paper` / `manual`）、`source_paper_revision`、
+  `source_paper_version_no`、`source_paper_variant`、`source_data_fingerprint`、
+  `source_unit_ids_json`、`source_include_zero_loss`。旧批次全为空/默认，行为不变。
+  是否为订正批次仅凭明确的 `source='correction'` 或 `correction_mode` 判定；普通练习
+  即使关联了往期 `source_paper_version_id`，也不视为订正或从考前作业窗口排除。
+- **两张快照子表**：
+  - `ws_homework_correction_item`：逐人逐题冻结布置时的得分/满分/失分/作答/参考答案/考点/
+    页码/修订号，以及独立于收交状态的 `correction_status`（`pending`/`corrected`/`still_wrong`）、
+    `is_active` 与 `removed_at_revision`。
+  - `ws_homework_correction_revision`：保存创建（`created`）与重新核分同步
+    （`synced_regrade`）的完整快照、差异摘要、原始布置范围（`scope_mode` /
+    `scope_identity_ids`）及因核分移出应交名单学生的移出前状态（`removed_expected_students`）。
+- **核心端点**（全部严守教学域本班本科归属，跨域/他班/他科一律 404）：
+  - `GET /api/v1/homework/correction/papers?teaching_class_id=&academic_year_id=&subject=`：
+    返回本班已导入的试卷版本、可分配题目与既有订正批次。
+  - `POST /api/v1/homework/correction/preview`：复用 E1 `preview_paper_loss_lists`，
+    零写入预览批次内容、来源版本、应交名单、逐人题单和排除原因（`personal_loss` 默认排除
+    无失分题者，且布置日已离班学生不进入应交名单）；普通无明细订正继续走
+    `POST /homework/preview`（传 `source='correction'`、`correction_mode='manual'` 和可选
+    `source_exam_event_id` / `source_exam_name` / `source_exam_date`）。
+  - `POST /api/v1/homework/correction/preview/{token}/cancel`：取消未确认预览（零写入）。
+  - `POST /api/v1/homework/correction/confirm`：单事务原子创建**唯一**订正批次；同 token
+    重复点击/超时重试幂等回放；并发改分（`revision_counter` 或 `data_fingerprint` 变化）
+    与预览后转班/布置日班籍变化一律 409 拒绝。
+  - `GET / PATCH /api/v1/homework/assignments/{id}/students/{person_id}/correction-items`：
+    查看冻结题单并独立更新逐题改对状态（数据库条件更新 `revision` 原子乐观锁；省略
+    `correction_note` 保留原备注，显式传 `null` 才清空），绝不修改
+    `homework_submission.submission_status` 或原考试成绩（`ws_paper_item_score` /
+    `score_fact`）。已因重新核分移出应交名单的历史学生返回
+    `submission_status='removed'`、`in_expected_members=false`、`removed_from_expected=true`
+    及 `historical_submission_status`，绝不误显示为默认已交；归档题单与修订历史仍允许查看
+    （`has_correction_items=true`），且 `GET /homework/assignments/{id}` 仅向归属教学班额外返回
+    只读的 `removed_correction_students` 列表（不计入应交人数、提交率分母和可编辑 `submissions`）。
+  - `POST /api/v1/homework/assignments/{id}/correction-sync/preview` 与
+    `/correction-sync/confirm`：重新核分后对比增删与分值差异（基于 `expected_members_json`
+    与活跃题单共同识别存量学生，避免 `include_zero_loss=true` 的 0 题全对生误报新增；
+    对 `selected_units` 中已切为子项计分的 `group:<key>` 自动展开为对应子题并返回
+    `reconciled_units`）；新增应交者严格校验订正布置日班籍，预览→确认间成员变化返回 409；
+    教师确认才递增快照版本，保留历史移出题目（`is_active=0`）、存活题目的逐题改对状态与
+    已交/请假/已编辑提交状态。
+- **撤销与删改保护**：刚创建的订正批次未有编辑时可物理删除并清理子表（不动原成绩）；
+  一旦已有逐题改对状态/备注或已执行核分同步，DELETE 返回 409 冲突清单。
+- **考后订正不混入本场考前作业**：`homework_correlation`、`diagnosis/correlation` 与
+  `diagnosis/homework-students` 统一通过 `is_post_exam_correction_for` / `matches_exam_meta`
+  排除与当前目标考试关联的考后订正批次（上一场考后订正在下一场考前窗口仍正常计入）。

@@ -68,6 +68,7 @@ import {
   pureEvaluation,
   splitAtFirstColon,
 } from './homework-vocab'
+import { HomeworkCorrectionEntryCard } from './HomeworkCorrectionEntryCard'
 import { HOMEWORK_STATUS_OPTIONS, homeworkStatusLabel } from './shared'
 
 const DRAFT_KEY = 'entry'
@@ -547,6 +548,7 @@ export function HomeworkEntryPanel({
   // 草稿键按工作台分路由：两工作台页共用本组件，绝不能互串草稿
   const draftRoute = `/${mode}/homework`
 
+  const [entryMode, setEntryMode] = useState<'normal' | 'paper_correction' | 'manual_correction'>('normal')
   const [form, setForm] = useState<EntryFormState>(EMPTY_FORM)
   const [previews, setPreviews] = useState<PreviewBatch[]>([])
   const [previewError, setPreviewError] = useState<string | null>(null)
@@ -815,6 +817,45 @@ export function HomeworkEntryPanel({
 
   return (
     <div className="space-y-4">
+      {teaching ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white p-2 print:hidden" role="tablist" aria-label="录入类型">
+          {(
+            [
+              { key: 'normal', label: '普通作业录入' },
+              { key: 'paper_correction', label: '关联试卷布置订正' },
+              { key: 'manual_correction', label: '普通订正（无小题明细）' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              role="tab"
+              aria-selected={entryMode === opt.key}
+              data-testid={`hw-entry-mode-${opt.key}`}
+              onClick={() => setEntryMode(opt.key)}
+              className={cn(
+                'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
+                entryMode === opt.key
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100',
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {teaching && entryMode !== 'normal' ? (
+        <HomeworkCorrectionEntryCard
+          mode={entryMode === 'paper_correction' ? 'paper' : 'manual'}
+          scopeSubject={scopeSubject}
+          teachingClassId={teachingClassId}
+          academicYearId={academicYearId}
+          onConfirmed={onConfirmed}
+        />
+      ) : (
+      <>
       <Card className="print:hidden">
         <CardHeader>
           <CardTitle>作业录入</CardTitle>
@@ -1381,6 +1422,8 @@ export function HomeworkEntryPanel({
           </CardContent>
         </Card>
       ) : null}
+      </>
+      )}
     </div>
   )
 }
