@@ -735,6 +735,14 @@ export function TeachingItemAnalysisPanel({
               <ExternalLink className="h-3.5 w-3.5" />
               外部 AI 解析
             </a>
+            <a
+              href={`/teaching/paper-parse?mode=inapp&paper_version_id=${String(overview.selected_paper_version.id)}&exam_key=${encodeURIComponent(examKey)}${academicYearId != null ? `&academic_year_id=${String(academicYearId)}` : ''}`}
+              data-slot="teaching-inapp-parse-entry"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-3 text-xs font-medium text-sky-700 hover:bg-sky-100"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              系统内解析
+            </a>
           </div>
         </div>
       ) : null}
