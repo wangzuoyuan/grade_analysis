@@ -40,6 +40,15 @@ interface PreviewScope {
   teachingClassId: number
   paperVariant: string
   reuseVersionId: string
+  columnOverridesKey: string
+}
+
+function serializeColumnOverrides(overrides: Record<number, { col_role?: string }>): string {
+  const keys = Object.keys(overrides)
+    .map((k) => Number(k))
+    .filter((k) => Number.isFinite(k) && overrides[k]?.col_role)
+    .sort((a, b) => a - b)
+  return JSON.stringify(keys.map((k) => [k, overrides[k].col_role]))
 }
 
 export function TeachingItemAnalysisPanel({
@@ -137,7 +146,8 @@ export function TeachingItemAnalysisPanel({
   }, [examKey, academicYearId, selectedClassId, overviewVersionId, nonce])
 
   const normalizedVariant = paperVariant.trim() || 'main'
-  const previewMatchesCurrent =
+  const currentOverridesKey = serializeColumnOverrides(columnOverrides)
+  const previewMatchesBaseScope =
     preview != null &&
     previewScope != null &&
     selectedClassId != null &&
@@ -146,9 +156,14 @@ export function TeachingItemAnalysisPanel({
     previewScope.academicYearId === academicYearId &&
     previewScope.paperVariant === normalizedVariant &&
     previewScope.reuseVersionId === reuseVersionId
+  const previewMatchesCurrent =
+    previewMatchesBaseScope &&
+    previewScope != null &&
+    previewScope.columnOverridesKey === currentOverridesKey
 
   async function runPreview(nextOverrides?: Record<number, { col_role?: string }>) {
     if (!file || selectedClassId == null) return
+    const effectiveOverrides = nextOverrides ?? columnOverrides
     const reqId = ++previewReqIdRef.current
     const capturedScope: PreviewScope = {
       examKey,
@@ -156,6 +171,7 @@ export function TeachingItemAnalysisPanel({
       teachingClassId: selectedClassId,
       paperVariant: paperVariant.trim() || 'main',
       reuseVersionId,
+      columnOverridesKey: serializeColumnOverrides(effectiveOverrides),
     }
     setPreviewing(true)
     setError(null)
@@ -168,7 +184,7 @@ export function TeachingItemAnalysisPanel({
         academicYearId: capturedScope.academicYearId,
         paperVariant: capturedScope.paperVariant,
         reusePaperVersionId: capturedScope.reuseVersionId ? Number(capturedScope.reuseVersionId) : null,
-        columnOverrides: nextOverrides ?? columnOverrides,
+        columnOverrides: effectiveOverrides,
       })
       if (previewReqIdRef.current !== reqId) return
       setPreview(res)
@@ -355,7 +371,7 @@ export function TeachingItemAnalysisPanel({
               <Upload className="h-4 w-4" />
               {busy ? '解析中…' : '解析并预览'}
             </Button>
-            {previewMatchesCurrent ? (
+            {previewMatchesBaseScope ? (
               <Button size="sm" variant="default" disabled={busy || !previewMatchesCurrent} onClick={handleConfirm}>
                 <CheckCircle2 className="h-4 w-4" />
                 确认入库
@@ -366,7 +382,7 @@ export function TeachingItemAnalysisPanel({
       </Card>
 
       {/* 预览结果：摘要、列角色人工纠正、逐人核对 */}
-      {previewMatchesCurrent && preview ? (
+      {previewMatchesBaseScope && preview ? (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">

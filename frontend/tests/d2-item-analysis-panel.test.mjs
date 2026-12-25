@@ -505,3 +505,64 @@ test('PR #39 P1: 切换卷别或复用版本时，在途迟到预览响应也会
   tree = await app.render()
   assert.equal(findButtonByText(tree, '确认入库'), null, '切换复用版本后的迟到预览响应必须丢弃')
 })
+
+test('PR #39 P2: 修改列角色后重解析失败，旧凭据立即禁止提交，重试成功后仅提交新凭据', async () => {
+  const previewCalls = []
+  const confirmCalls = []
+  let attempt = 0
+
+  const app = mountPanel(
+    {
+      fetchItemAnalysisOverview: async () => makeOverviewResponse(),
+      previewItemScoreImport: async (params) => {
+        attempt += 1
+        previewCalls.push(params)
+        if (attempt === 2) {
+          throw new Error('网络抖动，重解析失败')
+        }
+        return makePreviewResponse(`token-attempt-${String(attempt)}`)
+      },
+      confirmItemScoreImport: async (token) => {
+        confirmCalls.push(token)
+        return { success: true, paper_version_id: 10, class_import_id: 30, summary: makePreviewResponse(token).summary }
+      },
+      revertItemClassImport: async () => ({ success: true, already_reverted: false, import_id: 1 }),
+    },
+    BASE_PROPS,
+  )
+
+  let tree = await app.render()
+  findByAriaLabel(tree, '选择小题分表格').props.onChange({
+    target: { files: [{ name: '一班.xlsx' }] },
+  })
+  tree = await app.render()
+
+  // 第 1 次预览成功
+  await findButtonByText(tree, '解析并预览').props.onClick()
+  tree = await app.render()
+  assert.equal(findButtonByText(tree, '确认入库').props.disabled, false)
+
+  // 修改列 A 角色为 ignored，触发第 2 次预览并失败
+  const roleSelect = findByAriaLabel(tree, '列 A 角色')
+  assert.ok(roleSelect)
+  await roleSelect.props.onChange({ target: { value: 'ignored' } })
+  tree = await app.render()
+
+  // 下拉保持 ignored，确认按钮必须立即禁用，且点击也不会提交第 1 次的 token
+  assert.equal(findByAriaLabel(tree, '列 A 角色').props.value, 'ignored')
+  const disabledConfirm = findButtonByText(tree, '确认入库')
+  assert.ok(disabledConfirm)
+  assert.equal(disabledConfirm.props.disabled, true, '列角色重解析失败后确认按钮必须禁用')
+  await disabledConfirm.props.onClick()
+  tree = await app.render()
+  assert.deepEqual(confirmCalls, [], '重解析失败后绝不允许提交修改前的旧凭据')
+
+  // 重试「解析并预览」成功（第 3 次），确认按钮恢复可用并仅提交新凭据
+  await findButtonByText(tree, '解析并预览').props.onClick()
+  tree = await app.render()
+  const enabledConfirm = findButtonByText(tree, '确认入库')
+  assert.equal(enabledConfirm.props.disabled, false)
+  await enabledConfirm.props.onClick()
+  tree = await app.render()
+  assert.deepEqual(confirmCalls, ['token-attempt-3'], '重试成功后必须仅提交最新凭据')
+})

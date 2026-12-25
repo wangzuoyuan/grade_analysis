@@ -751,6 +751,84 @@ def test_reuse_rejected_when_paper_version_belongs_to_other_exam(client):
     assert same.status_code == 200, same.text
 
 
+def test_empty_scoring_items_rejected_preserves_previous_import(client):
+    """#39 复审 P1（b5f8e4f）：只有总分列或手动忽略全部计分列导致 item_count=0 时，
+    预览须明确告警、确认须 422 阻断且旧导入逐位不变；含真实零分的合法导入不受影响。"""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, c1_id, _ = _seed_teaching_exam(db, ay_name="2034-2035")
+    finally:
+        db.close()
+    exam_key = f"event:{ev_id}"
+
+    # 先导入一班 38 题作为旧数据
+    resp = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c1_id),
+            "academic_year_id": str(ay_id),
+            "paper_variant": "A卷",
+        },
+        files={"file": ("一班小题.xlsx", _make_38_item_xlsx(), "application/octet-stream")},
+    )
+    assert resp.status_code == 200, resp.text
+    c_resp = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": resp.json()["token"]})
+    assert c_resp.status_code == 200, c_resp.text
+    pv_id = c_resp.json()["paper_version_id"]
+    imp1_id = c_resp.json()["class_import_id"]
+    base = _class_state(imp1_id)
+    assert base == ("confirmed", 3, 114)
+
+    # 1) 仅含学号、姓名、总分三列（0 计分项）
+    only_total = _make_reuse_xlsx([], student=("0001", "张三"))
+    p_empty = _preview_reuse_request(client, c1_id, ay_id, exam_key, pv_id, only_total, filename="仅总分.xlsx")
+    assert p_empty.status_code == 200, p_empty.text
+    pe_data = p_empty.json()
+    assert pe_data["summary"]["item_count"] == 0
+    assert pe_data["reuse_info"]["complete"] is False
+    assert any("未识别到任何计分项" in w for w in pe_data["warnings"])
+
+    c_empty = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": pe_data["token"]})
+    assert c_empty.status_code == 422, c_empty.text
+    assert "未包含任何计分项" in c_empty.json()["detail"]
+    assert _class_state(imp1_id) == base
+
+    # 2) 手动把全部计分列覆盖为 ignored
+    two_cols = _make_reuse_xlsx(["16(3)", "17(2)"], student=("0001", "张三"))
+    p_ign = client.post(
+        "/api/v1/teaching/item-analysis/preview",
+        data={
+            "exam_key": exam_key,
+            "teaching_class_id": str(c1_id),
+            "academic_year_id": str(ay_id),
+            "reuse_paper_version_id": str(pv_id),
+            "column_overrides_json": json.dumps({"3": {"col_role": "ignored"}, "4": {"col_role": "ignored"}}),
+        },
+        files={"file": ("全忽略.xlsx", two_cols, "application/octet-stream")},
+    )
+    assert p_ign.status_code == 200, p_ign.text
+    pi_data = p_ign.json()
+    assert pi_data["summary"]["item_count"] == 0
+    assert any("未识别到任何计分项" in w for w in pi_data["warnings"])
+
+    c_ign = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": pi_data["token"]})
+    assert c_ign.status_code == 422, c_ign.text
+    assert _class_state(imp1_id) == base
+
+    # 3) 真实零分的合法导入仍正常通过
+    wb_zero = Workbook()
+    ws_z = wb_zero.active
+    ws_z.append(["学号", "姓名", "总分", "16(3)", "17(2)"])
+    ws_z.append(["0001", "张三", 0, 0, 0])
+    p_zero = _preview_reuse_request(client, c1_id, ay_id, exam_key, pv_id, _wb_bytes(wb_zero), filename="真零分.xlsx")
+    assert p_zero.status_code == 200, p_zero.text
+    assert p_zero.json()["summary"]["item_count"] == 2
+    c_zero = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": p_zero.json()["token"]})
+    assert c_zero.status_code == 200, c_zero.text
+    assert _class_state(c_zero.json()["class_import_id"]) == ("confirmed", 1, 2)
+
+
 def test_duplicate_resolved_identity_rows_held(client):
     """#39 复审 P2：同一学生的两行（一行有学号、一行只有姓名）都会解析到
     同一身份，提交前必须全部暂缓，防止同一人成绩被双重聚合。"""

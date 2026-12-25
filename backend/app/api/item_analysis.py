@@ -451,6 +451,12 @@ async def preview_item_import(
         )
         reuse_info = _compute_reuse_mapping(parsed, target_items, manual_reuse)
 
+    warnings = list(parsed.warnings)
+    if not parsed.items:
+        warnings.append("未识别到任何计分项（可能仅含总分列或全部计分列被忽略），确认入库将被拒绝")
+        if reuse_info is not None:
+            reuse_info["complete"] = False
+
     summary = {
         "total_rows": len(matched_students),
         "matched_count": sum(1 for s in matched_students if s["match_status"] == "matched"),
@@ -533,7 +539,7 @@ async def preview_item_import(
         "reuse_info": reuse_info,
         "summary": summary,
         "students": matched_students,
-        "warnings": parsed.warnings,
+        "warnings": warnings,
     }
 
     cache_path = _preview_cache_path(token)
@@ -575,7 +581,7 @@ async def preview_item_import(
         "items": payload["items"],
         "groups": payload["groups"],
         "reuse_info": reuse_info,
-        "warnings": parsed.warnings,
+        "warnings": warnings,
         "students": [
             {k: v for k, v in s.items() if k != "item_values"}
             for s in matched_students
@@ -611,6 +617,11 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
         ctx = _teaching_ctx(db, payload["academic_year_id"], payload["teaching_class_id"])
         if payload["teaching_class_id"] not in ctx.class_ids:
             raise ResourceOutOfScope("教学班权限已变化，无法确认导入")
+
+        if not payload.get("items"):
+            raise InvalidScopeParam(
+                "当前预览未包含任何计分项（可能仅含总分列或全部计分列被忽略），已阻止确认入库"
+            )
 
         reuse_pv_id = payload.get("reuse_paper_version_id")
         item_id_to_db_id: dict[str, int] = {}
