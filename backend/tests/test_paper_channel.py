@@ -65,11 +65,20 @@ def seed(isolated_module_schema):
     yi = wm.WsStudentIdentity(data_domain="teaching", display_name="钱乙")
     db.add_all([jia, yi])
     db.flush()
-    # 本学年学号 + 其他学年学号：脱敏核查只应对本学年别名告警
+    # 本学年长/短学号 + 其他学年学号：脱敏核查只应对本学年别名告警
     db.add(
         wm.WsStudentAlias(
             identity_id=jia.id,
             alias_value="2049T1-01",
+            data_domain="teaching",
+            academic_year_id=ay.id,
+            source="paper-channel-test",
+        )
+    )
+    db.add(
+        wm.WsStudentAlias(
+            identity_id=jia.id,
+            alias_value="A07",
             data_domain="teaching",
             academic_year_id=ay.id,
             source="paper-channel-test",
@@ -312,29 +321,50 @@ def test_prompt_abnormal_headers_warned(client, seed):
 
 
 def test_prompt_catalog_topic_id_deid(client, seed):
-    """考点目录 topic_id 同样参与脱敏核查：正常编号放行，命中本学年学号带路径告警。"""
+    """考点目录 topic_id 脱敏核查：长学号包含匹配，短学号仅完整字段精确匹配。"""
+    # 普通编号与仅部分重合短学号的编号均不误报
     clean = _gen(
         client,
         academic_year_id=seed.ay_id,
         columns=[{"source_label": "第一题"}],
-        catalog=[{"topic_id": "M1-1", "name": "力学"}],
+        catalog=[
+            {"topic_id": "M1-1", "name": "力学"},
+            {"topic_id": "A07-1", "name": "电磁学"},
+            {"topic_id": "KA07", "name": "热学"},
+        ],
     )
     assert clean.status_code == 200, clean.text
     clean_body = clean.json()
     assert clean_body["warnings"] == []
     assert "M1-1" in clean_body["prompt"]
+    assert "A07-1" in clean_body["prompt"]
 
-    flagged = _gen(
+    # 长学号：包含匹配命中 catalog[0].topic_id
+    flagged_long = _gen(
         client,
         academic_year_id=seed.ay_id,
         columns=[{"source_label": "第一题"}],
         catalog=[{"topic_id": "2049T1-01", "name": "力学"}],
     )
-    assert flagged.status_code == 200, flagged.text
-    flagged_body = flagged.json()
-    assert len(flagged_body["warnings"]) == 1
-    assert flagged_body["warnings"][0]["path"] == "catalog[0].topic_id"
-    assert "2049T1-01" in flagged_body["warnings"][0]["reason"]
+    assert flagged_long.status_code == 200, flagged_long.text
+    long_body = flagged_long.json()
+    assert len(long_body["warnings"]) == 1
+    assert long_body["warnings"][0]["path"] == "catalog[0].topic_id"
+    assert "2049T1-01" in long_body["warnings"][0]["reason"]
+
+    # 短学号：完整字段精确匹配命中 catalog[0].topic_id（大小写不敏感）
+    for short_val in ("A07", "a07"):
+        flagged_short = _gen(
+            client,
+            academic_year_id=seed.ay_id,
+            columns=[{"source_label": "第一题"}],
+            catalog=[{"topic_id": short_val, "name": "力学"}],
+        )
+        assert flagged_short.status_code == 200, flagged_short.text
+        short_body = flagged_short.json()
+        assert len(short_body["warnings"]) == 1
+        assert short_body["warnings"][0]["path"] == "catalog[0].topic_id"
+        assert "A07" in short_body["warnings"][0]["reason"]
 
 
 def test_prompt_rejects_invalid_input(client, seed):

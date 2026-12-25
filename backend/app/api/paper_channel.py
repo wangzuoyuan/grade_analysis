@@ -107,30 +107,35 @@ def _roster_terms(db: Session, academic_year_id: Optional[int]):
     """本学年名册的姓名与学号集合，供脱敏核查。
 
     姓名取全部身份行的 display_name（两域共用同一张身份表）；学号按学年
-    过滤（缺学年上下文时取全部）。仅用于本地告警，不出库、不上传。
+    过滤（缺学年上下文时取全部），按长度拆分为：
+    - long_aliases（>= 4 字）：包含匹配；
+    - short_aliases（1~3 字）：完整字段精确匹配，避免短串在普通编号中误报。
+    仅用于本地告警，不出库、不上传。
     """
     from app.db.workspace_models import WsStudentAlias, WsStudentIdentity
 
-    names = {
-        row[0].strip()
-        for row in db.query(WsStudentIdentity.display_name)
-        .filter(WsStudentIdentity.display_name.isnot(None))
-        .all()
-        if row[0] and len(row[0].strip()) >= 2
-    }
+    names = sorted(
+        {
+            row[0].strip()
+            for row in db.query(WsStudentIdentity.display_name)
+            .filter(WsStudentIdentity.display_name.isnot(None))
+            .all()
+            if row[0] and len(row[0].strip()) >= 2
+        }
+    )
     alias_q = db.query(WsStudentAlias.alias_value)
     if academic_year_id is not None:
         alias_q = alias_q.filter(WsStudentAlias.academic_year_id == academic_year_id)
-    aliases = {
-        row[0].strip()
-        for row in alias_q.all()
-        if row[0] and len(row[0].strip()) >= 4
-    }
-    return names, aliases
+    raw_aliases = {row[0].strip() for row in alias_q.all() if row[0] and row[0].strip()}
+    long_aliases = sorted(a for a in raw_aliases if len(a) >= 4)
+    short_aliases = {a.lower(): a for a in sorted(raw_aliases) if len(a) < 4}
+    return names, long_aliases, short_aliases
 
 
-def _field_deid_warning(text: str, path: str, names, aliases):
+def _field_deid_warning(text: str, path: str, names, long_aliases, short_aliases):
     stripped = text.strip()
+    if not stripped:
+        return None
     lowered = stripped.lower()
     for reason, pattern in _DEID_KEYWORD_RULES:
         if re.search(pattern, lowered):
@@ -140,17 +145,20 @@ def _field_deid_warning(text: str, path: str, names, aliases):
     for name in names:
         if name in stripped:
             return {"path": path, "reason": f"疑似包含学生姓名「{name}」，请先核查"}
-    for alias in aliases:
-        if alias in stripped:
+    matched_short = short_aliases.get(lowered)
+    if matched_short is not None:
+        return {"path": path, "reason": f"疑似包含学号「{matched_short}」，请先核查"}
+    for alias in long_aliases:
+        if alias.lower() in lowered:
             return {"path": path, "reason": f"疑似包含学号「{alias}」，请先核查"}
     return None
 
 
-def _deid_warnings(values, names, aliases):
+def _deid_warnings(values, names, long_aliases, short_aliases):
     """对 (path, text) 序列逐项脱敏核查，命中即返回告警列表。"""
     out = []
     for path, text in values:
-        warning = _field_deid_warning(text, path, names, aliases)
+        warning = _field_deid_warning(text, path, names, long_aliases, short_aliases)
         if warning is not None:
             out.append(warning)
     return out
@@ -208,7 +216,7 @@ def generate_paper_prompt(req: PaperPromptReq, db: Session = Depends(get_db)):
             topic_id = _clean_optional(topic.topic_id, 32, f"catalog[{i}].topic_id")
             catalog.append({"name": name, "topic_id": topic_id} if topic_id else {"name": name})
 
-    names, aliases = _roster_terms(db, req.academic_year_id)
+    names, long_aliases, short_aliases = _roster_terms(db, req.academic_year_id)
     deid_values = [
         ("paper_label", paper_label),
         ("notes", notes or ""),
@@ -227,7 +235,7 @@ def generate_paper_prompt(req: PaperPromptReq, db: Session = Depends(get_db)):
         for i, entry in enumerate(catalog)
         if "topic_id" in entry
     ]
-    warnings = _deid_warnings(deid_values, names, aliases)
+    warnings = _deid_warnings(deid_values, names, long_aliases, short_aliases)
 
     task = build_task(columns, notes=notes)
     prompt = build_prompt(
