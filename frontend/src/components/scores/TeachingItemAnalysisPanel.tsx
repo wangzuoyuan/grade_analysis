@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { AlertCircle, ArrowLeft, CheckCircle2, ClipboardList, FileSpreadsheet, RotateCcw, Upload } from 'lucide-react'
+import { AlertCircle, ArrowLeft, CheckCircle2, ClipboardList, ExternalLink, FileSpreadsheet, RotateCcw, Upload } from 'lucide-react'
 
 import {
   addManualItem,
@@ -722,10 +722,20 @@ export function TeachingItemAnalysisPanel({
             当前试卷 v{String(overview.selected_paper_version.version_no)}（{overview.selected_paper_version.status === 'confirmed' ? '整卷已确认' : '草稿'}），
             未确认项不能进入正式统计；满分、题号映射与考点在核对页人工确认后方可进入。
           </p>
-          <Button size="sm" variant="default" onClick={openReview} data-slot="teaching-item-review-entry">
-            <ClipboardList className="h-4 w-4" />
-            题目核对与人工录入
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="default" onClick={openReview} data-slot="teaching-item-review-entry">
+              <ClipboardList className="h-4 w-4" />
+              题目核对与人工录入
+            </Button>
+            <a
+              href={`/teaching/paper-parse?paper_version_id=${String(overview.selected_paper_version.id)}&exam_key=${encodeURIComponent(examKey)}${academicYearId != null ? `&academic_year_id=${String(academicYearId)}` : ''}`}
+              data-slot="teaching-external-ai-entry"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              外部 AI 解析
+            </a>
+          </div>
         </div>
       ) : null}
 

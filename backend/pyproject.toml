@@ -30,8 +30,10 @@ include = ["app*"]
 
 # 试卷解析契约 v1 的 Schema 随包分发（backend/app/paper_parsing/result.schema.json），
 # 否则从安装包导入 app.paper_parsing 时 load_result_schema 报 FileNotFoundError。
+# 提示词模板同样随包分发（prompt_template.md），供外部 AI 通道（#20）与
+# 系统内解析（#21）在运行时构建本场提示词。
 [tool.setuptools.package-data]
-"app.paper_parsing" = ["result.schema.json"]
+"app.paper_parsing" = ["result.schema.json", "prompt_template.md"]
 
 [tool.uvicorn]
 app = "app.main:app"
