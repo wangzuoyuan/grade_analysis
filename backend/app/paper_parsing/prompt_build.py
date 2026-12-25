@@ -48,8 +48,14 @@ def build_task(columns, notes=None, task_id=None):
     for i, col in enumerate(columns):
         if not isinstance(col, dict):
             raise ValueError(f"计分列第 {i + 1} 项必须是对象")
+        explicit_id = col.get("item_id")
+        item_id = (
+            explicit_id.strip()
+            if isinstance(explicit_id, str) and explicit_id.strip()
+            else new_item_id(i + 1)
+        )
         item = {
-            "item_id": new_item_id(i + 1),
+            "item_id": item_id,
             "source_label": col["source_label"],
             "has_answer_column": bool(col.get("has_answer_column", False)),
         }

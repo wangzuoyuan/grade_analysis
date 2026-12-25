@@ -12,13 +12,27 @@
  */
 
 import { useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Copy, Download, Loader2, Upload } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ClipboardList, Copy, Download, Link2, Loader2, Upload } from 'lucide-react'
 
 import { listManagedExams, type ManagedExam } from '@/lib/api-v1'
+import {
+  confirmPaperGroups,
+  confirmPaperItems,
+  confirmPaperMax,
+  confirmWholePaper,
+  fetchItemAnalysisOverview,
+  fetchPaperReview,
+  unconfirmPaper,
+  type ConfirmResponse,
+  type ItemConfirmEntryPayload,
+  type PaperReviewResponse,
+  type PointsSource,
+} from '@/lib/item-analysis-api'
 import {
   ISSUE_RETRY_HINTS,
   MAX_RESPONSE_BYTES,
   PaperChannelError,
+  buildCandidateReviewDraft,
   downloadTextFile,
   generatePaperPrompt,
   parseCatalogText,
@@ -26,9 +40,9 @@ import {
   previewPaperResult,
   type PaperPreviewResponse,
   type PaperPromptResponse,
-  type PaperTask,
 } from '@/lib/paper-channel-api'
 import { useWorkspace } from '@/lib/workspace'
+import { PaperItemReviewPanel } from '@/components/scores/PaperItemReviewPanel'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -87,8 +101,21 @@ function statusBadge(status: string) {
 
 export function ExternalAiParsePanel() {
   const { filter, scope } = useWorkspace()
-  const academicYearId = filter.academic_year_id ?? null
+  const [urlAcademicYearId, setUrlAcademicYearId] = useState<number | null>(null)
+  const academicYearId = filter.academic_year_id ?? urlAcademicYearId
   const subject = scope?.subject ?? null
+
+  // 关联 D2/D3 试卷版本（可选：无卷时也可离线手工粘贴表头）
+  const [linkedPaperVersionId, setLinkedPaperVersionId] = useState<number | null>(null)
+  const [linkedExamKey, setLinkedExamKey] = useState<string>('')
+  const [availableVersions, setAvailableVersions] = useState<
+    Array<{ id: number; paper_variant: string; version_no: number; status: string }>
+  >([])
+  const [linkedReview, setLinkedReview] = useState<PaperReviewResponse | null>(null)
+  const [linkedLoading, setLinkedLoading] = useState(false)
+  const [linkedError, setLinkedError] = useState<string | null>(null)
+  const [showReviewPanel, setShowReviewPanel] = useState(false)
+  const [reviewKey, setReviewKey] = useState(0)
 
   // 第一步：生成提示词
   const [exams, setExams] = useState<ManagedExam[]>([])
@@ -111,6 +138,24 @@ export function ExternalAiParsePanel() {
   const [preview, setPreview] = useState<PaperPreviewResponse | null>(null)
   const [lastValid, setLastValid] = useState<LastValidResult | null>(null)
 
+  // 从 URL 读取 paper_version_id / exam_key / academic_year_id（从小题分析页跳转带入）
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    const pvRaw = sp.get('paper_version_id')
+    const pvNum = pvRaw ? Number(pvRaw) : NaN
+    if (Number.isFinite(pvNum) && pvNum > 0) {
+      setLinkedPaperVersionId(pvNum)
+    }
+    const ek = sp.get('exam_key')
+    if (ek) setLinkedExamKey(ek)
+    const ayRaw = sp.get('academic_year_id')
+    const ayNum = ayRaw ? Number(ayRaw) : NaN
+    if (Number.isFinite(ayNum) && ayNum > 0) {
+      setUrlAcademicYearId(ayNum)
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
     if (academicYearId == null) {
@@ -131,6 +176,62 @@ export function ExternalAiParsePanel() {
     }
   }, [academicYearId, subject])
 
+  // 当选择/带入某场考试时，拉取该考次下已建的试卷版本供按卷关联
+  useEffect(() => {
+    const matchedExam =
+      exams.find(e => e.key === linkedExamKey) ??
+      (examName.trim() ? exams.find(e => e.exam_name === examName.trim()) : undefined)
+    const targetKey = linkedExamKey || matchedExam?.key || ''
+    if (!targetKey) {
+      setAvailableVersions([])
+      return
+    }
+    let active = true
+    fetchItemAnalysisOverview({ examKey: targetKey, academicYearId })
+      .then(res => {
+        if (!active) return
+        setAvailableVersions(res.paper_versions ?? [])
+      })
+      .catch(() => {
+        if (active) setAvailableVersions([])
+      })
+    return () => {
+      active = false
+    }
+  }, [exams, examName, linkedExamKey, academicYearId])
+
+  async function loadLinkedReview(paperVersionId: number, syncForm: boolean) {
+    setLinkedLoading(true)
+    setLinkedError(null)
+    try {
+      const res = await fetchPaperReview({ paperVersionId, academicYearId })
+      setLinkedReview(res)
+      if (syncForm) {
+        setExamName(res.paper_version.exam_name)
+        setPaperLabel(res.paper_version.paper_variant)
+        const lines = res.items.map(it =>
+          it.question_no ? `${it.source_label}|第${it.question_no}题${it.sub_no ? `(${it.sub_no})` : ''}` : it.source_label,
+        )
+        setColumnsText(lines.join('\n'))
+      }
+    } catch (err) {
+      setLinkedReview(null)
+      setLinkedError(err instanceof Error ? err.message : '加载试卷版本失败')
+    } finally {
+      setLinkedLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (linkedPaperVersionId == null) {
+      setLinkedReview(null)
+      setShowReviewPanel(false)
+      return
+    }
+    loadLinkedReview(linkedPaperVersionId, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedPaperVersionId, academicYearId])
+
   useEffect(() => {
     // 换任务后恢复本场已保留的上次结果（保留上次已确认/已校验结果）
     setLastValid(gen ? loadLastResult(gen.task.task_id) : null)
@@ -145,6 +246,19 @@ export function ExternalAiParsePanel() {
       setGenError('请先粘贴成绩表的计分列表头（只复制表头行，不要带学生数据行）')
       return
     }
+    // 若关联了按卷版本且列数与该卷一致，透传该卷真实的 item_id 与 has_answer_column，
+    // 使外部 AI 回填的 item_id 与 D3 核对页逐项精准对齐。
+    const canBindItemIds =
+      linkedReview != null && linkedReview.items.length === columnPreview.columns.length
+    const requestColumns = columnPreview.columns.map((col, idx) =>
+      canBindItemIds
+        ? {
+            ...col,
+            item_id: linkedReview.items[idx].item_id,
+            has_answer_column: linkedReview.items[idx].has_answer_col,
+          }
+        : col,
+    )
     setGenBusy(true)
     try {
       const res = await generatePaperPrompt({
@@ -152,13 +266,14 @@ export function ExternalAiParsePanel() {
         subject: subject ?? undefined,
         paper_label: paperLabel.trim(),
         notes: notes.trim() || undefined,
-        columns: columnPreview.columns,
+        columns: requestColumns,
         catalog: catalogItems.length > 0 ? catalogItems : undefined,
         academic_year_id: academicYearId ?? undefined,
       })
       setGen(res)
       setPreview(null)
       setPreviewError(null)
+      setShowReviewPanel(false)
       setResponseText('')
       setResponseFileName(null)
     } catch (err) {
@@ -223,6 +338,9 @@ export function ExternalAiParsePanel() {
         }
         setLastValid(record)
         saveLastResult(record)
+        if (linkedReview) {
+          setReviewKey(k => k + 1)
+        }
       }
       // 校验失败时不覆盖 lastValid：上次校验通过的结果继续保留在下方
     } catch (err) {
@@ -232,12 +350,129 @@ export function ExternalAiParsePanel() {
     }
   }
 
+  function toConfirmResults(res: ConfirmResponse): { confirmed: number; rejected: number; messages: string[] } {
+    const messages: string[] = []
+    for (const r of res.results ?? []) {
+      if (r.status === 'rejected' && r.message) messages.push(`${r.item_id}：${r.message}`)
+    }
+    if (res.message) messages.push(res.message)
+    return {
+      confirmed: res.confirmed_count ?? 0,
+      rejected: res.rejected_count ?? 0,
+      messages,
+    }
+  }
+
+  async function handleConfirmItems(payload: {
+    items: ItemConfirmEntryPayload[]
+    onlyConfident: boolean
+    requestId: string
+    scope?: { question_no_from: string; question_no_to: string }
+    defaults?: Partial<Omit<ItemConfirmEntryPayload, 'item_id'>>
+  }) {
+    if (!linkedReview) throw new Error('未关联试卷版本，请先选择或从小题分析页进入')
+    const res = await confirmPaperItems({
+      paperVersionId: linkedReview.paper_version.id,
+      baseRevision: linkedReview.paper_version.revision_counter,
+      requestId: payload.requestId,
+      onlyConfident: payload.onlyConfident,
+      scope: payload.scope,
+      defaults: payload.defaults,
+      items: payload.items,
+    })
+    return toConfirmResults(res)
+  }
+
+  async function handleConfirmGroup(payload: {
+    groupKey: string
+    maxPoints: number
+    source: PointsSource
+    evidence: string
+    requestId: string
+  }) {
+    if (!linkedReview) throw new Error('未关联试卷版本')
+    const res = await confirmPaperGroups({
+      paperVersionId: linkedReview.paper_version.id,
+      baseRevision: linkedReview.paper_version.revision_counter,
+      requestId: payload.requestId,
+      groups: [
+        {
+          group_key: payload.groupKey,
+          max_points: payload.maxPoints,
+          max_points_source: payload.source,
+          max_points_evidence: payload.evidence || null,
+        },
+      ],
+    })
+    const rejected = (res.results ?? []).find(r => r.status === 'rejected')
+    if (rejected) return { ok: false, message: rejected.message }
+    return { ok: true, message: '题组满分已确认。' }
+  }
+
+  async function handleConfirmPaperMax(payload: {
+    paperMax: number
+    source: PointsSource
+    evidence: string
+    requestId: string
+  }) {
+    if (!linkedReview) throw new Error('未关联试卷版本')
+    const res = await confirmPaperMax({
+      paperVersionId: linkedReview.paper_version.id,
+      baseRevision: linkedReview.paper_version.revision_counter,
+      requestId: payload.requestId,
+      paperMax: payload.paperMax,
+      source: payload.source,
+      evidence: payload.evidence || null,
+    })
+    if (!res.success) return { ok: false, message: res.message }
+    return {
+      ok: true,
+      message: res.verifiable ? '全卷总分已确认（可核对一致）。' : `全卷总分已确认（${res.skip_reason ?? '未核对'}）。`,
+    }
+  }
+
+  async function handleConfirmPaper(payload: { requestId: string }) {
+    if (!linkedReview) throw new Error('未关联试卷版本')
+    const res = await confirmWholePaper({
+      paperVersionId: linkedReview.paper_version.id,
+      baseRevision: linkedReview.paper_version.revision_counter,
+      requestId: payload.requestId,
+    })
+    if (!res.success) {
+      const problems = (res.problems ?? []).map(p => p.detail ?? p.message).filter(Boolean)
+      throw new Error(problems.length > 0 ? problems.join('；') : (res.message ?? '整卷确认未通过'))
+    }
+    return {
+      ok: true,
+      message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认（服务端复核通过）。',
+    }
+  }
+
+  async function handleUnconfirm(payload: { itemIds: string[]; requestId: string }) {
+    if (!linkedReview) throw new Error('未关联试卷版本')
+    await unconfirmPaper({
+      paperVersionId: linkedReview.paper_version.id,
+      baseRevision: linkedReview.paper_version.revision_counter,
+      requestId: payload.requestId,
+      itemIds: payload.itemIds,
+    })
+    return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效。' }
+  }
+
   const shownItemsSource: { payload: Record<string, unknown> | null; label: string } =
     preview?.ok && preview.payload
       ? { payload: preview.payload, label: '本次校验通过的解析结果（未写入正式数据）' }
       : lastValid
         ? { payload: lastValid.payload, label: '上次校验通过的结果（本场保留，未写入正式数据）' }
         : { payload: null, label: '' }
+
+  const candidateDraft = useMemo(() => {
+    if (!linkedReview || !shownItemsSource.payload) return null
+    return buildCandidateReviewDraft(
+      linkedReview.items.map(it => it.item_id),
+      shownItemsSource.payload,
+    )
+  }, [linkedReview, shownItemsSource.payload])
 
   const shownItems = Array.isArray(shownItemsSource.payload?.['items'])
     ? (shownItemsSource.payload?.['items'] as Array<Record<string, unknown>>)
@@ -261,8 +496,51 @@ export function ExternalAiParsePanel() {
           </p>
           <p>
             3. 把 AI 返回的<b>完整纯 JSON</b> 保存下来（不要加 Markdown 围栏），粘贴或以 UTF-8 文件导入回填；校验通过仅生成预览，
-            <b>不写入正式数据</b>，待核对页上线后由教师逐项确认。
+            <b>不写入正式数据</b>，关联试卷版本后可直接进入共用题目核对页由教师逐项确认。
           </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1 text-xs" data-testid="linked-paper-bar">
+            <Link2 className="h-3.5 w-3.5 text-slate-400" />
+            <span className="font-medium text-slate-600">关联试卷版本（可选）：</span>
+            {availableVersions.length > 0 ? (
+              <select
+                aria-label="关联试卷版本"
+                value={linkedPaperVersionId != null ? String(linkedPaperVersionId) : ''}
+                onChange={e => {
+                  const v = e.target.value ? Number(e.target.value) : null
+                  setLinkedPaperVersionId(v)
+                }}
+                className="rounded border border-slate-200 bg-white pl-2 py-1 text-xs"
+              >
+                <option value="">不关联（仅离线生成与预览）</option>
+                {availableVersions.map(v => (
+                  <option key={v.id} value={String(v.id)}>
+                    {v.paper_variant} · v{String(v.version_no)}（{v.status === 'confirmed' ? '已确认' : '草稿'}）
+                  </option>
+                ))}
+              </select>
+            ) : null}
+            {linkedReview ? (
+              <Badge variant="outline">
+                已关联：{linkedReview.paper_version.exam_name} · {linkedReview.paper_version.paper_variant} v
+                {String(linkedReview.paper_version.version_no)}（{String(linkedReview.items.length)} 项）
+              </Badge>
+            ) : linkedLoading ? (
+              <span className="text-slate-400">正在加载试卷计分列…</span>
+            ) : (
+              <span className="text-slate-400">未关联（可直接手工粘贴表头，断网可用）</span>
+            )}
+            {linkedReview ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-xs"
+                onClick={() => setLinkedPaperVersionId(null)}
+              >
+                解除关联
+              </Button>
+            ) : null}
+            {linkedError ? <span className="text-danger-500">{linkedError}</span> : null}
+          </div>
         </CardContent>
       </Card>
 
@@ -472,8 +750,32 @@ export function ExternalAiParsePanel() {
           )}
 
           {shownItems && shownItems.length > 0 && (
-            <div className="space-y-1" data-testid="items-preview">
-              <p className="text-xs font-medium text-slate-500">{shownItemsSource.label}</p>
+            <div className="space-y-3" data-testid="items-preview">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-medium text-slate-500">{shownItemsSource.label}</p>
+                {linkedReview && candidateDraft ? (
+                  <Button
+                    size="sm"
+                    variant="default"
+                    data-testid="open-d3-review"
+                    onClick={() => setShowReviewPanel(prev => !prev)}
+                  >
+                    <ClipboardList className="h-4 w-4" />
+                    {showReviewPanel
+                      ? '收起题目核对页'
+                      : `进入题目核对页确认（已匹配 ${String(candidateDraft.matchedItemIds.length)} 项）`}
+                  </Button>
+                ) : (
+                  <span className="text-xs text-slate-400">
+                    在上方关联已有试卷版本（或从小题分析页进入），即可将候选结果直接带入共用题目核对页确认。
+                  </span>
+                )}
+              </div>
+              {linkedReview && candidateDraft && candidateDraft.unmatchedItemIds.length > 0 && (
+                <p className="rounded-md bg-warning-50 px-3 py-1.5 text-xs text-warning-500">
+                  有 {candidateDraft.unmatchedItemIds.length} 项（{candidateDraft.unmatchedItemIds.join('、')}）未在当前试卷版本中匹配，不会带入核对页；请核对是否选对了试卷版本。
+                </p>
+              )}
               <div className="max-h-80 overflow-auto rounded-md border border-slate-200">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-50 text-slate-500">
@@ -517,6 +819,24 @@ export function ExternalAiParsePanel() {
           )}
         </CardContent>
       </Card>
+
+      {showReviewPanel && linkedReview && candidateDraft && (
+        <div data-testid="external-ai-d3-review">
+          <PaperItemReviewPanel
+            review={linkedReview}
+            busy={linkedLoading}
+            initialEdits={candidateDraft.edits}
+            initialEditsKey={`${String(linkedReview.paper_version.id)}-${gen?.task.task_id ?? 'none'}-${String(reviewKey)}`}
+            initialPaperMax={candidateDraft.paperMax}
+            onReload={() => loadLinkedReview(linkedReview.paper_version.id, false)}
+            onConfirmItems={handleConfirmItems}
+            onConfirmGroup={handleConfirmGroup}
+            onConfirmPaperMax={handleConfirmPaperMax}
+            onConfirmPaper={handleConfirmPaper}
+            onUnconfirm={handleUnconfirm}
+          />
+        </div>
+      )}
     </div>
   )
 }

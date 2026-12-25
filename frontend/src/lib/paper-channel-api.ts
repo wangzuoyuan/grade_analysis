@@ -65,7 +65,7 @@ export interface PaperPromptRequest {
   subject?: string
   paper_label: string
   notes?: string
-  columns: Array<{ source_label: string; hint?: string; has_answer_column?: boolean }>
+  columns: Array<{ item_id?: string; source_label: string; hint?: string; has_answer_column?: boolean }>
   catalog?: PaperTopicCatalogItem[]
   academic_year_id?: number
 }
@@ -208,4 +208,120 @@ export const ISSUE_RETRY_HINTS: Record<string, string> = {
   group_overlap: '两个分组覆盖了同一计分项。请保留一层互不重叠的分组后重新提交。',
   group_points_conflict: '组满分与小问满分冲突。请核对卷面分值：组内齐全时合计必须等于组满分。',
   total_mismatch: '分项及分组合计与卷面总分不一致。请核对分值出处后重新提交。',
+}
+
+const VALID_POINTS_SOURCES = new Set(['official', 'rubric', 'paper', 'shared_rule', 'teacher'])
+const VALID_SCORING_MODES = new Set(['regular', 'optional', 'bonus', 'excluded'])
+
+export interface CandidateReviewDraftItem {
+  max_points?: string
+  max_points_source?: 'official' | 'rubric' | 'paper' | 'shared_rule' | 'teacher'
+  max_points_evidence?: string
+  paper_path?: string
+  question_type?: string
+  reference_answer?: string
+  answer_evidence?: string
+  primary_kp?: string
+  secondary_kps?: string[]
+  scoring_mode?: 'regular' | 'optional' | 'bonus' | 'excluded'
+}
+
+export interface CandidateReviewDraft {
+  edits: Record<string, CandidateReviewDraftItem>
+  paperMax: {
+    paperMax: string
+    source: 'official' | 'rubric' | 'paper' | 'shared_rule' | 'teacher'
+    evidence: string
+  } | null
+  matchedItemIds: string[]
+  unmatchedItemIds: string[]
+}
+
+function asNonEmptyString(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined
+  const s = val.trim()
+  return s ? s : undefined
+}
+
+/**
+ * 把外部 AI 校验通过的净化载荷映射为 D3 共用核对页的预填草稿（纯函数）。
+ *
+ * - 只保留当前试卷中存在的 item_id，未匹配项记录在 unmatchedItemIds；
+ * - 缺失满分保持 undefined（绝不填 0 或从最高分倒推）；
+ * - scoring_mode="unknown" 不覆盖原项，防止向 D3 确认接口发送非法枚举；
+ * - 不写入正式数据，最终由教师在核对页人工确认。
+ */
+export function buildCandidateReviewDraft(
+  existingItemIds: string[],
+  payload: Record<string, unknown> | null,
+): CandidateReviewDraft {
+  const existingSet = new Set(existingItemIds)
+  const edits: Record<string, CandidateReviewDraftItem> = {}
+  const matchedItemIds: string[] = []
+  const unmatchedItemIds: string[] = []
+
+  const rawItems = Array.isArray(payload?.['items'])
+    ? (payload?.['items'] as Array<Record<string, unknown>>)
+    : []
+
+  for (const row of rawItems) {
+    if (!row || typeof row !== 'object') continue
+    const itemId = asNonEmptyString(row['item_id'])
+    if (!itemId) continue
+    if (!existingSet.has(itemId)) {
+      unmatchedItemIds.push(itemId)
+      continue
+    }
+    const draft: CandidateReviewDraftItem = {}
+    const maxPts = row['max_points']
+    if (typeof maxPts === 'number' && Number.isFinite(maxPts) && maxPts > 0) {
+      draft.max_points = String(maxPts)
+    }
+    const ptsSrc = asNonEmptyString(row['points_source'])
+    if (ptsSrc && VALID_POINTS_SOURCES.has(ptsSrc)) {
+      draft.max_points_source = ptsSrc as CandidateReviewDraftItem['max_points_source']
+    }
+    const ptsRef = asNonEmptyString(row['points_ref'])
+    const ptsEv = asNonEmptyString(row['points_evidence'])
+    const combinedEvidence = [ptsRef, ptsEv].filter(Boolean).join(' · ')
+    if (combinedEvidence) {
+      draft.max_points_evidence = combinedEvidence.slice(0, 512)
+    }
+    const qPath = asNonEmptyString(row['question_path'])
+    if (qPath) draft.paper_path = qPath.slice(0, 128)
+    const kind = asNonEmptyString(row['kind'])
+    if (kind) draft.question_type = kind.slice(0, 64)
+    const refAns = asNonEmptyString(row['reference_answer'])
+    if (refAns) draft.reference_answer = refAns.slice(0, 512)
+    const ansRef = asNonEmptyString(row['answer_ref'])
+    if (ansRef) draft.answer_evidence = ansRef.slice(0, 512)
+    const primaryTopic = asNonEmptyString(row['primary_topic'])
+    if (primaryTopic) draft.primary_kp = primaryTopic.slice(0, 128)
+    if (Array.isArray(row['secondary_topics'])) {
+      const secs = (row['secondary_topics'] as unknown[])
+        .map(asNonEmptyString)
+        .filter((s): s is string => Boolean(s))
+      if (secs.length > 0) draft.secondary_kps = secs
+    }
+    const mode = asNonEmptyString(row['scoring_mode'])
+    if (mode && VALID_SCORING_MODES.has(mode)) {
+      draft.scoring_mode = mode as CandidateReviewDraftItem['scoring_mode']
+    }
+    if (Object.keys(draft).length > 0) {
+      edits[itemId] = draft
+      matchedItemIds.push(itemId)
+    }
+  }
+
+  let paperMax: CandidateReviewDraft['paperMax'] = null
+  const rawPaperMax = payload?.['paper_max']
+  if (typeof rawPaperMax === 'number' && Number.isFinite(rawPaperMax) && rawPaperMax > 0) {
+    paperMax = {
+      paperMax: String(rawPaperMax),
+      source: 'paper',
+      evidence: asNonEmptyString(payload?.['paper_max_ref']) ?? '',
+    }
+  }
+
+  return { edits, paperMax, matchedItemIds, unmatchedItemIds }
 }

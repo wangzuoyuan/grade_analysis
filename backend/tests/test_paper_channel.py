@@ -580,3 +580,186 @@ def test_channel_never_calls_models_or_writes(client, seed):
     )
     db.close()
     assert before == after
+
+
+def test_prompt_preserves_explicit_item_ids_and_deid(client, seed):
+    """关联 D2/D3 试卷时透传真实 item_id（如 item_001），重复拒绝、含学号告警。"""
+    res = _gen(
+        client,
+        academic_year_id=seed.ay_id,
+        columns=[
+            {"item_id": "item_001", "source_label": "第1题", "has_answer_column": True},
+            {"item_id": "item_002", "source_label": "第2题"},
+        ],
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["warnings"] == []
+    assert [it["item_id"] for it in body["task"]["items"]] == ["item_001", "item_002"]
+    assert "item_001" in body["prompt"] and "item_002" in body["prompt"]
+
+    # 重复 item_id 返回 422
+    dup = _gen(
+        client,
+        academic_year_id=seed.ay_id,
+        columns=[
+            {"item_id": "item_001", "source_label": "第1题"},
+            {"item_id": "item_001", "source_label": "第2题"},
+        ],
+    )
+    assert dup.status_code == 422
+
+    # item_id 含本学年短/长学号均触发脱敏告警
+    flagged = _gen(
+        client,
+        academic_year_id=seed.ay_id,
+        columns=[
+            {"item_id": "A07", "source_label": "第1题"},
+            {"item_id": "2049T1-01", "source_label": "第2题"},
+        ],
+    )
+    assert flagged.status_code == 200, flagged.text
+    paths = {w["path"] for w in flagged.json()["warnings"]}
+    assert {"columns[0].item_id", "columns[1].item_id"} <= paths
+
+
+def test_e2e_channel_preview_to_d3_confirmation(client, seed):
+    """端到端衔接验证：D3 建卷 → D4 生成提示词 → D4 回填校验（不写库）→ D3 核对页确认。"""
+    db = SessionLocal()
+    ay = wm.AcademicYear(
+        name="2050-2051-e2e", start_date=date(2050, 9, 1), end_date=date(2051, 7, 15)
+    )
+    db.add(ay)
+    db.flush()
+    cls = wm.TeachingClass(academic_year_id=ay.id, subject="物理", grade=2, label="高二合成物理班")
+    db.add(cls)
+    db.flush()
+    ev = wm.WorkspaceExamEvent(academic_year_id=ay.id, grade=2, exam_name="合成衔接测试期中")
+    db.add(ev)
+    db.commit()
+    ay_id, ev_id, cls_id = ay.id, ev.id, cls.id
+    db.close()
+
+    # 1) D3 先建卷
+    create_res = client.post(
+        "/api/v1/teaching/item-analysis/papers/create",
+        json={
+            "exam_key": f"event:{ev_id}",
+            "teaching_class_id": cls_id,
+            "academic_year_id": ay_id,
+            "paper_variant": "A卷",
+            "items": [
+                {"source_label": "第1题", "question_no": "1"},
+                {"source_label": "第2题(1)", "question_no": "2", "sub_no": "1"},
+                {"source_label": "第2题(1)", "question_no": "2", "sub_no": "2"},
+            ],
+        },
+    )
+    assert create_res.status_code == 200, create_res.text
+    pv_id = create_res.json()["paper_version_id"]
+
+    # 2) 读取 D3 核对页初始状态（3 项全为 draft）
+    rev_before = client.get(
+        f"/api/v1/teaching/item-analysis/papers/{pv_id}/review",
+        params={"academic_year_id": ay_id},
+    )
+    assert rev_before.status_code == 200, rev_before.text
+    rev_data = rev_before.json()
+    assert rev_data["summary"]["confirmed_items"] == 0
+    base_rev = rev_data["paper_version"]["revision_counter"]
+    columns_from_paper = [
+        {"item_id": it["item_id"], "source_label": it["source_label"]}
+        for it in rev_data["items"]
+    ]
+
+    # 3) D4 按卷生成提示词（保留该卷 item_id）
+    gen = _gen(
+        client,
+        academic_year_id=ay_id,
+        exam_name="合成衔接测试期中",
+        paper_label="A卷",
+        columns=columns_from_paper,
+    ).json()
+    assert [it["item_id"] for it in gen["task"]["items"]] == [
+        it["item_id"] for it in rev_data["items"]
+    ]
+
+    # 4) D4 回填校验通过（仍不写库）
+    ai_result = _valid_result(gen["task"]["task_id"])
+    for dst, src in zip(ai_result["items"], rev_data["items"]):
+        dst["item_id"] = src["item_id"]
+        dst["source_label"] = src["source_label"]
+    ai_result["groups"][0]["item_ids"] = [
+        rev_data["items"][1]["item_id"],
+        rev_data["items"][2]["item_id"],
+    ]
+    preview = _preview(client, gen["task"], json.dumps(ai_result, ensure_ascii=False)).json()
+    assert preview["ok"] is True
+
+    # 校验通过后数据库仍未确认
+    rev_mid = client.get(
+        f"/api/v1/teaching/item-analysis/papers/{pv_id}/review",
+        params={"academic_year_id": ay_id},
+    ).json()
+    assert rev_mid["summary"]["confirmed_items"] == 0
+    assert rev_mid["paper_version"]["revision_counter"] == base_rev
+
+    # 5) 教师在 D3 核对页将校验通过的候选逐项确认 + 确认总分 + 整卷确认
+    confirm_items_payload = [
+        {
+            "item_id": it["item_id"],
+            "max_points": it["max_points"],
+            "max_points_source": it["points_source"],
+            "max_points_evidence": f"{it['points_ref']} · {it['points_evidence']}",
+            "paper_path": it["question_path"],
+            "question_type": it["kind"],
+            "reference_answer": it["reference_answer"],
+            "answer_evidence": it["answer_ref"],
+            "primary_kp": it["primary_topic"],
+            "scoring_mode": it["scoring_mode"],
+        }
+        for it in preview["payload"]["items"]
+    ]
+    c_items = client.post(
+        f"/api/v1/teaching/item-analysis/papers/{pv_id}/items/confirm",
+        json={
+            "base_revision": base_rev,
+            "request_id": "e2e-d4-to-d3-items",
+            "items": confirm_items_payload,
+        },
+    )
+    assert c_items.status_code == 200, c_items.text
+    assert c_items.json()["confirmed_count"] == 3
+    rev_after_items = c_items.json()["revision"]
+
+    c_max = client.post(
+        f"/api/v1/teaching/item-analysis/papers/{pv_id}/paper-max/confirm",
+        json={
+            "base_revision": rev_after_items,
+            "request_id": "e2e-d4-to-d3-max",
+            "paper_max": preview["payload"]["paper_max"],
+            "source": "paper",
+            "evidence": preview["payload"]["paper_max_ref"],
+        },
+    )
+    assert c_max.status_code == 200, c_max.text
+    rev_after_max = c_max.json()["revision"]
+
+    c_paper = client.post(
+        f"/api/v1/teaching/item-analysis/papers/{pv_id}/confirm-paper",
+        json={
+            "base_revision": rev_after_max,
+            "request_id": "e2e-d4-to-d3-paper",
+        },
+    )
+    assert c_paper.status_code == 200, c_paper.text
+    assert c_paper.json()["success"] is True
+
+    rev_final = client.get(
+        f"/api/v1/teaching/item-analysis/papers/{pv_id}/review",
+        params={"academic_year_id": ay_id},
+    ).json()
+    assert rev_final["paper_version"]["status"] == "confirmed"
+    assert rev_final["summary"]["confirmed_items"] == 3
+    assert rev_final["summary"]["verifiable_total"] is True
+    assert rev_final["summary"]["computed_total"] == 11.0

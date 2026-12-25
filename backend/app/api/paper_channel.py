@@ -61,6 +61,7 @@ _DEID_KEYWORD_RULES = (
 class PromptColumnIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    item_id: Optional[str] = None
     source_label: str
     hint: Optional[str] = None
     has_answer_column: bool = False
@@ -195,7 +196,10 @@ def generate_paper_prompt(req: PaperPromptReq, db: Session = Depends(get_db)):
                 details={"param": f"columns[{i}].source_label"},
             )
         hint = _clean_optional(col.hint, MAX_HINT_LEN, f"columns[{i}].hint")
+        item_id = _clean_optional(col.item_id, 64, f"columns[{i}].item_id")
         entry = {"source_label": label, "has_answer_column": col.has_answer_column}
+        if item_id:
+            entry["item_id"] = item_id
         if hint:
             entry["hint"] = hint
         columns.append(entry)
@@ -227,6 +231,9 @@ def generate_paper_prompt(req: PaperPromptReq, db: Session = Depends(get_db)):
         (f"columns[{i}].source_label", col["source_label"]) for i, col in enumerate(columns)
     ]
     deid_values += [
+        (f"columns[{i}].item_id", col["item_id"]) for i, col in enumerate(columns) if "item_id" in col
+    ]
+    deid_values += [
         (f"columns[{i}].hint", col["hint"]) for i, col in enumerate(columns) if "hint" in col
     ]
     deid_values += [(f"catalog[{i}].name", entry["name"]) for i, entry in enumerate(catalog)]
@@ -237,7 +244,10 @@ def generate_paper_prompt(req: PaperPromptReq, db: Session = Depends(get_db)):
     ]
     warnings = _deid_warnings(deid_values, names, long_aliases, short_aliases)
 
-    task = build_task(columns, notes=notes)
+    try:
+        task = build_task(columns, notes=notes)
+    except ValueError as exc:
+        raise InvalidScopeParam(str(exc), details={"param": "columns"}) from exc
     prompt = build_prompt(
         task,
         exam_name=exam_name or "",

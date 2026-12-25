@@ -117,3 +117,68 @@ test('生成入口：先校验列非空，携带学年与学科上下文；异�
   assert.match(panel, /deid-warnings/)
   assert.match(panel, /请先核查再使用/)
 })
+
+test('候选载荷转核对页草稿纯函数：精准映射、保留未知满分、跳过非法枚举与未匹配项', () => {
+  const draft = api.buildCandidateReviewDraft(['item_001', 'item_002'], {
+    paper_max: 11,
+    paper_max_ref: '文件1 第1页 卷首共11分',
+    items: [
+      {
+        item_id: 'item_001',
+        question_path: '第1题',
+        kind: '单选',
+        max_points: 3,
+        points_source: 'paper',
+        points_ref: '文件1 第1页 第1题',
+        points_evidence: '第1题（3分）',
+        reference_answer: 'B',
+        answer_ref: '文件1 第2页 答案表',
+        primary_topic: '平抛运动',
+        secondary_topics: ['运动合成'],
+        scoring_mode: 'regular',
+      },
+      {
+        item_id: 'item_002',
+        question_path: '第2题',
+        max_points: null,
+        points_source: null,
+        scoring_mode: 'unknown',
+        primary_topic: '动量守恒',
+      },
+      {
+        item_id: 'item_999',
+        max_points: 5,
+        points_source: 'paper',
+      },
+    ],
+  })
+  assert.deepEqual(draft.matchedItemIds, ['item_001', 'item_002'])
+  assert.deepEqual(draft.unmatchedItemIds, ['item_999'])
+  assert.equal(draft.edits.item_001.max_points, '3')
+  assert.equal(draft.edits.item_001.max_points_source, 'paper')
+  assert.equal(draft.edits.item_001.max_points_evidence, '文件1 第1页 第1题 · 第1题（3分）')
+  assert.equal(draft.edits.item_001.paper_path, '第1题')
+  assert.equal(draft.edits.item_001.reference_answer, 'B')
+  assert.equal(draft.edits.item_001.answer_evidence, '文件1 第2页 答案表')
+  assert.deepEqual(draft.edits.item_001.secondary_kps, ['运动合成'])
+  assert.equal(draft.edits.item_001.scoring_mode, 'regular')
+  // 缺失满分保持 undefined，scoring_mode="unknown" 不发送非法枚举
+  assert.equal(draft.edits.item_002.max_points, undefined)
+  assert.equal(draft.edits.item_002.scoring_mode, undefined)
+  assert.equal(draft.edits.item_002.primary_kp, '动量守恒')
+  assert.deepEqual(draft.paperMax, {
+    paperMax: '11',
+    source: 'paper',
+    evidence: '文件1 第1页 卷首共11分',
+  })
+})
+
+test('D2/D3 衔接：小题分析页提供外部 AI 入口，通道复用共用核对页并走 D3 确认端点', () => {
+  const itemPanel = read('../src/components/scores/TeachingItemAnalysisPanel.tsx')
+  assert.match(itemPanel, /data-slot="teaching-external-ai-entry"/)
+  assert.match(itemPanel, /\/teaching\/paper-parse\?paper_version_id=/)
+  assert.match(panel, /<PaperItemReviewPanel/)
+  assert.match(panel, /confirmPaperItems/)
+  assert.match(panel, /confirmWholePaper/)
+  assert.match(panel, /buildCandidateReviewDraft/)
+})

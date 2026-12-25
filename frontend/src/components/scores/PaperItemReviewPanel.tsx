@@ -12,7 +12,7 @@
  * 回调上抛，由宿主决定调用哪个端点；候选模式（#20/#21）可只传 onConfirmItems。
  */
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { AlertCircle, CheckCircle2, RotateCcw, ShieldCheck } from 'lucide-react'
 
 import { apiErrorMessage } from '@/components/link/error-text'
@@ -25,6 +25,7 @@ import type {
   PaperReviewItem,
   PaperReviewResponse,
   PointsSource,
+  ScoringMode,
 } from '@/lib/item-analysis-api'
 
 export const POINTS_SOURCE_OPTIONS: Array<{ value: PointsSource; label: string }> = [
@@ -39,14 +40,30 @@ export interface ItemDraftEdits {
   max_points?: string
   max_points_source?: PointsSource
   max_points_evidence?: string
+  paper_path?: string
   question_type?: string
   reference_answer?: string
+  answer_evidence?: string
   primary_kp?: string
+  secondary_kps?: string[]
+  scoring_mode?: ScoringMode
+}
+
+export interface PaperMaxDraft {
+  paperMax: string
+  source: PointsSource
+  evidence: string
 }
 
 export interface PaperItemReviewPanelProps {
   review: PaperReviewResponse
   busy?: boolean
+  /** 外部 AI 通道（#20）或应用内解析（#21）注入的候选预填项，由教师微调后确认。 */
+  initialEdits?: Record<string, ItemDraftEdits>
+  /** 候选预填版本号/任务号，仅在变化时应用 initialEdits / initialPaperMax。 */
+  initialEditsKey?: string
+  /** 外部 AI 通道候选全卷总分预填，仍须教师手动点击「确认总分」才提交。 */
+  initialPaperMax?: PaperMaxDraft | null
   /** 生成防重复提交的 request_id；宿主可用 UUID，缺省用时间戳。 */
   newRequestId?: () => string
   onReload?: () => void
@@ -78,6 +95,9 @@ export interface PaperItemReviewPanelProps {
 export function PaperItemReviewPanel({
   review,
   busy = false,
+  initialEdits,
+  initialEditsKey,
+  initialPaperMax,
   newRequestId,
   onReload,
   onConfirmItems,
@@ -86,19 +106,31 @@ export function PaperItemReviewPanel({
   onConfirmPaper,
   onUnconfirm,
 }: PaperItemReviewPanelProps) {
-  const [edits, setEdits] = useState<Record<string, ItemDraftEdits>>({})
+  const [edits, setEdits] = useState<Record<string, ItemDraftEdits>>(() => initialEdits ?? {})
   const [rangeFrom, setRangeFrom] = useState('')
   const [rangeTo, setRangeTo] = useState('')
   const [rangePoints, setRangePoints] = useState('')
   const [rangeSource, setRangeSource] = useState<PointsSource>('teacher')
   const [rangeEvidence, setRangeEvidence] = useState('')
   const [onlyConfident, setOnlyConfident] = useState(false)
-  const [paperMaxInput, setPaperMaxInput] = useState('')
-  const [paperMaxSource, setPaperMaxSource] = useState<PointsSource>('official')
-  const [paperMaxEvidence, setPaperMaxEvidence] = useState('')
+  const [paperMaxInput, setPaperMaxInput] = useState(() => initialPaperMax?.paperMax ?? '')
+  const [paperMaxSource, setPaperMaxSource] = useState<PointsSource>(() => initialPaperMax?.source ?? 'official')
+  const [paperMaxEvidence, setPaperMaxEvidence] = useState(() => initialPaperMax?.evidence ?? '')
   const [groupInputs, setGroupInputs] = useState<Record<string, { points: string; source: PointsSource }>>({})
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (initialEditsKey === undefined) return
+    setEdits(initialEdits ?? {})
+    if (initialPaperMax) {
+      setPaperMaxInput(initialPaperMax.paperMax)
+      setPaperMaxSource(initialPaperMax.source)
+      setPaperMaxEvidence(initialPaperMax.evidence)
+    }
+    // 仅在候选批次键变化时刷新预填草稿，避免覆盖教师正在编辑的内容
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialEditsKey])
 
   const revision = review.paper_version.revision_counter
   const requestId = () =>
@@ -136,13 +168,19 @@ export function PaperItemReviewPanel({
     if (src) entry.max_points_source = src
     if (e.max_points_evidence !== undefined) entry.max_points_evidence = e.max_points_evidence
     else if (it.max_points_evidence) entry.max_points_evidence = it.max_points_evidence
+    if (e.paper_path !== undefined) entry.paper_path = e.paper_path
+    else if (it.paper_path) entry.paper_path = it.paper_path
     if (e.question_type !== undefined) entry.question_type = e.question_type
     else if (it.question_type) entry.question_type = it.question_type
     if (e.reference_answer !== undefined) entry.reference_answer = e.reference_answer
     else if (it.reference_answer) entry.reference_answer = it.reference_answer
+    if (e.answer_evidence !== undefined) entry.answer_evidence = e.answer_evidence
+    else if (it.answer_evidence) entry.answer_evidence = it.answer_evidence
     if (e.primary_kp !== undefined) entry.primary_kp = e.primary_kp
     else if (it.primary_kp) entry.primary_kp = it.primary_kp
-    entry.scoring_mode = it.scoring_mode
+    if (e.secondary_kps !== undefined) entry.secondary_kps = e.secondary_kps
+    else if (it.secondary_kps && it.secondary_kps.length > 0) entry.secondary_kps = it.secondary_kps
+    entry.scoring_mode = e.scoring_mode ?? it.scoring_mode
     return entry
   }
 
