@@ -311,6 +311,32 @@ def test_prompt_abnormal_headers_warned(client, seed):
     assert "钱甲" in reasons and "钱乙" in reasons
 
 
+def test_prompt_catalog_topic_id_deid(client, seed):
+    """考点目录 topic_id 同样参与脱敏核查：正常编号放行，命中本学年学号带路径告警。"""
+    clean = _gen(
+        client,
+        academic_year_id=seed.ay_id,
+        columns=[{"source_label": "第一题"}],
+        catalog=[{"topic_id": "M1-1", "name": "力学"}],
+    )
+    assert clean.status_code == 200, clean.text
+    clean_body = clean.json()
+    assert clean_body["warnings"] == []
+    assert "M1-1" in clean_body["prompt"]
+
+    flagged = _gen(
+        client,
+        academic_year_id=seed.ay_id,
+        columns=[{"source_label": "第一题"}],
+        catalog=[{"topic_id": "2049T1-01", "name": "力学"}],
+    )
+    assert flagged.status_code == 200, flagged.text
+    flagged_body = flagged.json()
+    assert len(flagged_body["warnings"]) == 1
+    assert flagged_body["warnings"][0]["path"] == "catalog[0].topic_id"
+    assert "2049T1-01" in flagged_body["warnings"][0]["reason"]
+
+
 def test_prompt_rejects_invalid_input(client, seed):
     assert client.post(f"{API}/prompt", json=_prompt_req(paper_label="")).status_code == 422
     assert client.post(f"{API}/prompt", json=_prompt_req(columns=[])).status_code == 422

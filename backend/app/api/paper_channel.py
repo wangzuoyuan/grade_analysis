@@ -222,6 +222,11 @@ def generate_paper_prompt(req: PaperPromptReq, db: Session = Depends(get_db)):
         (f"columns[{i}].hint", col["hint"]) for i, col in enumerate(columns) if "hint" in col
     ]
     deid_values += [(f"catalog[{i}].name", entry["name"]) for i, entry in enumerate(catalog)]
+    deid_values += [
+        (f"catalog[{i}].topic_id", entry["topic_id"])
+        for i, entry in enumerate(catalog)
+        if "topic_id" in entry
+    ]
     warnings = _deid_warnings(deid_values, names, aliases)
 
     task = build_task(columns, notes=notes)
