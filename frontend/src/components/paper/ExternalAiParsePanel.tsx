@@ -104,6 +104,7 @@ function loadLastResult(taskId: string, paperVersionId: number | null): LastVali
     const parsed = JSON.parse(raw) as LastValidResult
     if (!parsed || parsed.task_id !== taskId) return null
     if ((parsed.paper_version_id ?? null) !== paperVersionId) return null
+    if (parsed.payload && parsed.payload['task_id'] !== taskId) return null
     return parsed
   } catch {
     return null
@@ -172,11 +173,15 @@ export function ExternalAiParsePanel() {
   const [genPaperVersionId, setGenPaperVersionId] = useState<number | null>(null)
   const [copyFailed, setCopyFailed] = useState(false)
 
-  // 请求序号：切换关联卷/解除关联时递增，丢弃所有在途迟到的加载、生成与校验响应
+  // 请求序号与活跃作用域引用：切卷 / 改表单 / 换任务 / 改文本 / 换文件时递增，
+  // 丢弃所有在途迟到的加载、生成、文件读取与校验响应。
   const linkedReqIdRef = useRef(0)
   const genReqIdRef = useRef(0)
   const fileReqIdRef = useRef(0)
   const previewReqIdRef = useRef(0)
+  const activePaperVersionIdRef = useRef<number | null>(null)
+  const activeTaskIdRef = useRef<string | null>(null)
+  const responseTextRef = useRef('')
   const [urlReady, setUrlReady] = useState(false)
 
   // 第二步：回填解析结果
@@ -188,27 +193,40 @@ export function ExternalAiParsePanel() {
   const [preview, setPreview] = useState<PaperPreviewResponse | null>(null)
   const [lastValid, setLastValid] = useState<LastValidResult | null>(null)
 
-  function resetTaskAndCandidateState() {
-    genReqIdRef.current += 1
-    setGenBusy(false)
-    setGen(null)
-    setGenPaperVersionId(null)
-    setGenError(null)
-    resetCandidateState()
-  }
-
-  function resetCandidateState() {
+  /** 作废当前任务内在途校验并清除「本次校验」提示，保留已通过的历史结果 lastValid。 */
+  function invalidateCurrentPreview() {
     previewReqIdRef.current += 1
-    fileReqIdRef.current += 1
     setPreviewBusy(false)
     setPreview(null)
     setPreviewError(null)
+  }
+
+  /** 作废第一步在途生成请求（如生成期间修改表单），保留已生效的任务与候选。 */
+  function invalidateInFlightGenerate() {
+    genReqIdRef.current += 1
+    setGenBusy(false)
+    setGenError(null)
+  }
+
+  function resetCandidateState() {
+    fileReqIdRef.current += 1
+    responseTextRef.current = ''
+    invalidateCurrentPreview()
     setLastValid(null)
     setShowReviewPanel(false)
     setResponseText('')
     setResponseFileName(null)
     setFileError(null)
     setReviewKey(k => k + 1)
+  }
+
+  function resetTaskAndCandidateState() {
+    invalidateInFlightGenerate()
+    activeTaskIdRef.current = null
+    setGen(null)
+    setGenPaperVersionId(null)
+    setCopyFailed(false)
+    resetCandidateState()
   }
 
   // 从 URL 读取 paper_version_id / exam_key / academic_year_id（从小题分析页跳转带入）
@@ -292,6 +310,7 @@ export function ExternalAiParsePanel() {
         // 仅恢复同卷且题项 (item_id, source_label) 完全对齐的活跃任务与上次通过结果
         const saved = loadActiveTask(paperVersionId)
         if (saved && isTaskAlignedWithPaper(saved.gen.task, res.items)) {
+          activeTaskIdRef.current = saved.gen.task.task_id
           setGen(saved.gen)
           setGenPaperVersionId(paperVersionId)
           setLastValid(loadLastResult(saved.gen.task.task_id, paperVersionId))
@@ -311,6 +330,7 @@ export function ExternalAiParsePanel() {
   // 切换关联卷或解除关联：立即作废旧任务、预览、上次结果与核对草稿，并丢弃在途响应
   useEffect(() => {
     if (!urlReady) return
+    activePaperVersionIdRef.current = linkedPaperVersionId
     linkedReqIdRef.current += 1
     setLinkedLoading(false)
     setLinkedError(null)
@@ -320,6 +340,7 @@ export function ExternalAiParsePanel() {
     if (linkedPaperVersionId == null) {
       const savedOffline = loadActiveTask(null)
       if (savedOffline) {
+        activeTaskIdRef.current = savedOffline.gen.task.task_id
         setGen(savedOffline.gen)
         setGenPaperVersionId(null)
         setLastValid(loadLastResult(savedOffline.gen.task.task_id, null))
@@ -335,6 +356,13 @@ export function ExternalAiParsePanel() {
 
   async function handleGenerate() {
     setGenError(null)
+    if (
+      linkedPaperVersionId != null &&
+      (linkedLoading || !linkedReview || linkedReview.paper_version.id !== linkedPaperVersionId)
+    ) {
+      setGenError('关联试卷版本正在加载，请稍候再生成提示词')
+      return
+    }
     const originPaperVersionId = linkedReview ? linkedReview.paper_version.id : null
     // 关联试卷版本时锁定使用该卷真实计分项（item_id + source_label），
     // 禁止通过可编辑文本按下标盲目分配旧 ID。
@@ -362,9 +390,13 @@ export function ExternalAiParsePanel() {
         catalog: catalogItems.length > 0 ? catalogItems : undefined,
         academic_year_id: academicYearId ?? undefined,
       })
-      if (reqId !== genReqIdRef.current) return
+      if (reqId !== genReqIdRef.current || originPaperVersionId !== activePaperVersionIdRef.current) {
+        return
+      }
+      activeTaskIdRef.current = res.task.task_id
       setGen(res)
       setGenPaperVersionId(originPaperVersionId)
+      setCopyFailed(false)
       saveActiveTask(originPaperVersionId, res)
       // 同一试卷也可以生成新任务，旧任务的校验和文件读取不能回填新任务。
       resetCandidateState()
@@ -395,19 +427,41 @@ export function ExternalAiParsePanel() {
     downloadTextFile(`提示词-${gen.task.task_id}.txt`, gen.prompt)
   }
 
+  function handleResponseTextChange(nextText: string) {
+    fileReqIdRef.current += 1
+    // 同一任务内粘贴/编辑 JSON：作废在途校验、复位 busy、清除本次提示，保留上次通过结果
+    invalidateCurrentPreview()
+    responseTextRef.current = nextText
+    setResponseText(nextText)
+    setResponseFileName(null)
+    setFileError(null)
+  }
+
   function handleFile(file: File | null) {
-    const reqId = ++fileReqIdRef.current
     setFileError(null)
     if (!file) return
+    const reqId = ++fileReqIdRef.current
     if (file.size > MAX_RESPONSE_BYTES) {
       setFileError(`文件超过 ${Math.round(MAX_RESPONSE_BYTES / 10000) / 100}MB 上限，请确认是纯 JSON 解析结果`)
       return
     }
+    const capturedTaskId = activeTaskIdRef.current
+    const capturedPaperVersionId = activePaperVersionIdRef.current
+    // 替换文件时同步作废在途校验与本次提示，历史通过结果仍以「上次结果」保留
+    invalidateCurrentPreview()
     file
       .arrayBuffer()
       .then(buf => {
-        if (reqId !== fileReqIdRef.current) return
+        if (
+          reqId !== fileReqIdRef.current ||
+          capturedTaskId !== activeTaskIdRef.current ||
+          capturedPaperVersionId !== activePaperVersionIdRef.current
+        ) {
+          return
+        }
         const text = decodeStrictUtf8(buf)
+        invalidateCurrentPreview()
+        responseTextRef.current = text
         setResponseText(text)
         setResponseFileName(file.name)
       })
@@ -427,11 +481,19 @@ export function ExternalAiParsePanel() {
     const reqId = ++previewReqIdRef.current
     const activeTask = gen.task
     const originPaperVersionId = genPaperVersionId
+    const submittedText = responseText
     setPreviewBusy(true)
     try {
-      const res = await previewPaperResult(activeTask, responseText)
-      if (reqId !== previewReqIdRef.current) return
-      if (res.ok && (res.task_id !== activeTask.task_id || res.payload?.task_id !== activeTask.task_id)) {
+      const res = await previewPaperResult(activeTask, submittedText)
+      if (
+        reqId !== previewReqIdRef.current ||
+        activeTask.task_id !== activeTaskIdRef.current ||
+        originPaperVersionId !== activePaperVersionIdRef.current ||
+        submittedText !== responseTextRef.current
+      ) {
+        return
+      }
+      if (res.ok && (res.task_id !== activeTask.task_id || res.payload?.['task_id'] !== activeTask.task_id)) {
         setPreviewError('校验结果与当前任务不一致，请重新校验')
         return
       }
@@ -454,10 +516,17 @@ export function ExternalAiParsePanel() {
       }
       // 校验失败时不覆盖 lastValid：上次校验通过的结果继续保留在下方
     } catch (err) {
-      if (reqId !== previewReqIdRef.current) return
+      if (
+        reqId !== previewReqIdRef.current ||
+        activeTask.task_id !== activeTaskIdRef.current ||
+        originPaperVersionId !== activePaperVersionIdRef.current ||
+        submittedText !== responseTextRef.current
+      ) {
+        return
+      }
       setPreviewError(err instanceof PaperChannelError ? err.message : '校验请求失败，请稍后重试')
     } finally {
-      if (reqId === previewReqIdRef.current) {
+      if (reqId === previewReqIdRef.current && activeTask.task_id === activeTaskIdRef.current) {
         setPreviewBusy(false)
       }
     }
@@ -483,7 +552,7 @@ export function ExternalAiParsePanel() {
     scope?: { question_no_from: string; question_no_to: string }
     defaults?: Partial<Omit<ItemConfirmEntryPayload, 'item_id'>>
   }) {
-    if (!linkedReview || genPaperVersionId !== linkedReview.paper_version.id) {
+    if (!linkedReview || !taskBoundToLinkedPaper) {
       throw new Error('当前候选结果未绑定到此试卷版本，请重新为本卷生成提示词并校验')
     }
     const res = await confirmPaperItems({
@@ -505,7 +574,7 @@ export function ExternalAiParsePanel() {
     evidence: string
     requestId: string
   }) {
-    if (!linkedReview || genPaperVersionId !== linkedReview.paper_version.id) {
+    if (!linkedReview || !taskBoundToLinkedPaper) {
       throw new Error('当前候选结果未绑定到此试卷版本')
     }
     const res = await confirmPaperGroups({
@@ -532,7 +601,7 @@ export function ExternalAiParsePanel() {
     evidence: string
     requestId: string
   }) {
-    if (!linkedReview || genPaperVersionId !== linkedReview.paper_version.id) {
+    if (!linkedReview || !taskBoundToLinkedPaper) {
       throw new Error('当前候选结果未绑定到此试卷版本')
     }
     const res = await confirmPaperMax({
@@ -551,7 +620,7 @@ export function ExternalAiParsePanel() {
   }
 
   async function handleConfirmPaper(payload: { requestId: string }) {
-    if (!linkedReview || genPaperVersionId !== linkedReview.paper_version.id) {
+    if (!linkedReview || !taskBoundToLinkedPaper) {
       throw new Error('当前候选结果未绑定到此试卷版本')
     }
     const res = await confirmWholePaper({
@@ -580,10 +649,27 @@ export function ExternalAiParsePanel() {
     return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效。' }
   }
 
+  const activeTaskId = gen?.task.task_id ?? null
+
+  const currentPreviewValid =
+    activeTaskId != null &&
+    preview?.ok === true &&
+    preview.payload != null &&
+    preview.task_id === activeTaskId &&
+    preview.payload['task_id'] === activeTaskId
+
+  const currentLastValidMatches =
+    activeTaskId != null &&
+    lastValid != null &&
+    lastValid.task_id === activeTaskId &&
+    lastValid.paper_version_id === genPaperVersionId &&
+    lastValid.payload != null &&
+    lastValid.payload['task_id'] === activeTaskId
+
   const shownItemsSource: { payload: Record<string, unknown> | null; label: string } =
-    gen && preview?.ok && preview.task_id === gen.task.task_id && preview.payload
+    currentPreviewValid && preview?.payload
       ? { payload: preview.payload, label: '本次校验通过的解析结果（未写入正式数据）' }
-      : gen && lastValid && lastValid.task_id === gen.task.task_id
+      : currentLastValidMatches && lastValid
         ? { payload: lastValid.payload, label: '上次校验通过的结果（本场保留，未写入正式数据）' }
         : { payload: null, label: '' }
 
@@ -594,12 +680,19 @@ export function ExternalAiParsePanel() {
     isTaskAlignedWithPaper(gen.task, linkedReview.items)
 
   const candidateDraft = useMemo(() => {
-    if (!linkedReview || !taskBoundToLinkedPaper || !shownItemsSource.payload) return null
+    if (
+      !linkedReview ||
+      !taskBoundToLinkedPaper ||
+      !shownItemsSource.payload ||
+      shownItemsSource.payload['task_id'] !== activeTaskId
+    ) {
+      return null
+    }
     return buildCandidateReviewDraft(
       linkedReview.items.map(it => ({ item_id: it.item_id, source_label: it.source_label })),
       shownItemsSource.payload,
     )
-  }, [linkedReview, taskBoundToLinkedPaper, shownItemsSource.payload])
+  }, [linkedReview, taskBoundToLinkedPaper, shownItemsSource.payload, activeTaskId])
 
   const shownItems = Array.isArray(shownItemsSource.payload?.['items'])
     ? (shownItemsSource.payload?.['items'] as Array<Record<string, unknown>>)
@@ -686,7 +779,10 @@ export function ExternalAiParsePanel() {
                 className="w-full rounded-md border border-slate-200 px-2 py-1.5 text-sm"
                 list="paper-channel-exam-options"
                 value={examName}
-                onChange={e => setExamName(e.target.value)}
+                onChange={e => {
+                  invalidateInFlightGenerate()
+                  setExamName(e.target.value)
+                }}
                 placeholder="选择或输入考试名称"
               />
               <datalist id="paper-channel-exam-options">
@@ -700,7 +796,10 @@ export function ExternalAiParsePanel() {
               <input
                 className="w-full rounded-md border border-slate-200 px-2 py-1.5 text-sm"
                 value={paperLabel}
-                onChange={e => setPaperLabel(e.target.value)}
+                onChange={e => {
+                  invalidateInFlightGenerate()
+                  setPaperLabel(e.target.value)
+                }}
                 placeholder="正卷 / A卷 / 重排版次"
               />
             </label>
@@ -709,7 +808,10 @@ export function ExternalAiParsePanel() {
               <input
                 className="w-full rounded-md border border-slate-200 px-2 py-1.5 text-sm"
                 value={notes}
-                onChange={e => setNotes(e.target.value)}
+                onChange={e => {
+                  invalidateInFlightGenerate()
+                  setNotes(e.target.value)
+                }}
                 placeholder="如：第5题为选做题"
               />
             </label>
@@ -726,6 +828,7 @@ export function ExternalAiParsePanel() {
               readOnly={Boolean(linkedReview)}
               onChange={e => {
                 if (linkedReview) return
+                invalidateInFlightGenerate()
                 setColumnsText(e.target.value)
               }}
               placeholder={'第1题\n第2题(1)|大题2第1小问\n第2题(2)'}
@@ -750,12 +853,19 @@ export function ExternalAiParsePanel() {
             <textarea
               className="h-20 w-full rounded-md border border-slate-200 px-2 py-1.5 font-mono text-sm"
               value={catalogText}
-              onChange={e => setCatalogText(e.target.value)}
+              onChange={e => {
+                invalidateInFlightGenerate()
+                setCatalogText(e.target.value)
+              }}
               placeholder={'M1-1 平抛运动\nM2-1 动量守恒定律'}
             />
           </label>
           <div className="flex items-center gap-3">
-            <Button onClick={handleGenerate} disabled={genBusy} data-testid="generate-prompt">
+            <Button
+              onClick={handleGenerate}
+              disabled={genBusy || (linkedPaperVersionId != null && (linkedLoading || !linkedReview))}
+              data-testid="generate-prompt"
+            >
               {genBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
               生成提示词
             </Button>
@@ -818,11 +928,7 @@ export function ExternalAiParsePanel() {
           <textarea
             className="h-40 w-full rounded-md border border-slate-200 px-2 py-1.5 font-mono text-sm"
             value={responseText}
-            onChange={e => {
-              fileReqIdRef.current += 1
-              setResponseText(e.target.value)
-              setResponseFileName(null)
-            }}
+            onChange={e => handleResponseTextChange(e.target.value)}
             placeholder="把外部 AI 返回的完整 JSON 粘贴到这里"
             data-testid="response-input"
           />

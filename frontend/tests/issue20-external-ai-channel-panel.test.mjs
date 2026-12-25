@@ -685,3 +685,224 @@ test('同卷重生成任务后丢弃旧校验和文件读取，新任务仍可�
   assert.ok(get('items-preview'))
   assert.ok(get('open-d3-review'))
 })
+
+test('P2 回归：同任务内粘贴替换 JSON（A 挂起期间改成 INVALID），丢弃 A 且保留历史结果标注，新输入可校验', async () => {
+  const item = { item_id: 'I001', source_label: '第一题' }
+  const slowA = deferred()
+  const slowAWithHistory = deferred()
+  const okRes = (ans, pts) => ({
+    ok: true,
+    task_id: 'T1',
+    issues: [],
+    summary: `ok-${ans}`,
+    verifiable_total: true,
+    verified_total: pts,
+    payload: {
+      task_id: 'T1',
+      paper_max: pts,
+      items: [{ ...item, max_points: pts, points_source: 'paper', reference_answer: ans, status: 'candidate' }],
+    },
+  })
+  const invalidRes = {
+    ok: false,
+    task_id: 'T1',
+    issues: [{ code: 'invalid_json', path: '$', message: '非合法 JSON' }],
+    summary: 'invalid',
+    verifiable_total: false,
+    verified_total: null,
+    payload: null,
+  }
+
+  let aCall = 0
+  const mocks = {
+    fetchItemAnalysisOverview: async () => ({
+      paper_versions: [{ id: 10, paper_variant: 'A卷', version_no: 1, status: 'draft' }],
+    }),
+    fetchPaperReview: async () => makeReview(10, 'A卷', [item]),
+    generatePaperPrompt: async req => ({
+      task: { task_id: 'T1', items: req.columns },
+      prompt: 'PROMPT',
+      warnings: [],
+      item_count: 1,
+      prompt_chars: 6,
+    }),
+    previewPaperResult: async (_task, text) => {
+      if (text === '{"src":"A"}') {
+        aCall += 1
+        return aCall === 1 ? slowA.promise : slowAWithHistory.promise
+      }
+      if (text === 'INVALID') return invalidRes
+      return okRes('H1', 3)
+    },
+  }
+
+  const h = mountPanel({ mocks, search: '?paper_version_id=10&exam_key=event:1' })
+  const get = id => findByTestId(h.getTree(), id)
+  await h.settle()
+  get('generate-prompt').props.onClick()
+  await h.settle()
+
+  // 场景 A（无历史通过结果）：提交 A 挂起 → 校验期间把输入改成 INVALID → 放行 A
+  get('response-input').props.onChange({ target: { value: '{"src":"A"}' } })
+  await h.settle()
+  get('validate-response').props.onClick()
+  await h.settle()
+  assert.equal(get('validate-response').props.disabled, true, 'A 校验在途时按钮 busy')
+
+  get('response-input').props.onChange({ target: { value: 'INVALID' } })
+  await h.settle()
+  assert.equal(get('validate-response').props.disabled, false, '修改输入后立即复位 busy')
+
+  slowA.resolve(okRes('OLD_A', 5))
+  await h.settle()
+  assert.equal(get('response-input').props.value, 'INVALID')
+  assert.equal(get('preview-result'), null, '迟到的 A 成功响应不得显示为本次校验通过')
+  assert.equal(get('items-preview'), null, '无历史结果时迟到的 A 不得污染预览表')
+  assert.equal(get('open-d3-review'), null, '迟到的 A 不得进入 D3 核对页')
+
+  // 新输入 INVALID 可以立刻正常校验并报错
+  get('validate-response').props.onClick()
+  await h.settle()
+  assert.ok(get('preview-issues'), '新输入 INVALID 应能正常校验并报错')
+
+  // 场景 B（已有历史通过结果 H1）：先校验 H1 通过，再提交 A 挂起 → 改输入为 INVALID → 放行 A
+  get('response-input').props.onChange({ target: { value: '{"src":"H1"}' } })
+  await h.settle()
+  get('validate-response').props.onClick()
+  await h.settle()
+  assert.ok(textOf(get('items-preview')).includes('本次校验通过的解析结果'))
+
+  get('response-input').props.onChange({ target: { value: '{"src":"A"}' } })
+  await h.settle()
+  assert.equal(get('preview-result'), null, '编辑文本应清除本次校验提示')
+  assert.ok(textOf(get('items-preview')).includes('上次校验通过的结果'), '历史通过结果应明确标为上次结果')
+
+  get('validate-response').props.onClick()
+  await h.settle()
+  get('response-input').props.onChange({ target: { value: 'INVALID' } })
+  await h.settle()
+  slowAWithHistory.resolve(okRes('STALE_A', 8))
+  await h.settle()
+  assert.equal(get('preview-result'), null, '迟到的 A 不得再次显示为本次校验通过')
+  const previewText = textOf(get('items-preview'))
+  assert.ok(previewText.includes('上次校验通过的结果'), '应继续明确标为上次结果')
+  assert.ok(previewText.includes('H1') && !previewText.includes('STALE_A'), '迟到的 A 不得覆盖历史结果 H1')
+})
+
+test('P2 回归：同任务内上传文件替换 JSON（A 挂起期间上传文件 B），丢弃 A 且文件 B 可正常校验', async () => {
+  const item = { item_id: 'I001', source_label: '第一题' }
+  const slowA = deferred()
+  const okRes = (ans, pts) => ({
+    ok: true,
+    task_id: 'T1',
+    issues: [],
+    summary: `ok-${ans}`,
+    verifiable_total: true,
+    verified_total: pts,
+    payload: {
+      task_id: 'T1',
+      paper_max: pts,
+      items: [{ ...item, max_points: pts, points_source: 'paper', reference_answer: ans, status: 'candidate' }],
+    },
+  })
+
+  const mocks = {
+    fetchItemAnalysisOverview: async () => ({
+      paper_versions: [{ id: 10, paper_variant: 'A卷', version_no: 1, status: 'draft' }],
+    }),
+    fetchPaperReview: async () => makeReview(10, 'A卷', [item]),
+    generatePaperPrompt: async req => ({
+      task: { task_id: 'T1', items: req.columns },
+      prompt: 'PROMPT',
+      warnings: [],
+      item_count: 1,
+      prompt_chars: 6,
+    }),
+    previewPaperResult: async (_task, text) =>
+      text === '{"src":"A"}' ? slowA.promise : okRes('FILE_B', 6),
+  }
+
+  const h = mountPanel({ mocks, search: '?paper_version_id=10&exam_key=event:1' })
+  const get = id => findByTestId(h.getTree(), id)
+  await h.settle()
+  get('generate-prompt').props.onClick()
+  await h.settle()
+
+  // 1) 提交 A 挂起
+  get('response-input').props.onChange({ target: { value: '{"src":"A"}' } })
+  await h.settle()
+  get('validate-response').props.onClick()
+  await h.settle()
+
+  // 2) 上传文件 B 替换输入
+  const fileBBytes = new TextEncoder().encode('{"src":"FILE_B"}')
+  get('response-file').props.onChange({
+    target: {
+      files: [{ name: 'b.json', size: fileBBytes.byteLength, arrayBuffer: async () => fileBBytes.buffer }],
+    },
+  })
+  await h.settle()
+  assert.equal(get('response-input').props.value, '{"src":"FILE_B"}')
+  assert.equal(get('validate-response').props.disabled, false, '上传文件后应复位 busy')
+
+  // 3) 放行迟到的 A 响应：必须被忽略
+  slowA.resolve(okRes('STALE_A', 9))
+  await h.settle()
+  assert.equal(get('preview-result'), null, '上传替换后迟到的 A 不得显示成功提示')
+  assert.equal(get('items-preview'), null, '上传替换后迟到的 A 不得进入预览')
+  assert.equal(get('open-d3-review'), null, '上传替换后迟到的 A 不得进入 D3 核对')
+
+  // 4) 对文件 B 发起校验：正常通过并带入 FILE_B 候选
+  get('validate-response').props.onClick()
+  await h.settle()
+  assert.ok(textOf(get('items-preview')).includes('FILE_B'))
+  assert.ok(get('open-d3-review'))
+})
+
+test('额外竞态防护：加载关联卷中禁用生成、切卷丢弃迟到加载、生成中改表单作废旧生成', async () => {
+  const reviewA = makeReview(10, 'A卷', [{ item_id: 'I001', source_label: '卷A第一题' }])
+  const reviewB = makeReview(20, 'B卷', [{ item_id: 'I001', source_label: '卷B第一题' }])
+  const slowReviewA = deferred()
+  const slowGen = deferred()
+  const mocks = {
+    fetchItemAnalysisOverview: async () => ({
+      paper_versions: [
+        { id: 10, paper_variant: 'A卷', version_no: 1, status: 'draft' },
+        { id: 20, paper_variant: 'B卷', version_no: 1, status: 'draft' },
+      ],
+    }),
+    fetchPaperReview: ({ paperVersionId }) =>
+      paperVersionId === 10 ? slowReviewA.promise : Promise.resolve(reviewB),
+    generatePaperPrompt: () => slowGen.promise,
+    previewPaperResult: async () => ({ ok: false, task_id: null, issues: [], summary: '', verifiable_total: false, verified_total: null, payload: null }),
+  }
+
+  const h = mountPanel({ mocks, search: '?paper_version_id=10&exam_key=event:1' })
+  await h.settle()
+  assert.equal(findByTestId(h.getTree(), 'generate-prompt').props.disabled, true, '加载关联卷中禁用生成')
+
+  // 切到卷 B，再放行卷 A 迟到加载
+  findByAria(h.getTree(), '关联试卷版本').props.onChange({ target: { value: '20' } })
+  await h.settle()
+  slowReviewA.resolve(reviewA)
+  await h.settle()
+  assert.ok(textOf(findByTestId(h.getTree(), 'linked-paper-bar')).includes('B卷'))
+
+  // 发起生成并挂起，随后修改卷别说明 → 作废在途生成
+  findByTestId(h.getTree(), 'generate-prompt').props.onClick()
+  await h.settle()
+  assert.equal(findByTestId(h.getTree(), 'generate-prompt').props.disabled, true)
+  const inputs = findAll(h.getTree(), n => n.type === 'input' && n.props.placeholder === '如：第5题为选做题')
+  inputs[0].props.onChange({ target: { value: '补充说明' } })
+  await h.settle()
+  assert.equal(findByTestId(h.getTree(), 'generate-prompt').props.disabled, false, '修改表单应复位生成 busy')
+  slowGen.resolve({
+    task: { task_id: 'STALE_GEN', items: [{ item_id: 'I001', source_label: '卷B第一题', has_answer_column: false }] },
+    prompt: 'OLD',
+    warnings: [],
+    item_count: 1,
+    prompt_chars: 3,
+  })
+  await h.settle()
+  assert.equal(findByTestId(h.getTree(), 'task-meta'), null, '修改表单后迟到的生成响应必须被丢弃')
+})
