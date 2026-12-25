@@ -710,15 +710,29 @@ export function KpTrackingWorkspace({
                                   {cell.tested ? (
                                     <div className="mt-1 space-y-0.5 text-[11px]">
                                       <div>
-                                        实得 {formatNum(cell.actual_score)}
+                                        {matrixMode === 'class' ? '有效总分' : '实得'}{' '}
+                                        {formatNum(cell.actual_score)}
                                         {(cell.effective_max_points ?? cell.max_points) != null
                                           ? ` / ${formatNum(cell.effective_max_points ?? cell.max_points)}`
                                           : ' / 满分未知'}
                                       </div>
-                                      {cell.partial_unrecorded ||
-                                      (cell.paper_max_points != null &&
-                                        cell.effective_max_points != null &&
-                                        cell.paper_max_points !== cell.effective_max_points) ? (
+                                      {matrixMode === 'class' && cell.paper_max_points != null ? (
+                                        <div
+                                          className={`text-[10px] ${
+                                            cell.partial_unrecorded
+                                              ? 'font-medium text-amber-800'
+                                              : 'opacity-80'
+                                          }`}
+                                        >
+                                          卷面满分 {formatNum(cell.paper_max_points)}
+                                          {cell.partial_unrecorded
+                                            ? ` · 含 ${String(cell.unrecorded_item_count ?? 0)} 题未录`
+                                            : ''}
+                                        </div>
+                                      ) : cell.partial_unrecorded ||
+                                        (cell.paper_max_points != null &&
+                                          cell.effective_max_points != null &&
+                                          cell.paper_max_points !== cell.effective_max_points) ? (
                                         <div className="text-[10px] font-medium text-amber-800">
                                           卷面满分 {formatNum(cell.paper_max_points ?? null)} · 含{' '}
                                           {String(cell.unrecorded_item_count ?? 0)} 题未录
@@ -829,7 +843,7 @@ export function KpTrackingWorkspace({
                               {(evidence.current.comparison.prev_cognitive_actions ?? []).join('/') || '未标'}
                             </div>
                             <div>
-                              实得/有效满分：
+                              {evidence.mode === 'class' ? '有效总得分/有效总满分：' : '实得/有效满分：'}
                               {formatNum(evidence.current.comparison.prev_actual_score ?? null)} /{' '}
                               {formatNum(
                                 evidence.current.comparison.prev_effective_max_points ??
@@ -838,15 +852,29 @@ export function KpTrackingWorkspace({
                               )}
                               （得分率 {formatRate(evidence.current.comparison.prev_score_rate)}，有效{' '}
                               {String(evidence.current.comparison.prev_valid_count ?? 0)} 人
-                              {evidence.current.comparison.prev_partial_unrecorded ||
-                              (evidence.current.comparison.prev_paper_max_points != null &&
-                                evidence.current.comparison.prev_effective_max_points != null &&
-                                evidence.current.comparison.prev_paper_max_points !==
-                                  evidence.current.comparison.prev_effective_max_points)
+                              {evidence.mode !== 'class' &&
+                              (evidence.current.comparison.prev_partial_unrecorded ||
+                                (evidence.current.comparison.prev_paper_max_points != null &&
+                                  evidence.current.comparison.prev_effective_max_points != null &&
+                                  evidence.current.comparison.prev_paper_max_points !==
+                                    evidence.current.comparison.prev_effective_max_points))
                                 ? `，卷面满分 ${formatNum(evidence.current.comparison.prev_paper_max_points ?? null)}，含 ${String(evidence.current.comparison.prev_unrecorded_item_count ?? 0)} 题未录`
                                 : ''}
                               ）
                             </div>
+                            {evidence.mode === 'class' ? (
+                              <div className="text-[11px] text-slate-500">
+                                {evidence.current.comparison.prev_paper_max_points != null
+                                  ? `卷面满分：${formatNum(evidence.current.comparison.prev_paper_max_points)}`
+                                  : '卷面满分：未知'}
+                                {evidence.current.comparison.prev_partial_unrecorded
+                                  ? ` · 含 ${String(evidence.current.comparison.prev_unrecorded_item_count ?? 0)} 题未录`
+                                  : ''}
+                                {evidence.current.comparison.prev_item_avg_score_sum != null
+                                  ? ` · 各题均分之和：${formatNum(evidence.current.comparison.prev_item_avg_score_sum)}`
+                                  : ''}
+                              </div>
+                            ) : null}
                           </div>
                         </div>
                         <div className="rounded border border-sky-100 bg-sky-50/40 p-2">
@@ -864,21 +892,36 @@ export function KpTrackingWorkspace({
                               难度证据：{evidence.current.difficulty_evidences.join('；') || '未标'}
                             </div>
                             <div>
-                              实得/有效满分：{formatNum(evidence.current.actual_score)} /{' '}
+                              {evidence.mode === 'class' ? '有效总得分/有效总满分：' : '实得/有效满分：'}
+                              {formatNum(evidence.current.actual_score)} /{' '}
                               {formatNum(
                                 evidence.current.effective_max_points ?? evidence.current.max_points,
                               )}
                               （得分率 {formatRate(evidence.current.score_rate)}，有效{' '}
                               {String(evidence.current.valid_count)} 人
-                              {evidence.current.partial_unrecorded ||
-                              (evidence.current.paper_max_points != null &&
-                                evidence.current.effective_max_points != null &&
-                                evidence.current.paper_max_points !==
-                                  evidence.current.effective_max_points)
+                              {evidence.mode !== 'class' &&
+                              (evidence.current.partial_unrecorded ||
+                                (evidence.current.paper_max_points != null &&
+                                  evidence.current.effective_max_points != null &&
+                                  evidence.current.paper_max_points !==
+                                    evidence.current.effective_max_points))
                                 ? `，卷面满分 ${formatNum(evidence.current.paper_max_points ?? null)}，含 ${String(evidence.current.unrecorded_item_count ?? 0)} 题未录`
                                 : ''}
                               ）
                             </div>
+                            {evidence.mode === 'class' ? (
+                              <div className="text-[11px] text-slate-500">
+                                {evidence.current.paper_max_points != null
+                                  ? `卷面满分：${formatNum(evidence.current.paper_max_points)}`
+                                  : '卷面满分：未知'}
+                                {evidence.current.partial_unrecorded
+                                  ? ` · 含 ${String(evidence.current.unrecorded_item_count ?? 0)} 题未录`
+                                  : ''}
+                                {evidence.current.item_avg_score_sum != null
+                                  ? ` · 各题均分之和：${formatNum(evidence.current.item_avg_score_sum)}`
+                                  : ''}
+                              </div>
+                            ) : null}
                           </div>
                         </div>
                       </div>

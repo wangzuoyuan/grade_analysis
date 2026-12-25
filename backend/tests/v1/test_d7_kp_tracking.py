@@ -508,8 +508,11 @@ def test_secondary_kps_no_double_count_and_catalog_governance(client):
     pv1_ener = next(c for c in rows_by_id[k_energy["id"]]["cells"] if c["paper_version_id"] == pv1)
 
     assert pv1_mech["status"] == "scored"
-    assert pv1_mech["max_points"] == 8.0
-    assert pv1_mech["actual_score"] == 4.0  # (6+4+2)/3 = 4.0
+    assert pv1_mech["paper_max_points"] == 8.0
+    assert pv1_mech["effective_max_points"] == 24.0  # 3 人 × 8 分
+    assert pv1_mech["max_points"] == 24.0
+    assert pv1_mech["actual_score"] == 12.0  # 6+4+2 = 12.0 (加权总得分)
+    assert pv1_mech["item_avg_score_sum"] == 4.0  # (6+4+2)/3 = 4.0 (各题均分之和)
     # 两个辅助知识点绝不计分！
     assert pv1_elec["tested"] is False
     assert pv1_elec["status"] == "not_tested"
@@ -669,7 +672,8 @@ def test_states_different_requirements_max_revision_drilldown_and_e3_handoff(cli
     # 班级矩阵：Exam 2 满分未知（不算得分率），Exam 3 修订前满分为 8
     cls_cells = client.get(f"{API}/matrix/class{ay_q}&kp_id={kp['id']}").json()["rows"][0]["cells"]
     assert cls_cells[1]["status"] == "unknown_max"
-    assert cls_cells[1]["actual_score"] == 6.0  # (5+7)/2
+    assert cls_cells[1]["actual_score"] == 12.0  # 5+7 = 12.0 (有效总得分)
+    assert cls_cells[1]["item_avg_score_sum"] == 6.0  # (5+7)/2 = 6.0 (各题均分之和)
     assert cls_cells[1]["score_rate"] is None
     # Exam 2 与 Exam 1 题型/动作不同 → different_requirement（不强算涨跌）
     assert cls_cells[1]["comparison"]["status"] == "different_requirement"
@@ -691,7 +695,11 @@ def test_states_different_requirements_max_revision_drilldown_and_e3_handoff(cli
     )
     assert ev_res.status_code == 200
     ev_data = ev_res.json()
-    assert ev_data["current"]["max_points"] == 10.0
+    assert ev_data["current"]["paper_max_points"] == 10.0
+    assert ev_data["current"]["effective_max_points"] == 20.0  # 2 人 × 10 分
+    assert ev_data["current"]["max_points"] == 20.0
+    assert ev_data["current"]["actual_score"] == 10.0  # 6+4 = 10.0
+    assert ev_data["current"]["item_avg_score_sum"] == 5.0
     assert abs(ev_data["current"]["score_rate"] - 0.5) < 1e-4
     assert ev_data["current"]["items"][0]["question_no"] == "15"
     assert ev_data["previous_comparable"]["paper_version_id"] == pv2
@@ -834,11 +842,14 @@ def test_merged_events_subject_param_and_bonus_mode(client):
     assert len(matrix["exams"]) == 3
     rows_by_id = {r["kp_id"]: r for r in matrix["rows"]}
 
-    # 混合 regular(10) + bonus(5)：仅按常规分 10 核算得分率 (8+6)/20 = 0.7，绝不把 bonus 计入分母
+    # 混合 regular(10) + bonus(5)：仅按常规分 10 核算加权得分率 (8+6)/20 = 0.7，绝不把 bonus 计入分母
     mix_cell = next(c for c in rows_by_id[kp_mix["id"]]["cells"] if c["paper_version_id"] == pv1)
     assert mix_cell["status"] == "scored"
-    assert mix_cell["max_points"] == 10.0
-    assert abs(mix_cell["actual_score"] - 7.0) < 1e-4
+    assert mix_cell["paper_max_points"] == 10.0
+    assert mix_cell["effective_max_points"] == 20.0  # 2 人 × 10 分
+    assert mix_cell["max_points"] == 20.0
+    assert abs(mix_cell["actual_score"] - 14.0) < 1e-4  # 8+6 = 14.0
+    assert abs(mix_cell["item_avg_score_sum"] - 7.0) < 1e-4  # (8+6)/2 = 7.0
     assert abs(mix_cell["score_rate"] - 0.7) < 1e-4
 
     # 仅含 bonus 题：不算常规满分分母与得分率
@@ -846,7 +857,8 @@ def test_merged_events_subject_param_and_bonus_mode(client):
     assert bonus_cell["status"] == "unknown_max"
     assert bonus_cell["max_points"] is None
     assert bonus_cell["score_rate"] is None
-    assert abs(bonus_cell["actual_score"] - 2.5) < 1e-4
+    assert abs(bonus_cell["actual_score"] - 5.0) < 1e-4  # 3+2 = 5.0
+    assert abs(bonus_cell["item_avg_score_sum"] - 2.5) < 1e-4  # (3+2)/2 = 2.5
     assert "加分题" in (bonus_cell["status_detail"] or "")
 
     # 个人矩阵同样遵守 bonus 排除规则
@@ -1200,7 +1212,10 @@ def test_pr49_review_partial_unrecorded_overmax_absence_bonus_merge_and_legacy(c
     cls_part = client.get(f"{API}/matrix/class{ay_q}&kp_id={kp_part['id']}").json()["rows"][0]["cells"][0]
     assert cls_part["status"] == "scored"
     assert cls_part["paper_max_points"] == 20.0
-    assert cls_part["effective_max_points"] == 20.0  # q1 有 3 人有效，q2 有 s_sf_null 1 人有效
+    assert cls_part["effective_max_points"] == 40.0  # q1 有 3 人有效(30)，q2 有 s_sf_null 1 人有效(10)
+    assert cls_part["max_points"] == 40.0
+    assert cls_part["actual_score"] == 35.0  # q1: 10+8+8=26, q2: 9 -> 35
+    assert abs(cls_part["actual_score"] / cls_part["effective_max_points"] - cls_part["score_rate"]) < 1e-4
     assert cls_part["partial_unrecorded"] is True
     assert cls_part["unrecorded_item_count"] == 1
     assert cls_part["unrecorded_count"] == 2  # s_partial & s_overmax 在 q2 未录（绝不被 valid 掩盖）
@@ -1253,4 +1268,109 @@ def test_pr49_review_partial_unrecorded_overmax_absence_bonus_merge_and_legacy(c
     assert exam_cols[0]["exam_date"] == "2026-10-12"
     assert exam_cols[1]["col_key"] == "legacy:月考|2026-11-12"
     assert exam_cols[1]["exam_date"] == "2026-11-12"
+
+
+def test_pr49_rereview_class_matrix_weighted_score_consistency(client):
+    """PR #49 复审 P2 回归：两道 10 分题，三人分别 (10, 空)、(9, 3)、(6, 1)。
+    - 加权有效总得分 = 29，有效总满分 = 50，得分率 = 0.58（29/50 严格相等）；
+    - 卷面满分单列 = 20；各题均分之和单列 = 10.3333（25/3 + 4/2）；
+    - 后续场次的 comparison.prev_* 同样同步全部字段。
+    """
+    db = SessionLocal()
+    try:
+        ws = _seed_workspace_three_exams(db, "rereview_w")
+        s1, s2, s3 = ws["students"]
+        (ev1, n1, d1), (ev2, n2, d2), _ = ws["events"]
+
+        pv1, items1 = _seed_paper_with_scores(
+            db,
+            ay_id=ws["ay_id"],
+            tc_id=ws["tc_id"],
+            ev_id=ev1,
+            exam_name=n1,
+            exam_date=d1,
+            items_spec=[
+                {"item_id": "q1", "question_no": "1", "question_type": "计算题", "max_points": 10.0},
+                {"item_id": "q2", "question_no": "2", "question_type": "计算题", "max_points": 10.0},
+            ],
+            student_scores={
+                s1: {"q1": ("scored", 10.0, None), "q2": ("blank", None, None)},
+                s2: {"q1": ("scored", 9.0, None), "q2": ("scored", 3.0, None)},
+                s3: {"q1": ("scored", 6.0, None), "q2": ("scored", 1.0, None)},
+            },
+        )
+        pv2, items2 = _seed_paper_with_scores(
+            db,
+            ay_id=ws["ay_id"],
+            tc_id=ws["tc_id"],
+            ev_id=ev2,
+            exam_name=n2,
+            exam_date=d2,
+            items_spec=[
+                {"item_id": "q3", "question_no": "3", "question_type": "计算题", "max_points": 10.0},
+            ],
+            student_scores={
+                s1: {"q3": ("scored", 8.0, None)},
+                s2: {"q3": ("scored", 7.0, None)},
+                s3: {"q3": ("scored", 6.0, None)},
+            },
+        )
+    finally:
+        db.close()
+
+    ay_q = f"?academic_year_id={ws['ay_id']}&subject=物理"
+    kp = client.post(f"{API}/catalog{ay_q}", json={"canonical_name": "加权口径回归"}).json()
+    assert client.post(
+        f"{API}/papers/{pv1}/links/confirm{ay_q}",
+        json={
+            "entries": [
+                {"scoring_item_id": items1["q1"], "primary_kp_id": kp["id"]},
+                {"scoring_item_id": items1["q2"], "primary_kp_id": kp["id"]},
+            ]
+        },
+    ).status_code == 200
+    assert client.post(
+        f"{API}/papers/{pv2}/links/confirm{ay_q}",
+        json={"entries": [{"scoring_item_id": items2["q3"], "primary_kp_id": kp["id"]}]},
+    ).status_code == 200
+
+    res = client.get(f"{API}/matrix/class{ay_q}&kp_id={kp['id']}").json()
+    c1, c2 = res["rows"][0]["cells"][:2]
+
+    # 当前场次（各题有效人数不等：q1=3人，q2=2人）
+    assert c1["status"] == "scored"
+    assert c1["valid_count"] == 3
+    assert c1["actual_score"] == 29.0
+    assert c1["effective_max_points"] == 50.0
+    assert c1["max_points"] == 50.0
+    assert c1["paper_max_points"] == 20.0
+    assert c1["score_rate"] == 0.58
+    assert abs(c1["actual_score"] / c1["effective_max_points"] - c1["score_rate"]) < 1e-4
+    assert c1["item_avg_score_sum"] == round(25 / 3 + 4 / 2, 4)  # 10.3333
+    assert c1["partial_unrecorded"] is True
+    assert c1["unrecorded_item_count"] == 1
+    assert c1["unrecorded_count"] == 1
+
+    # 后续场次的 comparison.prev_* 同样同步并满足严格数值一致性
+    comp = c2["comparison"]
+    assert comp["prev_actual_score"] == 29.0
+    assert comp["prev_effective_max_points"] == 50.0
+    assert comp["prev_max_points"] == 50.0
+    assert comp["prev_paper_max_points"] == 20.0
+    assert comp["prev_item_avg_score_sum"] == round(25 / 3 + 4 / 2, 4)
+    assert comp["prev_score_rate"] == 0.58
+    assert abs(comp["prev_actual_score"] / comp["prev_effective_max_points"] - comp["prev_score_rate"]) < 1e-4
+    assert comp["prev_partial_unrecorded"] is True
+    assert comp["prev_unrecorded_item_count"] == 1
+
+    # 证据面板接口同样返回完全一致的 current 与 previous_comparable
+    ev = client.get(f"{API}/evidence{ay_q}&kp_id={kp['id']}&paper_version_id={pv2}").json()
+    assert ev["current"]["actual_score"] == 21.0
+    assert ev["current"]["effective_max_points"] == 30.0
+    assert ev["current"]["paper_max_points"] == 10.0
+    assert ev["current"]["score_rate"] == 0.7
+    assert ev["previous_comparable"]["actual_score"] == 29.0
+    assert ev["previous_comparable"]["effective_max_points"] == 50.0
+    assert ev["previous_comparable"]["item_avg_score_sum"] == round(25 / 3 + 4 / 2, 4)
+
 

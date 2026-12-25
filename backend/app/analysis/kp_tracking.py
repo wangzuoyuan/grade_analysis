@@ -1744,6 +1744,7 @@ def _compute_cell(
         "cognitive_actions": [],
         "difficulty_evidences": [],
         "actual_score": None,
+        "item_avg_score_sum": None,
         "max_points": None,
         "paper_max_points": None,
         "effective_max_points": None,
@@ -1956,7 +1957,7 @@ def _compute_cell(
 
     paper_max_points = _round4(total_item_max) if (not bonus_only and all_max_known) else None
     effective_max_points = (
-        _round4(effective_max_sum)
+        _round4(total_valid_max_sum)
         if (not bonus_only and len(active_valid_set) > 0 and effective_max_complete)
         else None
     )
@@ -1975,12 +1976,13 @@ def _compute_cell(
     def _partial_detail() -> Optional[str]:
         if not base["partial_unrecorded"]:
             return None
+        max_label = "有效满分" if target_identity_id is not None else "有效总满分"
         if effective_max_points is not None and paper_max_points is not None:
             return (
-                f"含 {unrec_item_count} 题未录/待核分"
-                f"（已按有效满分 {effective_max_points:g} 核算，卷面满分 {paper_max_points:g}）"
+                f"含 {unrec_item_count} 题存在未录/待核分"
+                f"（已按{max_label} {effective_max_points:g} 核算，卷面满分 {paper_max_points:g}）"
             )
-        return f"含 {unrec_item_count} 题未录/待核分，已按有实得分题项核算"
+        return f"含 {unrec_item_count} 题存在未录/待核分，已按有实得分题项核算"
 
     if target_identity_id is not None:
         # 个人口径
@@ -2031,7 +2033,8 @@ def _compute_cell(
                 base["status_detail"] = _partial_detail()
         return base
 
-    # 班级口径：实得均分 = 各有效题项实得均分之和（同有效分母按满分加权得分率，加分题不计入常规分母）
+    # 班级口径：实得分与有效总满分严格按所有有效作答加权聚合（与 score_rate 1:1 对齐）；
+    # 各题均分之和单独放在 item_avg_score_sum，卷面满分单独放在 paper_max_points，绝不混用。
     if base["valid_count"] == 0:
         if base["absent_count"] > 0 and base["unrecorded_count"] == 0:
             base["status"] = STATUS_ABSENT
@@ -2054,7 +2057,10 @@ def _compute_cell(
         for d in item_details
         if d["actual_score"] is not None and (bonus_only or d["scoring_mode"] != "bonus")
     )
-    base["actual_score"] = _round4(avg_score_sum)
+    base["item_avg_score_sum"] = _round4(avg_score_sum)
+    base["actual_score"] = _round4(
+        total_valid_score_sum if bonus_only else regular_valid_score_sum
+    )
 
     if bonus_only:
         base["status"] = STATUS_UNKNOWN_MAX
@@ -2064,7 +2070,7 @@ def _compute_cell(
     if not effective_max_complete:
         base["status"] = STATUS_UNKNOWN_MAX
         base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
-        base["status_detail"] = "存在未确认或未知满分的计分项，仅展示班均实得分与有效人数，不计算得分率"
+        base["status_detail"] = "存在未确认或未知满分的计分项，仅展示有效总得分与有效人数，不计算得分率"
         return base
 
     rate = (
@@ -2152,6 +2158,7 @@ def _attach_comparisons(cells: list[dict[str, Any]], all_columns: list[dict[str,
                 "prev_cognitive_actions": prev_tested["cognitive_actions"],
                 "prev_difficulty_evidences": prev_tested["difficulty_evidences"],
                 "prev_actual_score": prev_tested["actual_score"],
+                "prev_item_avg_score_sum": prev_tested["item_avg_score_sum"],
                 "prev_max_points": prev_tested["max_points"],
                 "prev_paper_max_points": prev_tested["paper_max_points"],
                 "prev_effective_max_points": prev_tested["effective_max_points"],

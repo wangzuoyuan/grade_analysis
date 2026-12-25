@@ -120,6 +120,7 @@ export interface KpCellComparison {
   prev_cognitive_actions: string[]
   prev_difficulty_evidences?: string[]
   prev_actual_score?: number | null
+  prev_item_avg_score_sum?: number | null
   prev_max_points?: number | null
   prev_paper_max_points?: number | null
   prev_effective_max_points?: number | null
@@ -147,6 +148,7 @@ export interface KpMatrixCell {
   cognitive_actions: string[]
   difficulty_evidences: string[]
   actual_score: number | null
+  item_avg_score_sum?: number | null
   max_points: number | null
   paper_max_points?: number | null
   effective_max_points?: number | null

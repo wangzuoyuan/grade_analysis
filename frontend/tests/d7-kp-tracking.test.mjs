@@ -68,6 +68,10 @@ test('PR #49 review: effective/paper max notice and draft retention on single-ro
   assert.ok(API_SRC.includes('effective_max_points'), 'API types missing effective_max_points')
   assert.ok(API_SRC.includes('partial_unrecorded'), 'API types missing partial_unrecorded')
   assert.ok(WORKSPACE_SRC.includes('有效满分'), 'evidence panel missing 有效满分 label')
+  assert.ok(WORKSPACE_SRC.includes('有效总得分/有效总满分'), 'evidence panel missing 有效总得分/有效总满分 label')
+  assert.ok(WORKSPACE_SRC.includes('各题均分之和'), 'evidence panel missing 各题均分之和 label')
+  assert.ok(API_SRC.includes('item_avg_score_sum'), 'API types missing item_avg_score_sum')
+  assert.ok(API_SRC.includes('prev_item_avg_score_sum'), 'API types missing prev_item_avg_score_sum')
   assert.ok(WORKSPACE_SRC.includes('卷面满分'), 'matrix/evidence missing 卷面满分 notice')
   assert.ok(WORKSPACE_SRC.includes('题未录'), 'matrix/evidence missing 题未录 notice')
 
