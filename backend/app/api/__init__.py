@@ -98,6 +98,7 @@ def create_api_router() -> APIRouter:
     from app.diagnosis import goals_router  # B4 目标线（#11，仅追加本行 include）
     from app.diagnosis import feedback_router  # B6 预警有效性反馈（#13，仅追加本行 include）
     from app.api import item_analysis  # D2 小题分动态导入与按卷存储（#18）
+    from app.api import item_confirmation  # D3 题目核对确认/修订（#19）
 
     router = APIRouter(prefix="/api/v1")
     router.include_router(shared.router)
@@ -124,4 +125,5 @@ def create_api_router() -> APIRouter:
     router.include_router(goals_router.router)
     router.include_router(feedback_router.router)
     router.include_router(item_analysis.router)
+    router.include_router(item_confirmation.router)
     return router

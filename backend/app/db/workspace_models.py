@@ -1224,7 +1224,16 @@ class WsAiPurposeBinding(Base):
 # ─────────────────────────────────────────────────────────────
 
 class WsPaperVersion(Base):
-    """试卷版本：按考试根事件、学科与卷别（如 main/A/B）版本化存储。"""
+    """试卷版本：按考试根事件、学科与卷别（如 main/A/B）版本化存储。
+
+    D3（#19）确认与修订：
+    - revision_counter 单调整卷修订计数（确认/修订/撤销各 +1），核对页提交
+      base_revision 必须等于当前值，防错版本与并发写互相覆盖。
+    - stats_stale 在已确认分值被修订后置 1，通知统计（#22/D6）刷新既有结果；
+      统计刷新后由消费方清 0。
+    - paper_max_source/evidence 记录全卷总分的依据（official/rubric/paper/
+      shared_rule/teacher），绝不从最高分或合计倒推。
+    """
     __tablename__ = "ws_paper_version"
     id = Column(Integer, primary_key=True)
     academic_year_id = Column(Integer, ForeignKey("academic_year.id"), nullable=False)
@@ -1236,9 +1245,13 @@ class WsPaperVersion(Base):
     version_no = Column(Integer, nullable=False, default=1, server_default="1")
     status = Column(String(16), nullable=False, default="draft", server_default="draft")
     paper_max = Column(Float, nullable=True)
+    paper_max_source = Column(String(32), nullable=True)
+    paper_max_evidence = Column(Text, nullable=True)
     answer_layout = Column(String(32), nullable=True)
     source_label = Column(String(128), nullable=True)
     confirmed_at = Column(DateTime, nullable=True)
+    revision_counter = Column(Integer, nullable=False, default=1, server_default="1")
+    stats_stale = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -1285,7 +1298,15 @@ class WsPaperSourceColumn(Base):
 
 
 class WsPaperScoringItem(Base):
-    """计分项：与原列对应，绝不从最高分猜满分（max_points 默认 NULL）。"""
+    """计分项：与原列对应，绝不从最高分猜满分（max_points 默认 NULL）。
+
+    D3（#19）确认与修订：
+    - 确认动作把 review_status 置 confirmed 并 confirm_seq +1；再确认即修订，
+      旧值保存在 ws_paper_revision_log（来源与版本可追溯）。
+    - reference_answer 可空：无参考答案也能确认分值与考点。
+    - conflict_json 存未裁定冲突（如实得分超满分：候选满分 vs 观察最高分），
+      教师裁定（调整满分或修正分数）后随下次确认清除。
+    """
     __tablename__ = "ws_paper_scoring_item"
     id = Column(Integer, primary_key=True)
     paper_version_id = Column(
@@ -1307,10 +1328,21 @@ class WsPaperScoringItem(Base):
     max_points_source = Column(
         String(32), nullable=False, default="unknown", server_default="unknown"
     )
+    question_type = Column(String(32), nullable=True)
+    # regular 必做 / optional 选做 / bonus 加分 / excluded 不计分（契约 §4 枚举；
+    # 全卷合计只取 regular，导入的 is_optional 与此联动）
+    scoring_mode = Column(String(16), nullable=False, default="regular", server_default="regular")
+    reference_answer = Column(Text, nullable=True)
+    answer_evidence = Column(Text, nullable=True)
+    answer_source = Column(String(32), nullable=True)
     paper_path = Column(String(128), nullable=True)
     primary_kp = Column(String(128), nullable=True)
     secondary_kps = Column(JSON, nullable=True)
     review_status = Column(String(16), nullable=False, default="draft", server_default="draft")
+    confirm_seq = Column(Integer, nullable=False, default=0, server_default="0")
+    confirmed_by = Column(Integer, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    conflict_json = Column(JSON, nullable=True)
     sort_order = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -1327,7 +1359,12 @@ class WsPaperScoringItem(Base):
 
 
 class WsPaperItemGroup(Base):
-    """题组 / 跨题汇总关系（如组 8 或混合组 9、16、17），用于核对且防重计。"""
+    """题组 / 跨题汇总关系（如组 8 或混合组 9、16、17），用于核对且防重计。
+
+    D3（#19）：组满分可只知整组总分（如整题 8 分、两问无明细），确认时记录
+    来源与证据；与子项满分核对——齐全必须相等、部分已知必须小于（绝不倒推
+    缺失满分）。
+    """
     __tablename__ = "ws_paper_item_group"
     id = Column(Integer, primary_key=True)
     paper_version_id = Column(
@@ -1337,9 +1374,14 @@ class WsPaperItemGroup(Base):
     group_label = Column(String(128), nullable=False)
     parent_header = Column(Text, nullable=True)
     max_points = Column(Float, nullable=True)
+    max_points_source = Column(String(32), nullable=True)
+    max_points_evidence = Column(Text, nullable=True)
     member_item_ids = Column(JSON, nullable=False)
     source_col_index = Column(Integer, nullable=True)
     is_mixed = Column(Integer, nullable=False, default=0, server_default="0")
+    confirm_seq = Column(Integer, nullable=False, default=0, server_default="0")
+    confirmed_by = Column(Integer, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (

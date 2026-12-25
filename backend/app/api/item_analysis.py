@@ -781,6 +781,8 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
                     group_label=it.get("group_label"),
                     has_answer_col=1 if it.get("has_answer_col") else 0,
                     is_optional=1 if it.get("is_optional") else 0,
+                    # D3 (#19) 特殊计分：选做列 scoring_mode 与 is_optional 联动
+                    scoring_mode="optional" if it.get("is_optional") else "regular",
                     max_points=None,  # Never guess max_points from observed max!
                     max_points_source="unknown",
                     review_status="draft",
@@ -914,8 +916,11 @@ def get_item_analysis_overview(
     academic_year_id: Optional[int] = Query(None),
     teaching_class_id: Optional[int] = Query(None),
     paper_version_id: Optional[int] = Query(None),
+    confirmed_only: bool = Query(False),
     db: Session = Depends(get_db),
 ):
+    """小题概览。``confirmed_only=true`` 为正式统计口径（#19/D3）：只输出
+    review_status=confirmed 的计分项——未确认项不能进入正式统计。"""
     ctx = _teaching_ctx(db, academic_year_id, teaching_class_id)
     event_id, exam_name, exam_date = _resolve_exam_selector(db, ctx, exam_key)
 
@@ -1037,6 +1042,8 @@ def get_item_analysis_overview(
 
     item_summaries = []
     for it in scoring_items:
+        if confirmed_only and it.review_status != "confirmed":
+            continue
         sc_rows = scores_by_item.get(it.id, [])
         valid_nums = [r.score for r in sc_rows if r.score is not None and r.score_status in ("scored", "zero")]
         zero_cnt = sum(1 for r in sc_rows if r.score_status == "zero")
@@ -1061,6 +1068,13 @@ def get_item_analysis_overview(
                 "is_optional": bool(it.is_optional),
                 "max_points": it.max_points,
                 "max_points_source": it.max_points_source,
+                "review_status": it.review_status,
+                "scoring_mode": getattr(it, "scoring_mode", None) or "regular",
+                "question_type": getattr(it, "question_type", None),
+                "reference_answer": getattr(it, "reference_answer", None),
+                "primary_kp": getattr(it, "primary_kp", None),
+                "secondary_kps": getattr(it, "secondary_kps", None) or [],
+                "confirm_seq": getattr(it, "confirm_seq", None) or 0,
                 "valid_count": len(valid_nums),
                 "zero_count": zero_cnt,
                 "absent_count": absent_cnt,

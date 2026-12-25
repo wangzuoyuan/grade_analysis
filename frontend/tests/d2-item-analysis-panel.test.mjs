@@ -216,7 +216,7 @@ function mountPanel(apiMocks, initialProps) {
   const customRequire = (id) => {
     if (id === 'react') return React
     if (id === 'lucide-react') {
-      return { AlertCircle: icon(), ArrowLeft: icon(), CheckCircle2: icon(), FileSpreadsheet: icon(), RotateCcw: icon(), Upload: icon() }
+      return { AlertCircle: icon(), ArrowLeft: icon(), CheckCircle2: icon(), ClipboardList: icon(), FileSpreadsheet: icon(), RotateCcw: icon(), Upload: icon() }
     }
     if (id === '@/lib/item-analysis-api') return apiMocks
     if (id === '@/components/link/error-text') {
@@ -242,6 +242,9 @@ function mountPanel(apiMocks, initialProps) {
         TableHeader: passthrough('thead'),
         TableRow: passthrough('tr'),
       }
+    }
+    if (id === '@/components/scores/PaperItemReviewPanel') {
+      return { PaperItemReviewPanel: passthrough('div') }
     }
     throw new Error(`Unexpected require in test harness: ${id}`)
   }
