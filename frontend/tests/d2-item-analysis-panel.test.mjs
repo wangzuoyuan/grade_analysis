@@ -246,6 +246,9 @@ function mountPanel(apiMocks, initialProps) {
     if (id === '@/components/scores/PaperItemReviewPanel') {
       return { PaperItemReviewPanel: passthrough('div') }
     }
+    if (id === '@/components/scores/ItemStatsWorkspace') {
+      return { ItemStatsWorkspace: passthrough('div') }
+    }
     throw new Error(`Unexpected require in test harness: ${id}`)
   }
 

@@ -101,6 +101,7 @@ def create_api_router() -> APIRouter:
     from app.api import item_confirmation  # D3 题目核对确认/修订（#19）
     from app.api import paper_channel  # D4 外部 AI 通道（#20，仅追加本行 include）
     from app.api import paper_inapp  # D5 系统内解析（#21，仅追加本行 include）
+    from app.api import item_stats  # D6 本地小题得分率统计、讲评表与矩阵（#22，仅追加本行 include）
 
     router = APIRouter(prefix="/api/v1")
     router.include_router(shared.router)
@@ -130,4 +131,5 @@ def create_api_router() -> APIRouter:
     router.include_router(item_confirmation.router)
     router.include_router(paper_channel.router)
     router.include_router(paper_inapp.router)
+    router.include_router(item_stats.router)
     return router
