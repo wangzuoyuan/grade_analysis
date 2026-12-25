@@ -9,7 +9,7 @@
  * - 对无 identity_id 的暂缓行（held）提供客观核对提示，不静默报错。
  */
 
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, ArrowUpRight, Loader2 } from 'lucide-react'
 
 import { apiErrorMessage } from '@/components/link/error-text'
@@ -103,11 +103,14 @@ export function StudentItemDetailDrawer({
   const [hwStatusLoading, setHwStatusLoading] = useState(false)
   const [hwStatusError, setHwStatusError] = useState<string | null>(null)
   const [hwStatusData, setHwStatusData] = useState<StudentHomeworkStatusResponse | null>(null)
+  const hwStatusReqIdRef = useRef(0)
 
   useEffect(() => {
     if (!open) return
     setCategoryFilter(defaultCategory)
+    hwStatusReqIdRef.current += 1
     setHwStatusOpen(false)
+    setHwStatusLoading(false)
     setHwStatusData(null)
     setHwStatusError(null)
     if (paperVersionId == null || identityId == null) {
@@ -140,6 +143,7 @@ export function StudentItemDetailDrawer({
       })
     return () => {
       active = false
+      hwStatusReqIdRef.current += 1
     }
   }, [open, paperVersionId, identityId, academicYearId, subject, teachingClassId, defaultCategory, refreshKey])
 
@@ -156,6 +160,7 @@ export function StudentItemDetailDrawer({
     }
     setHwStatusOpen(true)
     if (paperVersionId == null || identityId == null || hwStatusData) return
+    const reqId = ++hwStatusReqIdRef.current
     setHwStatusLoading(true)
     setHwStatusError(null)
     try {
@@ -166,11 +171,15 @@ export function StudentItemDetailDrawer({
         subject,
         teachingClassId,
       })
+      if (hwStatusReqIdRef.current !== reqId) return
       setHwStatusData(res)
     } catch (err) {
+      if (hwStatusReqIdRef.current !== reqId) return
       setHwStatusError(apiErrorMessage(err))
     } finally {
-      setHwStatusLoading(false)
+      if (hwStatusReqIdRef.current === reqId) {
+        setHwStatusLoading(false)
+      }
     }
   }
 

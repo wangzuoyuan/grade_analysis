@@ -187,6 +187,13 @@ export interface AiPreviewResponse {
   candidate_kp_count: number
   catalog_scope: string
   deid_warnings: string[]
+  blocked?: boolean
+  blocked_batches?: Array<{
+    assignment_id: number
+    field: string
+    categories: string[]
+    message: string
+  }>
   privacy_guarantee: string[]
 }
 
@@ -368,6 +375,9 @@ export function previewAiHomeworkLinks(params: {
   academicYearId?: number | null
   teachingClassId?: number | null
   subject?: string | null
+  windowMode?: WindowMode
+  startDate?: string
+  endDate?: string
 }): Promise<AiPreviewResponse> {
   const q = buildQuery({
     academic_year_id: params.academicYearId,
@@ -381,6 +391,9 @@ export function previewAiHomeworkLinks(params: {
       assignment_ids: params.assignmentIds,
       materials_by_assignment: params.materialsByAssignment,
       use_subject_catalog_fallback: true,
+      window_mode: params.windowMode ?? null,
+      start_date: params.startDate ?? null,
+      end_date: params.endDate ?? null,
     }),
   })
 }
@@ -392,6 +405,9 @@ export function runAiHomeworkLinkSuggest(params: {
   academicYearId?: number | null
   teachingClassId?: number | null
   subject?: string | null
+  windowMode?: WindowMode
+  startDate?: string
+  endDate?: string
 }): Promise<AiSuggestResponse> {
   const q = buildQuery({
     academic_year_id: params.academicYearId,
@@ -405,6 +421,9 @@ export function runAiHomeworkLinkSuggest(params: {
       assignment_ids: params.assignmentIds,
       materials_by_assignment: params.materialsByAssignment,
       use_subject_catalog_fallback: true,
+      window_mode: params.windowMode ?? null,
+      start_date: params.startDate ?? null,
+      end_date: params.endDate ?? null,
     }),
   })
 }

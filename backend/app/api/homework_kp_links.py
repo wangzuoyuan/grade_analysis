@@ -42,6 +42,9 @@ class AiBatchRequest(BaseModel):
     assignment_ids: list[int] = Field(default_factory=list)
     materials_by_assignment: dict[str, str] = Field(default_factory=dict)
     use_subject_catalog_fallback: bool = True
+    window_mode: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
 
 
 class LinkActionRequest(BaseModel):
@@ -195,6 +198,9 @@ def post_ai_preview(
         materials_by_assignment=body.materials_by_assignment,
         teaching_class_id=teaching_class_id,
         use_subject_catalog_fallback=body.use_subject_catalog_fallback,
+        window_mode=body.window_mode,
+        start_date=body.start_date,
+        end_date=body.end_date,
     )
 
 
@@ -225,6 +231,9 @@ def post_ai_suggest(
             materials_by_assignment=body.materials_by_assignment,
             teaching_class_id=teaching_class_id,
             use_subject_catalog_fallback=body.use_subject_catalog_fallback,
+            window_mode=body.window_mode,
+            start_date=body.start_date,
+            end_date=body.end_date,
         )
     except ai.HomeworkLinkAiError as exc:
         return _ai_err_response(exc)

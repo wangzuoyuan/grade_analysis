@@ -28,6 +28,8 @@ from app.api import homework as hw
 from app.core.context import WorkspaceContext, resolve_workspace_context
 from app.core.errors import InvalidScopeParam, ResourceOutOfScope
 from app.db.workspace_models import (
+    AcademicYear,
+    Enrollment,
     HomeworkAssignment,
     ScoreFact,
     TeachingClass,
@@ -35,6 +37,7 @@ from app.db.workspace_models import (
     TeachingExamScope,
     WsHomeworkKpLink,
     WsHomeworkKpLinkLog,
+    WsHomeworkSemester,
     WsKnowledgePoint,
     WsKnowledgePointAlias,
     WsPaperClassImport,
@@ -44,6 +47,7 @@ from app.db.workspace_models import (
     WsPaperVersion,
     WsStudentIdentity,
 )
+from app.homework import correction as corr_svc
 from app.homework import kp_link_ai as ai
 
 VALID_WINDOW_MODES = ("since_last_exam", "semester", "custom")
@@ -142,18 +146,85 @@ def _scoped_hw_context(
     return hw_ctx, applicable
 
 
+def _semester_bounds_for_paper(
+    db: Session,
+    academic_year_id: int,
+    exam_date: Optional[date],
+) -> tuple[date, date]:
+    """按试卷考试日期解析所属学期边界（避免第二学期激活后误把第二学期当成第一学期考前）。"""
+    if exam_date is None:
+        return hw._current_semester_bounds(db, academic_year_id)
+    semesters = (
+        db.query(WsHomeworkSemester)
+        .filter(WsHomeworkSemester.academic_year_id == academic_year_id)
+        .order_by(WsHomeworkSemester.start_date.asc(), WsHomeworkSemester.id.asc())
+        .all()
+    )
+    for sem in semesters:
+        if sem.start_date <= exam_date <= sem.end_date:
+            return sem.start_date, sem.end_date
+    prior = [sem for sem in semesters if sem.start_date <= exam_date]
+    if prior:
+        best = prior[-1]
+        return best.start_date, best.end_date
+    ay = db.get(AcademicYear, academic_year_id)
+    if ay is not None:
+        return ay.start_date, ay.end_date
+    return hw._current_semester_bounds(db, academic_year_id)
+
+
 def _find_prev_exam_date(
     db: Session,
     pv: WsPaperVersion,
     applicable_class_ids: Sequence[int],
 ) -> tuple[Optional[date], Optional[str]]:
-    """查找同科同学年适用班中早于本场考试的最近一场考试日期与名称。"""
+    """查找同科同学年**适用班**中早于本场考试的最近一场考试日期与名称。"""
     if pv.exam_date is None:
         return None, None
     canon_cur_event = events.canonical_id(db, pv.exam_event_id) if pv.exam_event_id else None
+    app_ids = set(applicable_class_ids)
+    app_labels = {
+        tc.label
+        for tc in db.query(TeachingClass)
+        .filter(TeachingClass.id.in_(list(app_ids)))
+        .all()
+        if tc.label
+    } if app_ids else set()
     candidates: list[tuple[date, str]] = []
 
-    # 1. WsPaperVersion
+    # 1. WsPaperVersion（仅限适用班有已确认导入或存在 ScoreFact 的试卷）
+    pv_ids_with_import: set[int] = set()
+    sf_event_ids: set[int] = set()
+    sf_teaching_exam_ids: set[int] = set()
+    if app_ids:
+        pv_ids_with_import = {
+            r[0]
+            for r in db.query(WsPaperClassImport.paper_version_id)
+            .filter(
+                WsPaperClassImport.teaching_class_id.in_(list(app_ids)),
+                WsPaperClassImport.status == "confirmed",
+            )
+            .distinct()
+            .all()
+        }
+        sf_meta_rows = (
+            db.query(ScoreFact.exam_event_id, ScoreFact.teaching_exam_id)
+            .filter(
+                ScoreFact.data_domain == "teaching",
+                ScoreFact.academic_year_id == pv.academic_year_id,
+                ScoreFact.subject == pv.subject,
+                ScoreFact.total_type.is_(None),
+                ScoreFact.class_ref_id.in_(list(app_ids)),
+            )
+            .distinct()
+            .all()
+        )
+        for ev_id, te_id in sf_meta_rows:
+            if ev_id is not None:
+                sf_event_ids.add(events.canonical_id(db, ev_id))
+            if te_id is not None:
+                sf_teaching_exam_ids.add(int(te_id))
+
     for other in (
         db.query(WsPaperVersion)
         .filter(
@@ -166,12 +237,18 @@ def _find_prev_exam_date(
     ):
         if other.id == pv.id:
             continue
-        if canon_cur_event and other.exam_event_id:
-            if events.canonical_id(db, other.exam_event_id) == canon_cur_event:
+        other_canon = events.canonical_id(db, other.exam_event_id) if other.exam_event_id else None
+        if canon_cur_event and other_canon == canon_cur_event:
+            continue
+        if app_ids:
+            in_class = (other.id in pv_ids_with_import) or (
+                other_canon is not None and other_canon in sf_event_ids
+            )
+            if not in_class:
                 continue
         candidates.append((other.exam_date, other.exam_name))
 
-    # 2. TeachingExamScope（支持只有总分无小题的上一场同科考试）
+    # 2. TeachingExamScope（仅限适用班命中的单科考试）
     for scope in (
         db.query(TeachingExamScope)
         .filter(
@@ -182,13 +259,31 @@ def _find_prev_exam_date(
         )
         .all()
     ):
-        if canon_cur_event and scope.exam_event_id:
-            if events.canonical_id(db, scope.exam_event_id) == canon_cur_event:
+        scope_canon = events.canonical_id(db, scope.exam_event_id) if scope.exam_event_id else None
+        if canon_cur_event and scope_canon == canon_cur_event:
+            continue
+        if app_ids:
+            snap = scope.class_snapshot or []
+            snap_hit = any(
+                (isinstance(c, dict) and (
+                    c.get("teaching_class_id") in app_ids
+                    or (c.get("label") and c.get("label") in app_labels)
+                ))
+                or (isinstance(c, int) and c in app_ids)
+                or (isinstance(c, str) and c in app_labels)
+                for c in snap
+            )
+            in_class = (
+                snap_hit
+                or (scope.id in sf_teaching_exam_ids)
+                or (scope_canon is not None and scope_canon in sf_event_ids)
+            )
+            if not in_class:
                 continue
         candidates.append((scope.exam_date, scope.exam_name))
 
     # 3. ScoreFact（兜底：仅存在教学域成绩事实的上一场考试）
-    if applicable_class_ids:
+    if app_ids:
         sf_rows = (
             db.query(ScoreFact.exam_event_id, ScoreFact.exam_name, ScoreFact.exam_date)
             .filter(
@@ -196,7 +291,7 @@ def _find_prev_exam_date(
                 ScoreFact.academic_year_id == pv.academic_year_id,
                 ScoreFact.subject == pv.subject,
                 ScoreFact.total_type.is_(None),
-                ScoreFact.class_ref_id.in_(list(applicable_class_ids)),
+                ScoreFact.class_ref_id.in_(list(app_ids)),
                 ScoreFact.exam_date.isnot(None),
                 ScoreFact.exam_date < pv.exam_date,
             )
@@ -228,7 +323,7 @@ def _compute_window(
             f"window_mode 仅支持 {', '.join(VALID_WINDOW_MODES)}",
             details={"param": "window_mode", "value": window_mode},
         )
-    sem_start, sem_end = hw._current_semester_bounds(db, pv.academic_year_id)
+    sem_start, sem_end = _semester_bounds_for_paper(db, pv.academic_year_id, pv.exam_date)
     prev_exam_date, prev_exam_name = _find_prev_exam_date(db, pv, applicable_class_ids)
     fallback_reason: Optional[str] = None
 
@@ -241,13 +336,12 @@ def _compute_window(
             raise InvalidScopeParam("start_date 不能晚于 end_date")
         window_start, window_end = sd, ed
     elif window_mode == "semester":
-        window_start = sem_start
-        if pv.exam_date is not None and pv.exam_date > sem_start:
+        if pv.exam_date is not None:
             window_end = min(sem_end, pv.exam_date - timedelta(days=1))
+            window_start = min(sem_start, window_end)
         else:
-            window_end = sem_end
-            if pv.exam_date is None:
-                fallback_reason = "本场试卷未填写考试日期，已按当前学期范围展示。"
+            window_start, window_end = sem_start, sem_end
+            fallback_reason = "本场试卷未填写考试日期，已按当前学期范围展示。"
     else:  # since_last_exam (default)
         if pv.exam_date is None:
             window_start, window_end = sem_start, sem_end
@@ -284,20 +378,38 @@ def _is_current_paper_correction(
     pv: WsPaperVersion,
     canon_cur_event: Optional[int],
 ) -> tuple[bool, Optional[str]]:
-    """判定该作业批次是否属于本场考后订正（必须从考前练习候选中排除）。"""
+    """判定该作业批次是否属于本场考后订正（必须从考前练习候选中排除）。
+
+    对齐 E2 (#25) 口径：仅明确标记为订正批次（source='correction'/'paper_correction'
+    或 correction_mode 非空）才可能判定为订正；普通练习即使挂接 source_paper_version_id
+    也不会被误判为本场考后订正。
+    """
+    is_corr = (
+        corr_svc.is_correction_assignment(a)
+        or (a.source or "") in _CORRECTION_SOURCES
+    )
+    if not is_corr:
+        return False, None
+
     if a.source_paper_version_id is not None:
         if a.source_paper_version_id == pv.id:
             return True, "来源试卷指向本场试卷，属本场考后订正"
         other_pv = db.get(WsPaperVersion, a.source_paper_version_id)
         if other_pv is not None and canon_cur_event is not None and other_pv.exam_event_id:
             if events.canonical_id(db, other_pv.exam_event_id) == canon_cur_event:
-                if (a.source or "") in _CORRECTION_SOURCES or (
-                    pv.exam_date is not None and a.assigned_date >= pv.exam_date
-                ):
-                    return True, "来源试卷与本场属同一考试事件，属本场考后订正"
-    if (a.source or "") in _CORRECTION_SOURCES:
-        if pv.exam_date is not None and a.assigned_date >= pv.exam_date:
-            return True, "布置日期不早于本场考试的订正批次"
+                return True, "来源试卷与本场属同一考试事件，属本场考后订正"
+
+    if corr_svc.is_post_exam_correction_for(
+        db,
+        a,
+        exam_event_id=pv.exam_event_id,
+        exam_name=pv.exam_name,
+        exam_date=pv.exam_date,
+    ):
+        return True, "订正批次的关联考试与本场一致，属本场考后订正"
+
+    if pv.exam_date is not None and a.assigned_date >= pv.exam_date:
+        return True, "布置日期不早于本场考试的订正批次"
     return False, None
 
 
@@ -616,7 +728,10 @@ def _serialize_batch_entries(
                 "due_unknown": a.due_date is None,
                 "source": a.source or "teacher",
                 "source_paper_version_id": a.source_paper_version_id,
-                "bare_page_reference": ai.is_bare_page_reference(content_text) and hint is None,
+                "bare_page_reference": (
+                    ai.is_bare_page_reference(content_text)
+                    and not bool(hint and hint.get("confirmed_kps"))
+                ),
                 "submission_stats": {
                     "expected_count": len(expected_reader),
                     "submitted": counts["submitted"],
@@ -959,22 +1074,43 @@ def reuse_paper_hints_for_batch(
 def _collect_forbidden_student_names(
     db: Session,
     applicable_class_ids: Sequence[int],
+    *,
+    batches: Sequence[HomeworkAssignment] = (),
+    hw_ctx: Optional[WorkspaceContext] = None,
 ) -> set[str]:
-    if not applicable_class_ids:
-        return set()
-    member_ids = [
-        r[0]
-        for r in db.query(TeachingClassMember.identity_id)
-        .filter(TeachingClassMember.teaching_class_id.in_(list(applicable_class_ids)))
-        .distinct()
-        .all()
-    ]
-    if not member_ids:
+    """收集需要本地脱敏的学生姓名集合（含教学适用班 + 共享来源行政班全部学生）。"""
+    identity_ids: set[int] = set()
+    if applicable_class_ids:
+        identity_ids.update(
+            r[0]
+            for r in db.query(TeachingClassMember.identity_id)
+            .filter(TeachingClassMember.teaching_class_id.in_(list(applicable_class_ids)))
+            .distinct()
+            .all()
+        )
+
+    admin_class_ids: set[int] = {
+        a.class_ref_id for a in batches if a.data_domain == "homeroom" and a.class_ref_id
+    }
+    if hw_ctx is not None:
+        for link in hw._homework_share_links(db, hw_ctx):
+            if link.admin_class_id:
+                admin_class_ids.add(link.admin_class_id)
+    if admin_class_ids:
+        identity_ids.update(
+            r[0]
+            for r in db.query(Enrollment.identity_id)
+            .filter(Enrollment.admin_class_id.in_(list(admin_class_ids)))
+            .distinct()
+            .all()
+        )
+
+    if not identity_ids:
         return set()
     names = [
         r[0]
         for r in db.query(WsStudentIdentity.display_name)
-        .filter(WsStudentIdentity.id.in_(member_ids))
+        .filter(WsStudentIdentity.id.in_(list(identity_ids)))
         .all()
         if r[0]
     ]
@@ -991,6 +1127,9 @@ def _prepare_ai_context(
     materials_by_assignment: dict[int, str],
     teaching_class_id: Optional[int] = None,
     use_subject_catalog_fallback: bool = True,
+    window_mode: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
 ) -> tuple[WsPaperVersion, dict[str, Any], dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[str, dict[str, Any]], dict[int, int], dict[int, WsKnowledgePoint]]:
     pv = d7._load_paper_in_scope(db, ctx, paper_version_id)
     hw_ctx, applicable_class_ids = _scoped_hw_context(
@@ -998,6 +1137,12 @@ def _prepare_ai_context(
     )
     if not assignment_ids:
         raise InvalidScopeParam("请先选择至少一个待推荐的作业批次")
+
+    allowed_window_aids: Optional[set[int]] = None
+    if window_mode:
+        window = _compute_window(db, pv, applicable_class_ids, window_mode, start_date, end_date)
+        cand, unk, _ = _collect_filtered_batches(db, hw_ctx, pv, window)
+        allowed_window_aids = {a.id for a, _ in cand} | {a.id for a, _ in unk}
 
     canon_cur_event = events.canonical_id(db, pv.exam_event_id) if pv.exam_event_id else None
     unique_aids = list(dict.fromkeys(int(aid) for aid in assignment_ids))
@@ -1007,6 +1152,11 @@ def _prepare_ai_context(
         is_corr, corr_reason = _is_current_paper_correction(db, a, pv, canon_cur_event)
         if is_corr:
             raise InvalidScopeParam(f"批次 #{aid}：{corr_reason}，不能作为考前作业参与推荐")
+        if allowed_window_aids is not None and aid not in allowed_window_aids:
+            raise InvalidScopeParam(
+                f"批次 #{aid} 不在当前选定的时间窗口内，请重新勾选可见批次后再试",
+                details={"assignment_id": aid, "window_mode": window_mode},
+            )
         batches.append(a)
 
     all_kps, canon_map, aliases_by_kp = _all_subject_kps_map(db, pv.subject)
@@ -1035,7 +1185,9 @@ def _prepare_ai_context(
         catalog_scope = "paper_confirmed"
 
     reuse_hints = _build_paper_reuse_hints(db, batches, pv.id, all_kps, canon_map)
-    forbidden_names = _collect_forbidden_student_names(db, applicable_class_ids)
+    forbidden_names = _collect_forbidden_student_names(
+        db, applicable_class_ids, batches=batches, hw_ctx=hw_ctx
+    )
 
     batches_input = []
     for a in batches:
@@ -1079,6 +1231,9 @@ def preview_ai_suggestions(
     materials_by_assignment: Optional[dict[str, str]] = None,
     teaching_class_id: Optional[int] = None,
     use_subject_catalog_fallback: bool = True,
+    window_mode: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """生成 AI 批量建议脱敏预览（零模型调用）。"""
     mats = {int(k): str(v or "") for k, v in (materials_by_assignment or {}).items()}
@@ -1091,6 +1246,9 @@ def preview_ai_suggestions(
         materials_by_assignment=mats,
         teaching_class_id=teaching_class_id,
         use_subject_catalog_fallback=use_subject_catalog_fallback,
+        window_mode=window_mode,
+        start_date=start_date,
+        end_date=end_date,
     )
     return {
         "paper_version_id": pv.id,
@@ -1109,6 +1267,9 @@ def run_ai_batch_suggestions(
     materials_by_assignment: Optional[dict[str, str]] = None,
     teaching_class_id: Optional[int] = None,
     use_subject_catalog_fallback: bool = True,
+    window_mode: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """仅教师主动点击时触发：单次按批次调用 homework_link 模型，结果仅存 suggested。"""
     readiness = ai.get_homework_link_readiness(db)
@@ -1131,8 +1292,20 @@ def run_ai_batch_suggestions(
             materials_by_assignment=mats,
             teaching_class_id=teaching_class_id,
             use_subject_catalog_fallback=use_subject_catalog_fallback,
+            window_mode=window_mode,
+            start_date=start_date,
+            end_date=end_date,
         )
     )
+    if preview.get("blocked"):
+        msgs = "；".join(b["message"] for b in preview.get("blocked_batches", []))
+        raise ai.HomeworkLinkAiError(
+            "prohibited_outbound_content",
+            msgs or "检测到疑似学生成绩、收交明细或评价，已阻断出站。",
+            status_code=422,
+            retryable=False,
+            details={"blocked_batches": preview.get("blocked_batches", [])},
+        )
     if not allowed_by_id:
         raise InvalidScopeParam("当前没有可用的候选标准知识点目录，请先在 D7 知识点追踪中建目录或确认本卷考点")
 
@@ -1425,17 +1598,21 @@ def set_paper_homework_exclusion(
     if canon_kp_id not in all_kps and int(kp_id) not in all_kps:
         raise ResourceOutOfScope("知识点不属于当前学科")
 
-    existing = (
+    equivalent_kp_ids = sorted(
+        {raw_id for raw_id, c_id in canon_map.items() if c_id == canon_kp_id}
+        | {canon_kp_id}
+    )
+    existing_rows = (
         db.query(WsPaperHomeworkExclusion)
         .filter(
             WsPaperHomeworkExclusion.paper_version_id == pv.id,
             WsPaperHomeworkExclusion.assignment_id == a.id,
-            WsPaperHomeworkExclusion.kp_id == canon_kp_id,
+            WsPaperHomeworkExclusion.kp_id.in_(equivalent_kp_ids),
         )
-        .one_or_none()
+        .all()
     )
     if excluded:
-        if existing is None:
+        if not existing_rows:
             db.add(
                 WsPaperHomeworkExclusion(
                     paper_version_id=pv.id,
@@ -1446,10 +1623,11 @@ def set_paper_homework_exclusion(
                 )
             )
         else:
-            existing.reason = (reason or "").strip()[:300] or existing.reason
+            for row in existing_rows:
+                row.reason = (reason or "").strip()[:300] or row.reason
     else:
-        if existing is not None:
-            db.delete(existing)
+        for row in existing_rows:
+            db.delete(row)
 
     _log_link_action(
         db,

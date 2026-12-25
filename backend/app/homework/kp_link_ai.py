@@ -37,6 +37,42 @@ _OUTER_JSON_FENCE_RE = re.compile(
 # 脱敏：7 位及以上连续数字（学号/手机号/身份证片段）
 _LONG_DIGIT_RE = re.compile(r"(?<!\d)\d{7,}(?!\d)")
 
+# 严禁出站的自由文本学生记录检测（成绩/排名/收交明细/评价）：
+# 注意避免误伤正常题干描述（如「满分6分」「时间3分钟」「两车碰撞练习」）。
+_PROHIBITED_RECORD_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "score_record",
+        "疑似包含学生成绩、分数、排名或得分率",
+        re.compile(
+            r"(?:考试成绩|测验成绩|期中成绩|期末成绩|月考成绩|总分|得分|成绩|均分|实得|考了)\s*[:：为是]?\s*\d+(?:\.\d+)?\s*分?"
+            r"|(?:班级|年级|学籍)?排名\s*[:：为是第]?\s*\d+"
+            r"|(?:年级|班内)第\s*\d+\s*名"
+            r"|得分率\s*[:：为是]?\s*\d+(?:\.\d+)?%"
+            r"|等级分\s*[:：为是]?\s*\d+"
+            r"|百分位\s*[:：为是]?\s*\d+"
+        ),
+    ),
+    (
+        "submission_detail",
+        "疑似包含作业收交明细或个人交纳状态",
+        re.compile(
+            r"缺交|未交|补交|催交|漏交|全交|迟交|未交名单|缺交名单|收交情况|收交明细|请假未交|作业忘带|忘带作业"
+            r"|已交\s*\d+\s*人|应交\s*\d+\s*人|提交率\s*[:：为是]?\s*\d+(?:\.\d+)?%?"
+        ),
+    ),
+    (
+        "evaluation_detail",
+        "疑似包含教师评价或谈话/沟通记录",
+        re.compile(
+            r"评价\s*[:：为是]?\s*(?:优秀|良好|合格|不合格|很?差|较差|一般|敷衍|认真|马虎|潦草|不工整|退步|进步)"
+            r"|态度(?:敷衍|不认真|马虎|较差|端正|很差)"
+            r"|书写(?:潦草|不工整|太差|很差)"
+            r"|作业(?:敷衍|马虎|潦草|太乱|不合格|没做|很差)"
+            r"|家长沟通|谈话记录"
+        ),
+    ),
+)
+
 # 仅含书名/练习册/页码/题号占位、不含实质学科知识点或题干内容的正则判定
 _PAGE_REF_PATTERN = re.compile(
     r"^[\s《》「」\"'、，,。；;（）()\[\]\-—~～至到和与]*"
@@ -150,6 +186,18 @@ def sanitize_homework_text(
     return cleaned, warnings
 
 
+def detect_prohibited_student_records(text: Optional[str]) -> list[dict[str, str]]:
+    """检测自由文本中疑似混入的成绩、收交明细或教师评价（不返回原文片段）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    hits: list[dict[str, str]] = []
+    for category, label, pattern in _PROHIBITED_RECORD_PATTERNS:
+        if pattern.search(raw):
+            hits.append({"category": category, "label": label})
+    return hits
+
+
 def is_bare_page_reference(content: Optional[str]) -> bool:
     """识别仅写页码/书名、无实质知识点线索的作业内容（如「练习册第 42 页」）。"""
     text = (content or "").strip()
@@ -189,14 +237,45 @@ def build_ai_suggestion_preview(
     """构建白名单脱敏预览载荷（零模型调用、零学生/成绩/收交明细字段）。"""
     sanitized_batches: list[dict[str, Any]] = []
     deid_warnings: list[str] = []
+    blocked_batches: list[dict[str, Any]] = []
 
     for b in batches_input:
+        aid = int(b["assignment_id"])
         content_clean, w1 = sanitize_homework_text(b.get("content"), forbidden_names)
         material_clean, w2 = sanitize_homework_text(b.get("material_text"), forbidden_names)
         for w in w1 + w2:
-            msg = f"批次 #{b['assignment_id']}：{w}"
+            msg = f"批次 #{aid}：{w}"
             if msg not in deid_warnings:
                 deid_warnings.append(msg)
+
+        # 阻断自由文本中疑似包含的成绩、收交明细与教师评价（预览与实际调用共用）
+        content_hits = detect_prohibited_student_records(content_clean)
+        material_hits = detect_prohibited_student_records(material_clean)
+        batch_blocked = False
+        if content_hits:
+            batch_blocked = True
+            labels = "、".join(h["label"] for h in content_hits)
+            blocked_batches.append(
+                {
+                    "assignment_id": aid,
+                    "field": "content",
+                    "categories": [h["category"] for h in content_hits],
+                    "message": f"批次 #{aid} 作业正文{labels}，已阻断出站。请删改相关学生记录后再预览或发起推荐。",
+                }
+            )
+            content_clean = ""
+        if material_hits:
+            batch_blocked = True
+            labels = "、".join(h["label"] for h in material_hits)
+            blocked_batches.append(
+                {
+                    "assignment_id": aid,
+                    "field": "material_text",
+                    "categories": [h["category"] for h in material_hits],
+                    "message": f"批次 #{aid} 补充材料{labels}，已阻断出站。请删改相关学生记录后再预览或发起推荐。",
+                }
+            )
+            material_clean = ""
 
         linked_hint = b.get("linked_paper_hint")
         safe_hint = None
@@ -215,22 +294,29 @@ def build_ai_suggestion_preview(
                 ],
             }
 
-        bare_page = is_bare_page_reference(content_clean) and not material_clean and not safe_hint
+        has_reusable_kps = bool(safe_hint and safe_hint.get("confirmed_kps"))
+        bare_page = (
+            not batch_blocked
+            and is_bare_page_reference(content_clean)
+            and not material_clean
+            and not has_reusable_kps
+        )
         if bare_page:
             deid_warnings.append(
-                f"批次 #{b['assignment_id']} 仅含页码或无实质内容且未补充材料：建议跳过强配，可粘贴题干材料后再试"
+                f"批次 #{aid} 仅含页码或无实质内容且未补充材料：建议跳过强配，可粘贴题干材料后再试"
             )
 
         sanitized_batches.append(
             {
-                "assignment_id": int(b["assignment_id"]),
+                "assignment_id": aid,
                 "subject": str(subject),
                 "assigned_date": b.get("assigned_date"),
                 "due_date": b.get("due_date"),
-                "content": content_clean,
-                "material_text": material_clean or None,
+                "content": None if content_hits else content_clean,
+                "material_text": None if material_hits else (material_clean or None),
                 "linked_paper_hint": safe_hint,
                 "insufficient_info": bare_page,
+                "blocked": batch_blocked,
             }
         )
 
@@ -259,10 +345,12 @@ def build_ai_suggestion_preview(
         "candidate_kp_count": len(safe_catalog),
         "catalog_scope": catalog_scope,
         "deid_warnings": deid_warnings,
+        "blocked": bool(blocked_batches),
+        "blocked_batches": blocked_batches,
         "privacy_guarantee": [
             "仅按作业批次发送一次批量请求，绝不逐生调用。",
             "仅包含脱敏后的作业内容、教师补充材料、关联往期试卷考点编号与候选标准知识点目录。",
-            "禁止且绝不包含学生姓名、学号、成绩、缺交/已交收交明细或教师评价。",
+            "禁止且绝不包含学生姓名、学号、成绩、缺交/已交收交明细或教师评价；疑似含上述记录时本地阻断出站。",
         ],
     }
 

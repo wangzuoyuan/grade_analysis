@@ -912,10 +912,11 @@ def test_lifecycle_dedup_reuse_exclude_and_student_status(client, db_session):
     assert bad_stu.status_code == 404
 
 
-def test_alembic_0031_to_0032_upgrade_downgrade_and_backup_restore(tmp_path: Path):
-    """验证 0031→0032 升级、旧数据兼容、重复 upgrade 幂等、WAL 备份恢复、downgrade 0031 再升级 0032。"""
+def test_alembic_0031_to_0033_upgrade_downgrade_and_backup_restore(tmp_path: Path):
+    """验证 0031→0032→0033 连续升级、旧数据兼容、重复 upgrade 幂等、WAL 备份恢复、
+    downgrade 0032 严格保留 E2 共享列与数据、再升级 0033。"""
     db_file = tmp_path / "legacy_0031.sqlite"
-    backup_file = tmp_path / "backup_0032.sqlite"
+    backup_file = tmp_path / "backup_0033.sqlite"
     url = f"sqlite:///{db_file}"
 
     backend_dir = Path(__file__).resolve().parents[2]
@@ -923,18 +924,13 @@ def test_alembic_0031_to_0032_upgrade_downgrade_and_backup_restore(tmp_path: Pat
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     cfg.set_main_option("sqlalchemy.url", url)
 
-    # 通过 env 覆盖应用 DATABASE_URL（alembic env.py 读取 app.db.models.engine）
     import app.db.models as models_mod
     orig_engine = models_mod.engine
     test_engine = create_engine(url, echo=False)
     models_mod.engine = test_engine
     try:
-        # 1. 创建 0031 旧库（先 create_all 再删掉 0032 结构模拟 0031）
-        Base.metadata.create_all(bind=test_engine)
-        command.stamp(cfg, ALEMBIC_HEAD)
-        command.downgrade(cfg, "0031")
-
-        # 写入旧版作业与试卷数据
+        # 1. 从 0031 旧库升级到 0032（E2）
+        command.upgrade(cfg, "0031")
         with test_engine.begin() as conn:
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0031"
             conn.execute(
@@ -957,20 +953,49 @@ def test_alembic_0031_to_0032_upgrade_downgrade_and_backup_restore(tmp_path: Pat
                     "VALUES (1, '物理', 'PHY-001', '牛顿第二定律', 'active', 1)"
                 )
             )
+            conn.execute(
+                text(
+                    "INSERT INTO ws_paper_version "
+                    "(id, academic_year_id, exam_name, subject, paper_variant, version_no, status, revision_counter, stats_stale) "
+                    "VALUES (1, 1, '10月月考', '物理', 'main', 1, 'confirmed', 1, 0)"
+                )
+            )
 
-        # 2. 升级 0031 → 0032 并校验旧数据完整保留
+        # 2. 0031 -> 0032，并写入 E2 订正批次（含 source_paper_version_id 与修正快照）
+        command.upgrade(cfg, "0032")
+        with test_engine.begin() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0032"
+            conn.execute(
+                text(
+                    "INSERT INTO homework_assignment "
+                    "(id, data_domain, class_ref_id, academic_year_id, subject, content, assigned_date, "
+                    "batch_token, expected_members_json, revision, status, source, source_paper_version_id, correction_mode) "
+                    "VALUES (2, 'teaching', 1, 1, '物理', '10月月考订正', '2026-10-11', 'tok-2', '[]', 1, 'active', 'correction', 1, 'personal_loss')"
+                )
+            )
+
+        # 3. 升级 0032 → 0033 并校验幂等与 E2/旧数据完整保留
         command.upgrade(cfg, "head")
         command.upgrade(cfg, "head")  # 重复升级幂等
         with test_engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0032"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0033"
             tables = set(inspect(conn).get_table_names())
-            assert {"ws_homework_kp_link", "ws_paper_homework_exclusion", "ws_homework_kp_link_log"}.issubset(tables)
+            assert {
+                "ws_homework_correction_item",
+                "ws_homework_correction_revision",
+                "ws_homework_kp_link",
+                "ws_paper_homework_exclusion",
+                "ws_homework_kp_link_log",
+            }.issubset(tables)
             cols = {c["name"] for c in inspect(conn).get_columns("homework_assignment")}
             assert "source_paper_version_id" in cols
-            row = conn.execute(text("SELECT content, source_paper_version_id FROM homework_assignment WHERE id=1")).first()
-            assert row == ("旧版作业", None)
+            row1 = conn.execute(text("SELECT content, source_paper_version_id FROM homework_assignment WHERE id=1")).first()
+            row2 = conn.execute(text("SELECT content, source_paper_version_id, correction_mode FROM homework_assignment WHERE id=2")).first()
+            assert row1 == ("旧版作业", None)
+            assert row2 == ("10月月考订正", 1, "personal_loss")
+            assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
 
-        # 3. 写入 0032 新数据并做 SQLite WAL 备份/恢复
+        # 4. 写入 0033 新数据并做 SQLite WAL 备份/恢复
         with test_engine.begin() as conn:
             conn.execute(
                 text(
@@ -987,21 +1012,283 @@ def test_alembic_0031_to_0032_upgrade_downgrade_and_backup_restore(tmp_path: Pat
 
         restored = sqlite3.connect(str(backup_file))
         assert restored.execute("SELECT COUNT(*) FROM ws_homework_kp_link").fetchone()[0] == 1
-        assert restored.execute("SELECT content FROM homework_assignment WHERE id=1").fetchone()[0] == "旧版作业"
+        assert restored.execute("SELECT source_paper_version_id FROM homework_assignment WHERE id=2").fetchone()[0] == 1
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
         restored.close()
 
-        # 4. 降级 0031 → 再升级 0032 幂等
-        command.downgrade(cfg, "0031")
-        with test_engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0031"
-            assert "ws_homework_kp_link" not in set(inspect(conn).get_table_names())
-            cols = {c["name"] for c in inspect(conn).get_columns("homework_assignment")}
-            assert "source_paper_version_id" not in cols
-            assert conn.execute(text("SELECT content FROM homework_assignment WHERE id=1")).scalar() == "旧版作业"
-
-        command.upgrade(cfg, "head")
+        # 5. 降级回 0032：仅删除 E3 三表，必须保留 source_paper_version_id 与 E2 表/数据
+        command.downgrade(cfg, "0032")
         with test_engine.connect() as conn:
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0032"
+            tables = set(inspect(conn).get_table_names())
+            assert "ws_homework_kp_link" not in tables
+            assert "ws_paper_homework_exclusion" not in tables
+            assert "ws_homework_kp_link_log" not in tables
+            assert "ws_homework_correction_item" in tables
+            assert "ws_homework_correction_revision" in tables
+            cols = {c["name"] for c in inspect(conn).get_columns("homework_assignment")}
+            assert "source_paper_version_id" in cols
+            row2 = conn.execute(text("SELECT content, source_paper_version_id, correction_mode FROM homework_assignment WHERE id=2")).first()
+            assert row2 == ("10月月考订正", 1, "personal_loss")
+            assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+
+        # 6. 再升级 0033 幂等
+        command.upgrade(cfg, "head")
+        with test_engine.connect() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0033"
+            assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     finally:
         models_mod.engine = orig_engine
         test_engine.dispose()
+
+
+# ─────────────────────────── PR #50 审核意见专项回归测试 ───────────────────────────
+
+
+def test_review_p1_shared_homeroom_names_and_prohibited_records_blocked(client, db_session, monkeypatch):
+    """P1：共享班主任域全部学生姓名（含未关联学生）必须脱敏；自由文本含成绩/收交/评价在预览和调用两端均阻断且 0 次模型调用。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+
+    admin_1 = db_session.query(AdministrativeClass).filter(AdministrativeClass.academic_year_id == env["ay"].id).first()
+    h_linked = db_session.query(WsStudentIdentity).filter(WsStudentIdentity.data_domain == "homeroom").first()
+    # 新增一个未关联到教学班的行政班学生（必须同样纳入脱敏集合）
+    h_unlinked = WsStudentIdentity(data_domain="homeroom", display_name="行政独有甲")
+    db_session.add(h_unlinked)
+    db_session.flush()
+    db_session.add(
+        Enrollment(
+            admin_class_id=admin_1.id, identity_id=h_unlinked.id,
+            seat_no=2, status="active", valid_from=date(2026, 9, 1),
+        )
+    )
+    hw_hr = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=admin_1.id, subject="物理",
+        content="动量练习（涉及 行政生01 与 行政独有甲）",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=[h_linked.id, h_unlinked.id], token="t-hr-deid", data_domain="homeroom",
+    )
+    hw_prohibited = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习，考试成绩82分，作业缺交，评价不合格",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=[s.id for s in env["students_p1"]], token="t-prohibited",
+    )
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    # 1. 共享行政班异名关联生 + 未关联学生姓名均被脱敏
+    prev_hr = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={"assignment_ids": [hw_hr.id], "window_mode": "since_last_exam"},
+    )
+    assert prev_hr.status_code == 200, prev_hr.text
+    ser_hr = json.dumps(prev_hr.json()["outbound_payload"], ensure_ascii=False)
+    assert "行政生01" not in ser_hr
+    assert "行政独有甲" not in ser_hr
+    assert "动量练习" in ser_hr
+
+    # 2. 正文含成绩、缺交、评价 → 预览阻断且不泄露原文；ai-suggest 返回 422 且 0 次模型调用
+    calls = []
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", lambda *a, **kw: calls.append((a, kw)) or "{}")
+
+    prev_bad = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={"assignment_ids": [hw_prohibited.id]},
+    )
+    assert prev_bad.status_code == 200, prev_bad.text
+    pb = prev_bad.json()
+    assert pb["blocked"] is True
+    ser_bad = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+    assert "考试成绩82分" not in ser_bad
+    assert "缺交" not in ser_bad
+    assert "评价不合格" not in ser_bad
+
+    sugg_bad = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={"assignment_ids": [hw_prohibited.id]},
+    )
+    assert sugg_bad.status_code == 422, sugg_bad.text
+    assert sugg_bad.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 3. 补充材料含禁止记录同样阻断且 0 次模型调用
+    sugg_bad_mat = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={
+            "assignment_ids": [hw_hr.id],
+            "materials_by_assignment": {str(hw_hr.id): "考试成绩82分，作业缺交，评价不合格"},
+        },
+    )
+    assert sugg_bad_mat.status_code == 422, sugg_bad_mat.text
+    assert calls == []
+
+
+def test_review_p2_prev_exam_class_scope_and_semester_by_exam_date(client, db_session):
+    """P2：他班更近考试不得缩窄本班默认窗口；第二学期激活后复盘第一学期试卷仍取第一学期且严格在考前。"""
+    from app.db.workspace_models import TeachingExamScope
+
+    env = _seed_env(db_session)
+    pids = [s.id for s in env["students_p1"]]
+
+    # 给二班加一场 10/20 的更近考试（WsPaperVersion + TeachingExamScope）
+    pv_other_cls = WsPaperVersion(
+        academic_year_id=env["ay"].id, exam_name="二班随堂测", exam_date=date(2026, 10, 20),
+        subject="物理", paper_variant="main", version_no=1, status="confirmed",
+    )
+    db_session.add(pv_other_cls)
+    db_session.flush()
+    db_session.add(
+        WsPaperClassImport(
+            paper_version_id=pv_other_cls.id, academic_year_id=env["ay"].id,
+            teaching_class_id=env["tc_phys_2"].id, filename="cls2.xlsx",
+            file_format="xlsx", content_digest="cls2-d", status="confirmed",
+        )
+    )
+    db_session.add(
+        TeachingExamScope(
+            academic_year_id=env["ay"].id, grade=2, subject="物理",
+            exam_name="二班范围测验", exam_date=date(2026, 10, 21),
+            class_snapshot=[{"teaching_class_id": env["tc_phys_2"].id, "label": "高二物理2班"}],
+            aggregates=[],
+        )
+    )
+    # 1班 10/14 作业（应仍在 10/11 ~ 10/24 默认窗口内）
+    hw_cls1 = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="一班动量练习", assigned=date(2026, 10, 14), due=date(2026, 10, 16),
+        expected_ids=pids, token="t-cls1-keep",
+    )
+    # 激活第二学期（2027-02-01 ~ 2027-06-30），再复盘第一学期 10/25 期中考试
+    sem1 = db_session.query(WsHomeworkSemester).filter(WsHomeworkSemester.academic_year_id == env["ay"].id).first()
+    sem1.is_current = 0
+    db_session.add(
+        WsHomeworkSemester(
+            academic_year_id=env["ay"].id, name="第二学期",
+            start_date=date(2027, 2, 1), end_date=date(2027, 6, 30),
+            is_current=1, mode="manual",
+        )
+    )
+    hw_sem2 = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="第二学期未来作业", assigned=date(2027, 3, 1), due=date(2027, 3, 5),
+        expected_ids=pids, token="t-sem2-future",
+    )
+    db_session.commit()
+
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+    res_def = client.get(f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}?{qs}").json()
+    assert res_def["window"]["start_date"] == "2026-10-11"
+    assert res_def["window"]["prev_exam_name"] == "10月月考"
+    assert hw_cls1.id in {b["assignment_id"] for b in res_def["candidate_batches"]}
+
+    res_sem = client.get(f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}?{qs}&window_mode=semester").json()
+    assert res_sem["window"]["start_date"] == "2026-09-01"
+    assert res_sem["window"]["end_date"] == "2026-10-24"
+    cand_sem = {b["assignment_id"] for b in res_sem["candidate_batches"]}
+    assert hw_cls1.id in cand_sem
+    assert hw_sem2.id not in cand_sem
+
+
+def test_review_p2_merged_kp_restore_empty_hint_window_guard_and_e2_correction(client, db_session, monkeypatch):
+    """P2：合并 KP 后恢复排除生效；无已确认考点的往期试卷不绕过空页码守门；
+    ai-suggest 拦截窗口外批次；普通练习挂接来源试卷不误判订正而 E2 订正正确排除。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    # 1. 排除旧 KP -> merge_kp 到新 KP -> 用新 KP id 恢复复用必须成功删除旧排除行
+    kp_old = d7.create_kp(
+        db_session, subject="物理", actor_teacher_id=env["teacher"].id,
+        canonical_name="动量定理旧名", kp_code="PHY-OLD-01", domain="动量与冲量",
+    )["id"]
+    hw_m = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="动量专项训练", assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-merge-excl",
+    )
+    client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/manual?{qs}",
+        json={"assignment_id": hw_m.id, "kp_ids": [kp_old]},
+    )
+    client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/exclusions?{qs}",
+        json={"assignment_id": hw_m.id, "kp_id": kp_old, "excluded": True},
+    )
+    d7.merge_kp(
+        db_session, subject="物理", source_kp_id=kp_old,
+        target_kp_id=env["kp_momentum"], actor_teacher_id=env["teacher"].id, reason="同义合并",
+    )
+    assert client.get(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/questions/{env['it_cur_1'].id}/batches?{qs}"
+    ).json()["batches"] == []
+
+    r_restore = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/exclusions?{qs}",
+        json={"assignment_id": hw_m.id, "kp_id": env["kp_momentum"], "excluded": False},
+    )
+    assert r_restore.status_code == 200, r_restore.text
+    assert len(client.get(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/questions/{env['it_cur_1'].id}/batches?{qs}"
+    ).json()["batches"]) == 1
+
+    # 2. 空页码关联「无已确认考点」的往期试卷仍触发本地拦截，0 次模型调用
+    pv_empty_ref = WsPaperVersion(
+        academic_year_id=env["ay"].id, exam_name="无考点往期卷", exam_date=date(2026, 10, 5),
+        subject="物理", paper_variant="main", version_no=1, status="draft",
+    )
+    db_session.add(pv_empty_ref)
+    db_session.flush()
+    hw_bare_empty_ref = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="练习册第 42 页", assigned=date(2026, 10, 15), due=date(2026, 10, 17),
+        expected_ids=pids, token="t-bare-empty-ref", source="teacher",
+        source_paper_version_id=pv_empty_ref.id,
+    )
+    calls = []
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", lambda *a, **kw: calls.append((a, kw)) or "{}")
+    r_bare = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={"assignment_ids": [hw_bare_empty_ref.id], "window_mode": "since_last_exam"},
+    )
+    assert r_bare.status_code == 200, r_bare.text
+    assert r_bare.json()["model_called"] is False
+    assert calls == []
+
+    # 3. 缩小时间窗口后传入窗口外旧批次 → 422 拦截且 0 次模型调用
+    hw_early = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="九月旧练习：动量入门", assigned=date(2026, 9, 15), due=date(2026, 9, 20),
+        expected_ids=pids, token="t-out-of-win",
+    )
+    r_out = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={"assignment_ids": [hw_early.id], "window_mode": "since_last_exam"},
+    )
+    assert r_out.status_code == 422, r_out.text
+    assert calls == []
+
+    # 4. 普通练习（source='teacher'）即使关联本场试卷也不误判订正；E2 订正（correction_mode 非空）正确排除
+    hw_normal_ref = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="参考本卷同类题练习", assigned=date(2026, 10, 18), due=date(2026, 10, 20),
+        expected_ids=pids, token="t-norm-ref", source="teacher",
+        source_paper_version_id=env["pv_cur"].id,
+    )
+    hw_e2_corr = HomeworkAssignment(
+        data_domain="teaching", class_ref_id=env["tc_phys_1"].id, academic_year_id=env["ay"].id,
+        subject="物理", content="E2 个人失分订正", assigned_date=date(2026, 10, 26),
+        due_date=date(2026, 10, 28), batch_token="t-e2-corr",
+        expected_members_json=json.dumps(pids[:2]), revision=1, status="active",
+        source="teacher", correction_mode="personal_loss", source_paper_version_id=env["pv_cur"].id,
+    )
+    db_session.add(hw_e2_corr)
+    db_session.commit()
+
+    ws = client.get(f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}?{qs}").json()
+    cand_ids = {b["assignment_id"] for b in ws["candidate_batches"]}
+    excl_ids = {b["assignment_id"] for b in ws["excluded_corrections"]}
+    assert hw_normal_ref.id in cand_ids
+    assert hw_normal_ref.id not in excl_ids
+    assert hw_e2_corr.id in excl_ids
+    assert hw_e2_corr.id not in cand_ids

@@ -78,3 +78,20 @@ test('homework-kp-link-api covers all E3 endpoints', () => {
     assert.ok(API_SRC.includes(path), `missing API endpoint fragment: ${path}`)
   }
 })
+
+test('PR #50 review fixes: student race guard, window reset, and outbound blocking UI', () => {
+  // Codex #5054712706: 切换学生时丢弃过期作业请求响应
+  assert.match(STUDENT_DRAWER_SRC, /hwStatusReqIdRef/)
+  assert.match(STUDENT_DRAWER_SRC, /hwStatusReqIdRef\.current !== reqId/)
+
+  // wangzuoyuan P2: 切换窗口清空选择/作废预览、加载中禁用发送、透传 windowMode
+  assert.match(DRAWER_SRC, /setSelectedBatchIds\(\[\]\)/)
+  assert.match(DRAWER_SRC, /prev\.filter\(\(id\) => visibleIds\.has\(id\)\)/)
+  assert.match(DRAWER_SRC, /disabled=\{busy \|\| loading \|\| selectedBatchIds\.length === 0\}/)
+  assert.match(DRAWER_SRC, /windowMode,/)
+  assert.match(API_SRC, /window_mode: params\.windowMode \?\? null/)
+
+  // wangzuoyuan P1: 预览阻断提示与禁用发起 AI 按钮
+  assert.match(DRAWER_SRC, /data-testid="ai-preview-blocked"/)
+  assert.match(DRAWER_SRC, /Boolean\(aiPreview\?\.blocked\)/)
+})

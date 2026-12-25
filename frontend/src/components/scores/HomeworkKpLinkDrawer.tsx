@@ -176,9 +176,12 @@ export function HomeworkKpLinkDrawer({
     setActiveTab(initialTab)
     if (initialScoringItemId != null) setSelectedQuestionId(initialScoringItemId)
     if (initialStudentId != null) setSelectedStudentId(initialStudentId)
+    setSelectedBatchIds([])
+    setAiPreview(null)
+    setAiResult(null)
     setError(null)
     setNotice(null)
-  }, [open, initialTab, initialScoringItemId, initialStudentId, paperVersionId])
+  }, [open, initialTab, initialScoringItemId, initialStudentId, paperVersionId, teachingClassId])
 
   useEffect(() => {
     if (!open) return
@@ -186,6 +189,8 @@ export function HomeworkKpLinkDrawer({
     let active = true
     setLoading(true)
     setError(null)
+    setAiPreview(null)
+    setAiResult(null)
     fetchHomeworkKpWorkspace({
       paperVersionId,
       academicYearId,
@@ -198,6 +203,12 @@ export function HomeworkKpLinkDrawer({
       .then((res) => {
         if (!active) return
         setWorkspace(res)
+        // 兜底：与新窗口可见批次集合取交集，防止任何隐藏批次留在待发送列表中
+        const visibleIds = new Set([
+          ...res.candidate_batches.map((b) => b.assignment_id),
+          ...res.unknown_due_batches.map((b) => b.assignment_id),
+        ])
+        setSelectedBatchIds((prev) => prev.filter((id) => visibleIds.has(id)))
         if (!customStart) setCustomStart(res.window.start_date)
         if (!customEnd) setCustomEnd(res.window.end_date)
         if (selectedQuestionId == null && res.paper_questions.length > 0) {
@@ -373,6 +384,9 @@ export function HomeworkKpLinkDrawer({
         academicYearId,
         teachingClassId,
         subject,
+        windowMode,
+        startDate: windowMode === 'custom' ? appliedCustom?.start : undefined,
+        endDate: windowMode === 'custom' ? appliedCustom?.end : undefined,
       })
       setAiPreview(res)
       setAiResult(null)
@@ -384,8 +398,8 @@ export function HomeworkKpLinkDrawer({
   }
 
   async function handleRunAiSuggest() {
-    if (selectedBatchIds.length === 0) {
-      setError('请先勾选至少一个待推荐的考前作业批次。')
+    if (selectedBatchIds.length === 0 || aiPreview?.blocked) {
+      setError(aiPreview?.blocked ? '检测到疑似学生成绩、收交明细或评价，请先删改后再发起推荐。' : '请先勾选至少一个待推荐的考前作业批次。')
       return
     }
     setBusy(true)
@@ -405,6 +419,9 @@ export function HomeworkKpLinkDrawer({
         academicYearId,
         teachingClassId,
         subject,
+        windowMode,
+        startDate: windowMode === 'custom' ? appliedCustom?.start : undefined,
+        endDate: windowMode === 'custom' ? appliedCustom?.end : undefined,
       })
       setAiResult(res)
       setNotice(
@@ -796,7 +813,12 @@ export function HomeworkKpLinkDrawer({
               <button
                 key={m}
                 type="button"
-                onClick={() => setWindowMode(m)}
+                onClick={() => {
+                  setWindowMode(m)
+                  setSelectedBatchIds([])
+                  setAiPreview(null)
+                  setAiResult(null)
+                }}
                 data-testid={`window-mode-${m}`}
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] transition ${
                   windowMode === m
@@ -837,6 +859,9 @@ export function HomeworkKpLinkDrawer({
                 className="h-6 px-2 text-[11px]"
                 onClick={() => {
                   if (customStart && customEnd) {
+                    setSelectedBatchIds([])
+                    setAiPreview(null)
+                    setAiResult(null)
                     setAppliedCustom({ start: customStart, end: customEnd })
                   }
                 }}
@@ -931,7 +956,7 @@ export function HomeworkKpLinkDrawer({
                       size="sm"
                       variant="outline"
                       className="h-7 px-2.5 text-[11px]"
-                      disabled={busy || selectedBatchIds.length === 0}
+                      disabled={busy || loading || selectedBatchIds.length === 0}
                       onClick={handleAiPreview}
                       data-testid="ai-preview-btn"
                     >
@@ -941,7 +966,13 @@ export function HomeworkKpLinkDrawer({
                     <Button
                       size="sm"
                       className="h-7 px-2.5 text-[11px]"
-                      disabled={busy || selectedBatchIds.length === 0 || !workspace.ai_readiness.configured}
+                      disabled={
+                        busy ||
+                        loading ||
+                        selectedBatchIds.length === 0 ||
+                        !workspace.ai_readiness.configured ||
+                        Boolean(aiPreview?.blocked)
+                      }
                       onClick={handleRunAiSuggest}
                       data-testid="ai-suggest-btn"
                     >
@@ -980,6 +1011,17 @@ export function HomeworkKpLinkDrawer({
                         <X className="h-3.5 w-3.5" />
                       </button>
                     </div>
+                    {aiPreview.blocked && aiPreview.blocked_batches && aiPreview.blocked_batches.length > 0 ? (
+                      <div
+                        className="space-y-1 rounded border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800"
+                        data-testid="ai-preview-blocked"
+                      >
+                        <div className="font-medium">已阻断出站：检测到疑似学生成绩、收交明细或教师评价</div>
+                        {aiPreview.blocked_batches.map((b, idx) => (
+                          <div key={idx}>{b.message}</div>
+                        ))}
+                      </div>
+                    ) : null}
                     {aiPreview.deid_warnings.length > 0 ? (
                       <div className="rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
                         {aiPreview.deid_warnings.join('；')}
