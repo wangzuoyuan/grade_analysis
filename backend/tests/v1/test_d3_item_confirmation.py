@@ -957,8 +957,8 @@ def test_revision_breaking_paper_total_unconfirms_paper_and_reconfirm_flow(clien
     assert review_after["summary"]["paper_max_match"] is True
 
 
-def test_alembic_0026_to_0027_upgrade_and_downgrade():
-    """旧库（0026，含 D2 试卷表但无确认字段）升级到 0027 补列；降级回 0026 幂等。
+def test_alembic_0028_to_0029_upgrade_and_downgrade():
+    """旧库（0028，含 D2 试卷表但无确认字段）升级到 0029 补列；降级回 0028 幂等。
 
     旧行新列取 NULL / server_default（revision_counter=1、confirm_seq=0、
     stats_stale=0、scoring_mode='regular'），既有数据语义不变。
@@ -975,9 +975,8 @@ def test_alembic_0026_to_0027_upgrade_and_downgrade():
     cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
 
     # 共享测试库的 isolated_module_schema 只按 head 形态 create_all 业务表、
-    # 保留 alembic_version 账本；若前置迁移测试模块把账本留在非 head（如 D2
-    # 迁移测试旧版停在 0026），先把账本对齐到 head（表形态已是 head），避免
-    # head 迁移被重放到已含新列的表上报 duplicate column。
+    # 保留 alembic_version 账本；若前置迁移测试模块把账本留在非 head，
+    # 先把账本对齐到 head（表形态已是 head），避免 head 迁移被重放到已含新列的表上报 duplicate column。
     from app.db.models import engine as _engine0
 
     with _engine0.connect() as conn:
@@ -985,9 +984,9 @@ def test_alembic_0026_to_0027_upgrade_and_downgrade():
     if current != ALEMBIC_HEAD:
         command.stamp(cfg, ALEMBIC_HEAD)
 
-    # 造一行 0026 形态的旧行（先降到 0026 再用 raw SQL 插数模拟旧库——
-    # 当前 ORM 模型已含 0027 新列，降级库必须绕过 ORM）
-    command.downgrade(cfg, "0026")
+    # 造一行 0028 形态的旧行（先降到 0028 再用 raw SQL 插数模拟旧库——
+    # 当前 ORM 模型已含 0029 新列，降级库必须绕过 ORM）
+    command.downgrade(cfg, "0028")
     from app.db.models import engine as _engine
 
     with _engine.begin() as conn:
@@ -1011,7 +1010,7 @@ def test_alembic_0026_to_0027_upgrade_and_downgrade():
             {"pv": old_pv_id},
         )
 
-    command.upgrade(cfg, "0027")
+    command.upgrade(cfg, "0029")
     db = SessionLocal()
     try:
         pv = db.get(WsPaperVersion, old_pv_id)
@@ -1030,9 +1029,9 @@ def test_alembic_0026_to_0027_upgrade_and_downgrade():
     cols = {c["name"] for c in inspect(__import__("app.db.models", fromlist=["engine"]).engine).get_columns("ws_paper_scoring_item")}
     assert {"scoring_mode", "question_type", "reference_answer", "confirm_seq", "conflict_json"} <= cols
 
-    # 降级回 0026 再升回来（幂等）；结束时账本必须停在 head，
+    # 降级回 0028 再升回来（幂等）；结束时账本必须停在 head，
     # 防止后续测试模块 create_all（head 形态）与账本脱节
-    command.downgrade(cfg, "0026")
+    command.downgrade(cfg, "0028")
     command.upgrade(cfg, ALEMBIC_HEAD)
     with __import__("app.db.models", fromlist=["engine"]).engine.connect() as conn:
         assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD

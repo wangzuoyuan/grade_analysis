@@ -405,7 +405,7 @@ export function TeachingItemAnalysisPanel({
       setError('先建卷需要至少一个题项（每行：标签|题号|组名，题号/组名可省略）')
       return
     }
-    setBusy(true)
+    setActionBusy(true)
     setError(null)
     try {
       const items = labels.map((line) => {
@@ -432,7 +432,7 @@ export function TeachingItemAnalysisPanel({
     } catch (err) {
       setError(apiErrorMessage(err))
     } finally {
-      setBusy(false)
+      setActionBusy(false)
     }
   }
 
