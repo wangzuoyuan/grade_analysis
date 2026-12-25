@@ -850,6 +850,113 @@ def test_paper_max_zero_or_negative_rejected(client):
     assert r.status_code == 404
 
 
+def test_revision_breaking_paper_total_unconfirms_paper_and_reconfirm_flow(client):
+    """P1 回归：已确认整卷后修订分值造成总分冲突，必须自动撤销整卷确认、清空确认时间并支持修正后重新确认。"""
+    db = SessionLocal()
+    try:
+        ay_id, cls_id, ev_id = _seed_teaching_exam(db, tag="p1-reconfirm")
+    finally:
+        db.close()
+
+    # 1. 创建单题卷
+    r = client.post(
+        f"{API}/papers/create",
+        json={
+            "academic_year_id": ay_id,
+            "teaching_class_id": cls_id,
+            "exam_key": f"ev:{ev_id}",
+            "items": [{"source_label": "第1题", "question_no": "1"}],
+        },
+    )
+    assert r.status_code == 200, r.text
+    pv_id = r.json()["paper_version_id"]
+    init_review = _review(client, pv_id, ay_id, cls_id)
+    rev = init_review["paper_version"]["revision_counter"]
+    item_id = init_review["items"][0]["item_id"]
+
+    # 2. 确认题目 3 分、全卷总分 3 分、整卷确认
+    r = client.post(
+        f"{API}/papers/{pv_id}/items/confirm",
+        json={
+            "base_revision": rev,
+            "items": [{"item_id": item_id, "max_points": 3, "max_points_source": "paper"}],
+        },
+    )
+    assert r.status_code == 200, r.text
+    rev = r.json()["revision"]
+
+    r = client.post(
+        f"{API}/papers/{pv_id}/paper-max/confirm",
+        json={"base_revision": rev, "paper_max": 3, "source": "paper"},
+    )
+    assert r.status_code == 200 and r.json()["success"] is True, r.text
+    rev = r.json()["revision"]
+
+    r = client.post(f"{API}/papers/{pv_id}/confirm-paper", json={"base_revision": rev})
+    assert r.status_code == 200 and r.json()["success"] is True, r.text
+    assert r.json()["status"] == "confirmed"
+    rev = r.json()["revision"]
+
+    # 3. 以最新 revision 将该题改为 4 分（破坏与卷面 3 分的一致性）
+    r = client.post(
+        f"{API}/papers/{pv_id}/items/confirm",
+        json={
+            "base_revision": rev,
+            "items": [{"item_id": item_id, "max_points": 4, "max_points_source": "teacher"}],
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["paper_status"] == "draft"
+    assert body["paper_unconfirmed"] is True
+    assert body["paper_recheck_warning"]
+    assert any(p["code"] == "total_mismatch" for p in body["paper_problems"])
+    rev = body["revision"]
+
+    # 4. 核对页反映整卷已回 draft、confirmed_at 清空、computed_total=4 且 paper_max_match=False
+    review = _review(client, pv_id, ay_id, cls_id)
+    assert review["paper_version"]["status"] == "draft"
+    assert review["paper_version"]["confirmed_at"] is None
+    assert review["summary"]["computed_total"] == 4
+    assert review["summary"]["paper_max_match"] is False
+    db = SessionLocal()
+    try:
+        logs = (
+            db.query(WsPaperRevisionLog)
+            .filter(WsPaperRevisionLog.paper_version_id == pv_id)
+            .all()
+        )
+        assert any(
+            log.action == "paper_unconfirmed" and (log.detail_json or {}).get("cascade") is True
+            for log in logs
+        )
+    finally:
+        db.close()
+
+    # 5. 未修正前再次整卷确认应被拒绝（total_mismatch）
+    r = client.post(f"{API}/papers/{pv_id}/confirm-paper", json={"base_revision": rev})
+    assert r.status_code == 200 and r.json()["success"] is False
+    assert any(p["code"] == "total_mismatch" for p in r.json()["problems"])
+
+    # 6. 修订全卷总分为 4 分后重新整卷确认成功
+    r = client.post(
+        f"{API}/papers/{pv_id}/paper-max/confirm",
+        json={"base_revision": rev, "paper_max": 4, "source": "teacher"},
+    )
+    assert r.status_code == 200 and r.json()["success"] is True, r.text
+    rev = r.json()["revision"]
+
+    r = client.post(f"{API}/papers/{pv_id}/confirm-paper", json={"base_revision": rev})
+    assert r.status_code == 200 and r.json()["success"] is True, r.text
+    assert r.json()["status"] == "confirmed"
+
+    review_after = _review(client, pv_id, ay_id, cls_id)
+    assert review_after["paper_version"]["status"] == "confirmed"
+    assert review_after["paper_version"]["confirmed_at"] is not None
+    assert review_after["summary"]["computed_total"] == 4
+    assert review_after["summary"]["paper_max_match"] is True
+
+
 def test_alembic_0026_to_0027_upgrade_and_downgrade():
     """旧库（0026，含 D2 试卷表但无确认字段）升级到 0027 补列；降级回 0026 幂等。
 

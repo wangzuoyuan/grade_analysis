@@ -1137,8 +1137,20 @@ def confirm_paper_items(
                     }
                 )
 
+        paper_unconfirmed = False
+        paper_problems: list[dict[str, Any]] = []
+        paper_recheck_warning: Optional[str] = None
+        if confirmed_any:
+            paper_unconfirmed, paper_problems, paper_recheck_warning = (
+                _invalidate_paper_confirmation_if_broken(
+                    db, pv, actor_teacher_id=ctx.teacher_id, request_id=rid
+                )
+            )
+
         if confirmed_any or to_mark:
-            _bump_revision(db, pv, req.base_revision, stats_stale=revised_any)
+            _bump_revision(
+                db, pv, req.base_revision, stats_stale=revised_any or paper_unconfirmed
+            )
             db.commit()
         else:
             db.rollback()
@@ -1150,10 +1162,14 @@ def confirm_paper_items(
         "success": True,
         "paper_version_id": pv.id,
         "revision": pv.revision_counter,
+        "paper_status": pv.status,
+        "paper_unconfirmed": paper_unconfirmed,
+        "paper_recheck_warning": paper_recheck_warning,
+        "paper_problems": paper_problems,
         "results": final_results,
         "confirmed_count": sum(1 for r in final_results if r["status"] == "confirmed"),
         "rejected_count": sum(1 for r in final_results if r["status"] == "rejected"),
-        "stats_refresh_needed": revised_any,
+        "stats_refresh_needed": revised_any or paper_unconfirmed,
         "revised_item_ids": revised_item_ids,
     }
 
@@ -1266,8 +1282,18 @@ def confirm_paper_groups(
             results.append(
                 {"group_key": g.group_key, "status": "confirmed", "confirm_seq": g.confirm_seq}
             )
+        paper_unconfirmed = False
+        paper_problems: list[dict[str, Any]] = []
+        paper_recheck_warning: Optional[str] = None
         if confirmed_any:
-            _bump_revision(db, pv, req.base_revision, stats_stale=revised_any)
+            paper_unconfirmed, paper_problems, paper_recheck_warning = (
+                _invalidate_paper_confirmation_if_broken(
+                    db, pv, actor_teacher_id=ctx.teacher_id, request_id=rid
+                )
+            )
+            _bump_revision(
+                db, pv, req.base_revision, stats_stale=revised_any or paper_unconfirmed
+            )
             db.commit()
         else:
             db.rollback()
@@ -1279,10 +1305,14 @@ def confirm_paper_groups(
         "success": True,
         "paper_version_id": pv.id,
         "revision": pv.revision_counter,
+        "paper_status": pv.status,
+        "paper_unconfirmed": paper_unconfirmed,
+        "paper_recheck_warning": paper_recheck_warning,
+        "paper_problems": paper_problems,
         "results": results,
         "confirmed_count": sum(1 for r in results if r["status"] == "confirmed"),
         "rejected_count": sum(1 for r in results if r["status"] == "rejected"),
-        "stats_refresh_needed": revised_any,
+        "stats_refresh_needed": revised_any or paper_unconfirmed,
     }
 
 
@@ -1386,20 +1416,12 @@ def confirm_paper_max(
 # ─────────────────────────────────────────────────────────────
 
 
-@router.post("/papers/{paper_version_id}/confirm-paper")
-@domain_endpoint
-def confirm_paper(paper_version_id: int, req: ConfirmPaperReq, db: Session = Depends(get_db)):
-    """整卷确认：复核每个原分只计一次、已知子项合计、分组覆盖、特殊计分与全卷总分。
-
-    未确认项不阻塞整卷确认，但不能进入正式统计（overview confirmed_only）。
-    """
-    ctx = _teaching_ctx(db, None, None)
-    pv = _load_paper_in_scope(db, ctx, paper_version_id)
-    _check_base_revision(pv, req.base_revision)
-    _check_request_id_once(db, pv.id, req.request_id)
-
-    items = db.query(WsPaperScoringItem).filter(WsPaperScoringItem.paper_version_id == pv.id).all()
-    groups = db.query(WsPaperItemGroup).filter(WsPaperItemGroup.paper_version_id == pv.id).all()
+def _evaluate_paper_confirmation(
+    pv: WsPaperVersion,
+    items: list[WsPaperScoringItem],
+    groups: list[WsPaperItemGroup],
+) -> tuple[list[dict[str, Any]], bool, Optional[float]]:
+    """按当前版本复核整卷确认条件：每个原分只计一次、已知子项合计、分组覆盖、特殊计分与全卷总分。"""
     items_by_item_id = {it.item_id: it for it in items}
     problems: list[dict[str, Any]] = []
 
@@ -1418,7 +1440,11 @@ def confirm_paper(paper_version_id: int, req: ConfirmPaperReq, db: Session = Dep
                     }
                 )
             seen_member[iid] = g.group_key
-    item_col_indexes = {it.source_col_index for it in items if it.source_col_index is not None and it.source_col_index >= 0}
+    item_col_indexes = {
+        it.source_col_index
+        for it in items
+        if it.source_col_index is not None and it.source_col_index >= 0
+    }
     for g in groups:
         if g.source_col_index is not None and g.source_col_index in item_col_indexes:
             problems.append(
@@ -1441,7 +1467,10 @@ def confirm_paper(paper_version_id: int, req: ConfirmPaperReq, db: Session = Dep
         mode = it.scoring_mode or "regular"
         if it.is_optional and mode == "regular":
             problems.append(
-                {"code": "scoring_mode_conflict", "detail": f"计分项 {it.item_id} 标记选做但计分模式仍为 regular"}
+                {
+                    "code": "scoring_mode_conflict",
+                    "detail": f"计分项 {it.item_id} 标记选做但计分模式仍为 regular",
+                }
             )
 
     # 5. 全卷总分（可核对时）
@@ -1461,6 +1490,60 @@ def confirm_paper(paper_version_id: int, req: ConfirmPaperReq, db: Session = Dep
                     "detail": f"全卷总分不一致：分项合计 {computed:g} 与全卷总分 {pv.paper_max:g} 不同；请调整后重试",
                 }
             )
+
+    return problems, verifiable, computed
+
+
+def _invalidate_paper_confirmation_if_broken(
+    db: Session,
+    pv: WsPaperVersion,
+    *,
+    actor_teacher_id: int,
+    request_id: Optional[str],
+) -> tuple[bool, list[dict[str, Any]], Optional[str]]:
+    """若整卷原已确认，但在修订后破坏整卷确认条件，则自动撤销整卷确认并提示重新核对。"""
+    if pv.status != "confirmed":
+        return False, [], None
+    db.flush()
+    items = db.query(WsPaperScoringItem).filter(WsPaperScoringItem.paper_version_id == pv.id).all()
+    groups = db.query(WsPaperItemGroup).filter(WsPaperItemGroup.paper_version_id == pv.id).all()
+    problems, _, _ = _evaluate_paper_confirmation(pv, items, groups)
+    if not problems:
+        return False, [], None
+    pv.status = "draft"
+    pv.confirmed_at = None
+    reason = "修订后破坏整卷确认条件，已自动撤销整卷确认，请处理问题后重新核对并确认整卷"
+    db.add(
+        WsPaperRevisionLog(
+            paper_version_id=pv.id,
+            action="paper_unconfirmed",
+            actor_teacher_id=actor_teacher_id,
+            detail_json={
+                "request_id": request_id,
+                "cascade": True,
+                "reason": reason,
+                "problems": problems,
+            },
+        )
+    )
+    return True, problems, reason
+
+
+@router.post("/papers/{paper_version_id}/confirm-paper")
+@domain_endpoint
+def confirm_paper(paper_version_id: int, req: ConfirmPaperReq, db: Session = Depends(get_db)):
+    """整卷确认：复核每个原分只计一次、已知子项合计、分组覆盖、特殊计分与全卷总分。
+
+    未确认项不阻塞整卷确认，但不能进入正式统计（overview confirmed_only）。
+    """
+    ctx = _teaching_ctx(db, None, None)
+    pv = _load_paper_in_scope(db, ctx, paper_version_id)
+    _check_base_revision(pv, req.base_revision)
+    _check_request_id_once(db, pv.id, req.request_id)
+
+    items = db.query(WsPaperScoringItem).filter(WsPaperScoringItem.paper_version_id == pv.id).all()
+    groups = db.query(WsPaperItemGroup).filter(WsPaperItemGroup.paper_version_id == pv.id).all()
+    problems, verifiable, computed = _evaluate_paper_confirmation(pv, items, groups)
 
     confirmed_count = sum(1 for it in items if it.review_status == "confirmed")
     if problems:
@@ -1713,6 +1796,7 @@ def add_manual_item(
         .filter(WsPaperScoringItem.paper_version_id == pv.id)
         .all()
     )
+    rid = (req.request_id or "").strip() or None
     try:
         row = _create_manual_item_row(db, pv, req.item, existing_ids=existing_ids)
         db.flush()
@@ -1722,14 +1806,19 @@ def add_manual_item(
                 action="item_manual_added",
                 actor_teacher_id=ctx.teacher_id,
                 detail_json={
-                    "request_id": (req.request_id or "").strip() or None,
+                    "request_id": rid,
                     "item_id": row.item_id,
                     "source_label": row.source_label,
                     "group_key": row.group_key,
                 },
             )
         )
-        _bump_revision(db, pv, req.base_revision, stats_stale=False)
+        paper_unconfirmed, paper_problems, paper_recheck_warning = (
+            _invalidate_paper_confirmation_if_broken(
+                db, pv, actor_teacher_id=ctx.teacher_id, request_id=rid
+            )
+        )
+        _bump_revision(db, pv, req.base_revision, stats_stale=paper_unconfirmed)
         db.commit()
     except Exception:
         db.rollback()
@@ -1738,6 +1827,10 @@ def add_manual_item(
         "success": True,
         "paper_version_id": pv.id,
         "revision": pv.revision_counter,
+        "paper_status": pv.status,
+        "paper_unconfirmed": paper_unconfirmed,
+        "paper_recheck_warning": paper_recheck_warning,
+        "paper_problems": paper_problems,
         "item_id": row.item_id,
         "review_status": row.review_status,
     }
