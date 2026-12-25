@@ -816,7 +816,36 @@ def test_empty_scoring_items_rejected_preserves_previous_import(client):
     assert c_ign.status_code == 422, c_ign.text
     assert _class_state(imp1_id) == base
 
-    # 3) 真实零分的合法导入仍正常通过
+    # 3a) 有有效题头与匹配学生，但小题分全空白（复审 23ff153 复现场景）
+    wb_blank = Workbook()
+    ws_b = wb_blank.active
+    ws_b.append(["学号", "姓名", "总分", "16(3)", "17(2)"])
+    ws_b.append(["0001", "张三", 88, None, None])
+    p_blank = _preview_reuse_request(client, c1_id, ay_id, exam_key, pv_id, _wb_bytes(wb_blank), filename="全空白.xlsx")
+    assert p_blank.status_code == 200, p_blank.text
+    pb_data = p_blank.json()
+    assert pb_data["summary"]["matched_count"] == 1
+    assert pb_data["summary"]["held_count"] == 0
+    assert any("未检测到任何有效小题分" in w for w in pb_data["warnings"])
+
+    c_blank = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": pb_data["token"]})
+    assert c_blank.status_code == 422, c_blank.text
+    assert "不包含任何有效小题分" in c_blank.json()["detail"]
+    assert _class_state(imp1_id) == base
+
+    # 3b) 有有效题头与匹配学生，但小题分全为非法文本
+    wb_inv = Workbook()
+    ws_i = wb_inv.active
+    ws_i.append(["学号", "姓名", "总分", "16(3)", "17(2)"])
+    ws_i.append(["0001", "张三", 88, "abc", "N/A"])
+    p_inv = _preview_reuse_request(client, c1_id, ay_id, exam_key, pv_id, _wb_bytes(wb_inv), filename="全非法.xlsx")
+    assert p_inv.status_code == 200, p_inv.text
+    assert any("未检测到任何有效小题分" in w for w in p_inv.json()["warnings"])
+    c_inv = client.post("/api/v1/teaching/item-analysis/confirm", json={"token": p_inv.json()["token"]})
+    assert c_inv.status_code == 422, c_inv.text
+    assert _class_state(imp1_id) == base
+
+    # 4) 真实零分的合法导入仍正常通过
     wb_zero = Workbook()
     ws_z = wb_zero.active
     ws_z.append(["学号", "姓名", "总分", "16(3)", "17(2)"])

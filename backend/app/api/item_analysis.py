@@ -456,6 +456,27 @@ async def preview_item_import(
         warnings.append("未识别到任何计分项（可能仅含总分列或全部计分列被忽略），确认入库将被拒绝")
         if reuse_info is not None:
             reuse_info["complete"] = False
+    else:
+        mapped_item_ids = (
+            {iid for iid, tid in (reuse_info.get("item_to_target") or {}).items() if tid}
+            if reuse_info is not None
+            else {it.item_id for it in parsed.items}
+        )
+        committed_matched = [
+            s
+            for s in matched_students
+            if s["match_status"] == "matched" and s["row_status"] == "committed"
+        ]
+        if committed_matched and not any(
+            iid in mapped_item_ids
+            and iv.get("score_status") in ("scored", "zero")
+            and iv.get("score") is not None
+            for s in committed_matched
+            for iid, iv in (s.get("item_values") or {}).items()
+        ):
+            warnings.append(
+                "已匹配的可提交学生行中未检测到任何有效小题分（全为空白或非法值），复用确认将被拒绝"
+            )
 
     summary = {
         "total_rows": len(matched_students),
@@ -682,6 +703,18 @@ def confirm_item_import(req: ItemImportConfirmReq, db: Session = Depends(get_db)
                 raise InvalidScopeParam(
                     "复用导入预览中没有任何可匹配的学生行（matched 且未暂缓），"
                     "已阻止确认：请核对文件中的学号/姓名与班级名册，避免清空同班已有成绩"
+                )
+            has_valid_score = any(
+                src_iid in item_id_to_db_id
+                and iv.get("score_status") in ("scored", "zero")
+                and iv.get("score") is not None
+                for s in matched_rows
+                for src_iid, iv in (s.get("item_values") or {}).items()
+            )
+            if not has_valid_score:
+                raise InvalidScopeParam(
+                    "已匹配的可提交学生行中不包含任何有效小题分（全为空白或非法值），"
+                    "已阻止确认：请核对小题分列内容，避免清空同班已有成绩"
                 )
             action_name = "annotation_reused"
         else:
