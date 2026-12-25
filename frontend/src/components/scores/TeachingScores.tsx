@@ -52,6 +52,7 @@ import {
 } from '@/components/ui/tooltip'
 import { ExamSelect } from './ExamSelect'
 import { ScoreYearPicker } from './ScoreYearPicker'
+import { TeachingItemAnalysisPanel } from './TeachingItemAnalysisPanel'
 import { TeachingStudentDetails } from './TeachingStudentDetails'
 import { ClassScopePicker } from '@/components/ClassScopePicker'
 import { analysisScopeQuery, formatScore, scoreBasisLabel, sortExamsDesc } from './shared'
@@ -352,6 +353,7 @@ export function TeachingScores() {
   const [examsError, setExamsError] = useState<string | null>(null)
   const [examNonce, setExamNonce] = useState(0)
   const [selectedExam, setSelectedExam] = useState<string | null>(null)
+  const [showItemAnalysis, setShowItemAnalysis] = useState(false)
 
   // 当前考试的单科统计 / 学生明细
   const [stats, setStats] = useState<TeachingStatsResponse | null>(null)
@@ -668,6 +670,29 @@ export function TeachingScores() {
           ? `第 ${String(stats.rank_min)} 名`
           : `第 ${String(stats.rank_min)} ~ ${String(stats.rank_max)} 名`
 
+  if (showItemAnalysis && selectedExam) {
+    const teachingClasses = (bands?.classes ?? [])
+      .filter((c): c is typeof c & { teaching_class_id: number } => c.teaching_class_id != null)
+      .map((c) => ({
+        id: c.teaching_class_id,
+        label: c.class_label,
+      }))
+    const defaultClassId =
+      typeof filter.teaching_class_id === 'number'
+        ? filter.teaching_class_id
+        : (teachingClasses[0]?.id ?? null)
+    return (
+      <TeachingItemAnalysisPanel
+        examKey={selectedExam}
+        examLabel={selectedExamLabel ?? selectedExam}
+        academicYearId={filter.academic_year_id ?? null}
+        classes={teachingClasses}
+        defaultClassId={defaultClassId}
+        onBack={() => setShowItemAnalysis(false)}
+      />
+    )
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -680,17 +705,17 @@ export function TeachingScores() {
         <div className="flex flex-wrap items-center gap-2">
           {/* 分班查看：选中即切换全页统计/成绩表/相关性的教学班范围 */}
           <ClassScopePicker />
-          {/* 预留 D2（#18）小题分析入口插槽，避免后续重复重排导航 */}
+          {/* D2（#18）小题分析入口 */}
           <Button
             variant="outline"
             size="sm"
-            disabled
+            disabled={!selectedExam}
             data-slot="teaching-item-analysis-entry"
-            title="小题分析入口预留（将由 D2 逐卷导入模块接入）"
-            className="text-slate-400"
+            title={selectedExam ? '进入本场考试的小题分导入与分析' : '请先选择一场考试'}
+            onClick={() => setShowItemAnalysis(true)}
           >
             <FileQuestion className="h-4 w-4" />
-            小题分析（即将开放）
+            小题分析
           </Button>
           <Button
             variant="outline"

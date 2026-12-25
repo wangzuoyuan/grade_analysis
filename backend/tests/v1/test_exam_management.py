@@ -223,6 +223,25 @@ def test_expired_token_and_old_import_token_rejected(client,world):
     assert confirm(client,p).status_code==409
 
 
+def test_item_score_preview_invalidated_on_exam_delete(client,world):
+    from app.db import workspace_models as w
+    db=world.db
+    def isb(exam_name):
+        return w.ImportBatch(token=uuid4().hex,data_domain='teaching',
+            scope_json=json.dumps({'kind':'item_score_import','academic_year_id':world.ay,
+                'subject':'物理','teaching_class_id':world.ta,'exam_name':exam_name,
+                'exam_event_id':None,'paper_variant':'main','cache_path':'/tmp/d2-cache.json'}))
+    batch=isb('合成管理考'); other=isb('合成另场')
+    db.add_all([batch,other]); db.commit()
+    p=preview(client,world)
+    assert p['pending_imports']==1
+    assert confirm(client,p).status_code==200
+    db.expire_all()
+    assert db.get(w.ImportBatch,batch.id).status=='invalidated'
+    # 其他考试的预览凭据不受影响
+    assert db.get(w.ImportBatch,other.id).status=='pending'
+
+
 def test_existing_legacy_rows_adopted_by_unique_platform_exam(client,world):
     from app.db.workspace_models import ScoreFact
     world.db.get(ScoreFact,world.facts[0]).teaching_exam_id=None
