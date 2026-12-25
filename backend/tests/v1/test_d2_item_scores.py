@@ -1216,3 +1216,10 @@ def test_alembic_0027_to_0028_upgrade_and_downgrade():
         "ws_paper_revision_log",
     ):
         assert expected in tables
+
+    # 恢复到 head：迁移测试结束时账本必须与最新迁移一致——共享测试库的
+    # isolated_module_schema 只重建业务表（create_all 按 head 形态）而保留
+    # alembic_version 账本；若本模块把账本留在非 head，后续模块调用
+    # ensure_app_schema 会把 head 迁移重放到「已是 head 形态」的表上，
+    # 报 duplicate column 并连锁失败（D3 引入 0027 后暴露）。
+    command.upgrade(cfg, "head")

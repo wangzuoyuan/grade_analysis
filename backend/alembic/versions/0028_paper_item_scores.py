@@ -2,8 +2,13 @@
 import sqlalchemy as sa
 from alembic import op
 
+<<<<<<<< HEAD:backend/alembic/versions/0028_paper_item_scores.py
 revision = "0028"
 down_revision = "0027"  # 0027 已被 #43（作业内容与批次）合入 main 占用，本迁移顺延至其后
+========
+revision = "0026"
+down_revision = "0025"
+>>>>>>>> dedbeaf (feat(item-analysis): [D3] 共用题目核对页与人工录入，确认分值证据、题号映射和知识点 (#19)):backend/alembic/versions/0026_paper_item_scores.py
 branch_labels = depends_on = None
 
 

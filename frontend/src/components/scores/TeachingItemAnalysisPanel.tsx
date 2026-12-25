@@ -1,21 +1,34 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { AlertCircle, ArrowLeft, CheckCircle2, FileSpreadsheet, RotateCcw, Upload } from 'lucide-react'
+import { AlertCircle, ArrowLeft, CheckCircle2, ClipboardList, FileSpreadsheet, RotateCcw, Upload } from 'lucide-react'
 
 import {
+  addManualItem,
   confirmItemScoreImport,
+  confirmPaperGroups,
+  confirmPaperItems,
+  confirmPaperMax,
+  confirmWholePaper,
+  createPaperManually,
   fetchItemAnalysisOverview,
+  fetchPaperReview,
   previewItemScoreImport,
   revertItemClassImport,
+  unconfirmPaper,
+  type ConfirmResponse,
+  type ItemConfirmEntryPayload,
   type ItemImportPreviewResponse,
   type ItemOverviewResponse,
+  type PaperReviewResponse,
+  type PointsSource,
 } from '@/lib/item-analysis-api'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { PaperItemReviewPanel } from '@/components/scores/PaperItemReviewPanel'
 
 const ROLE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'item_score', label: '计分项（得分）' },
@@ -85,6 +98,13 @@ export function TeachingItemAnalysisPanel({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
+  // D3 (#19)：题目核对与人工录入
+  const [showReview, setShowReview] = useState(false)
+  const [review, setReview] = useState<PaperReviewResponse | null>(null)
+  const [reviewBusy, setReviewBusy] = useState(false)
+  const [reviewError, setReviewError] = useState<string | null>(null)
+  const [manualLabels, setManualLabels] = useState('')
+  const [manualVariant, setManualVariant] = useState('main')
 
   // 用户显式切换过教学班后，父组件异步到达的默认班不再覆盖该选择
   // （多班教师必须能在面板内切换导入/查看班级，#39 复审）
@@ -239,6 +259,180 @@ export function TeachingItemAnalysisPanel({
       setError(apiErrorMessage(err))
     } finally {
       setActionBusy(false)
+    }
+  }
+
+  // ── D3 (#19) 题目核对与人工录入 ──
+
+  async function loadReview(paperVersionId: number) {
+    setReviewBusy(true)
+    setReviewError(null)
+    try {
+      const res = await fetchPaperReview({
+        paperVersionId,
+        academicYearId,
+        teachingClassId: selectedClassId,
+      })
+      setReview(res)
+    } catch (err) {
+      setReviewError(apiErrorMessage(err))
+    } finally {
+      setReviewBusy(false)
+    }
+  }
+
+  function openReview() {
+    const pv = overview?.selected_paper_version
+    if (!pv) return
+    setShowReview(true)
+    loadReview(pv.id)
+  }
+
+  function toConfirmResults(res: ConfirmResponse): { confirmed: number; rejected: number; messages: string[] } {
+    const messages: string[] = []
+    for (const r of res.results ?? []) {
+      if (r.status === 'rejected' && r.message) messages.push(`${r.item_id}：${r.message}`)
+    }
+    if (res.message) messages.push(res.message)
+    return {
+      confirmed: res.confirmed_count ?? 0,
+      rejected: res.rejected_count ?? 0,
+      messages,
+    }
+  }
+
+  async function handleConfirmItems(payload: {
+    items: ItemConfirmEntryPayload[]
+    onlyConfident: boolean
+    requestId: string
+    scope?: { question_no_from: string; question_no_to: string }
+    defaults?: Partial<Omit<ItemConfirmEntryPayload, 'item_id'>>
+  }) {
+    if (!review) throw new Error('核对数据已失效，请刷新')
+    const res = await confirmPaperItems({
+      paperVersionId: review.paper_version.id,
+      baseRevision: review.paper_version.revision_counter,
+      requestId: payload.requestId,
+      onlyConfident: payload.onlyConfident,
+      scope: payload.scope,
+      defaults: payload.defaults,
+      items: payload.items,
+    })
+    return toConfirmResults(res)
+  }
+
+  async function handleConfirmGroup(payload: {
+    groupKey: string
+    maxPoints: number
+    source: PointsSource
+    evidence: string
+    requestId: string
+  }) {
+    if (!review) throw new Error('核对数据已失效，请刷新')
+    const res = await confirmPaperGroups({
+      paperVersionId: review.paper_version.id,
+      baseRevision: review.paper_version.revision_counter,
+      requestId: payload.requestId,
+      groups: [
+        {
+          group_key: payload.groupKey,
+          max_points: payload.maxPoints,
+          max_points_source: payload.source,
+          max_points_evidence: payload.evidence || null,
+        },
+      ],
+    })
+    const rejected = (res.results ?? []).find((r) => r.status === 'rejected')
+    if (rejected) return { ok: false, message: rejected.message }
+    return { ok: true, message: '题组满分已确认（子项齐全时合计必须相等）。' }
+  }
+
+  async function handleConfirmPaperMax(payload: {
+    paperMax: number
+    source: PointsSource
+    evidence: string
+    requestId: string
+  }) {
+    if (!review) throw new Error('核对数据已失效，请刷新')
+    const res = await confirmPaperMax({
+      paperVersionId: review.paper_version.id,
+      baseRevision: review.paper_version.revision_counter,
+      requestId: payload.requestId,
+      paperMax: payload.paperMax,
+      source: payload.source,
+      evidence: payload.evidence || null,
+    })
+    if (!res.success) return { ok: false, message: res.message }
+    return {
+      ok: true,
+      message: res.verifiable ? '全卷总分已确认（可核对一致）。' : `全卷总分已确认（${res.skip_reason ?? '未核对'}）。`,
+    }
+  }
+
+  async function handleConfirmPaper() {
+    if (!review) throw new Error('核对数据已失效，请刷新')
+    const res = await confirmWholePaper({
+      paperVersionId: review.paper_version.id,
+      baseRevision: review.paper_version.revision_counter,
+    })
+    if (!res.success) {
+      const problems = (res.problems ?? []).map((p) => p.detail ?? p.message).filter(Boolean)
+      throw new Error(problems.length > 0 ? problems.join('；') : (res.message ?? '整卷确认未通过'))
+    }
+    return {
+      ok: true,
+      message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认（服务端复核通过）。',
+    }
+  }
+
+  async function handleUnconfirm(payload: { itemIds: string[]; requestId: string }) {
+    if (!review) throw new Error('核对数据已失效，请刷新')
+    const res = await unconfirmPaper({
+      paperVersionId: review.paper_version.id,
+      baseRevision: review.paper_version.revision_counter,
+      requestId: payload.requestId,
+      itemIds: payload.itemIds,
+    })
+    return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效，统计刷新已通知。' }
+  }
+
+  async function handleCreatePaper() {
+    const labels = manualLabels
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+    if (labels.length === 0 || selectedClassId == null) {
+      setError('先建卷需要至少一个题项（每行：标签|题号|组名，题号/组名可省略）')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const items = labels.map((line) => {
+        const [source_label, question_no, group_key, group_label] = line.split('|').map((s) => s.trim())
+        return {
+          source_label,
+          question_no: question_no || null,
+          group_key: group_key || null,
+          group_label: group_label || null,
+        }
+      })
+      const res = await createPaperManually({
+        examKey,
+        teachingClassId: selectedClassId,
+        academicYearId,
+        paperVariant: manualVariant.trim() || 'main',
+        items,
+      })
+      setManualLabels('')
+      setNotice(`已创建试卷草稿 v${String(res.version_no)}（${String(res.item_count)} 项），可在成绩导入时复用该卷绑定成绩。`)
+      setShowReview(true)
+      await loadReview(res.paper_version_id)
+      setNonce((n) => n + 1)
+    } catch (err) {
+      setError(apiErrorMessage(err))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -482,6 +676,78 @@ export function TeachingItemAnalysisPanel({
         </Card>
       ) : null}
 
+      {/* D3 (#19)：先建卷标注（无成绩文件），后续导入复用绑定成绩 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ClipboardList className="h-4 w-4 text-brand-600" />
+            先建卷标注（无成绩文件）
+          </CardTitle>
+          <CardDescription>
+            不用 AI 也能完成录入：每行一个题项，格式「标签|题号|组名|组显示名」（题号/组名可省略）。
+            同组名自动聚合成题组（如整题 8 分、两问无明细）；创建后在成绩导入时选择「复用同卷标注」绑定成绩。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-end gap-3">
+          <label className="space-y-1 text-xs">
+            <span className="font-medium text-slate-600">卷别</span>
+            <input
+              aria-label="先建卷卷别"
+              value={manualVariant}
+              onChange={(e) => setManualVariant(e.target.value)}
+              className="w-24 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-sm"
+            />
+          </label>
+          <label className="grow space-y-1 text-xs">
+            <span className="font-medium text-slate-600">题项清单（每行一个）</span>
+            <textarea
+              aria-label="先建卷题项清单"
+              value={manualLabels}
+              onChange={(e) => setManualLabels(e.target.value)}
+              rows={3}
+              placeholder={'第1题|1\n第2题|2\n第8题(1)|8|g8|第8题\n第8题(2)|8|g8'}
+              className="w-full rounded-md border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs"
+            />
+          </label>
+          <Button size="sm" variant="outline" disabled={busy || selectedClassId == null} onClick={handleCreatePaper}>
+            创建试卷草稿
+          </Button>
+        </CardContent>
+      </Card>
+
+      {/* D3 (#19)：题目核对与人工录入（共用核对页） */}
+      {overview?.selected_paper_version ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-slate-500">
+            当前试卷 v{String(overview.selected_paper_version.version_no)}（{overview.selected_paper_version.status === 'confirmed' ? '整卷已确认' : '草稿'}），
+            未确认项不能进入正式统计；满分、题号映射与考点在核对页人工确认后方可进入。
+          </p>
+          <Button size="sm" variant="default" onClick={openReview} data-slot="teaching-item-review-entry">
+            <ClipboardList className="h-4 w-4" />
+            题目核对与人工录入
+          </Button>
+        </div>
+      ) : null}
+
+      {showReview && review ? (
+        <PaperItemReviewPanel
+          review={review}
+          busy={reviewBusy}
+          onReload={() => loadReview(review.paper_version.id)}
+          onConfirmItems={handleConfirmItems}
+          onConfirmGroup={handleConfirmGroup}
+          onConfirmPaperMax={handleConfirmPaperMax}
+          onConfirmPaper={handleConfirmPaper}
+          onUnconfirm={handleUnconfirm}
+        />
+      ) : null}
+      {showReview && reviewError ? (
+        <div className="flex items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{reviewError}</span>
+        </div>
+      ) : null}
+
       {/* 已入库概览：实得分与作答分布（无试卷也可用） */}
       <Card>
         <CardHeader>
@@ -506,7 +772,7 @@ export function TeachingItemAnalysisPanel({
             {loadingOverview
               ? '正在加载…'
               : overview?.selected_paper_version
-                ? `当前卷别：${overview.selected_paper_version.paper_variant} · v${String(overview.selected_paper_version.version_no)}（满分待 D3/试卷核对确认）`
+                ? `当前卷别：${overview.selected_paper_version.paper_variant} · v${String(overview.selected_paper_version.version_no)}（${overview.selected_paper_version.status === 'confirmed' ? '整卷已确认' : '草稿：满分、题号映射与考点待核对页人工确认'}）`
                 : '当前考试尚未导入小题分表。'}
           </CardDescription>
         </CardHeader>
