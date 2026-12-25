@@ -809,3 +809,311 @@ test('PR #51 r3 P2: late confirm 409 from closed session never clears new dialog
   assert.ok(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-assign-success'))
   h.unmount()
 })
+
+// ───────────────────── 四轮复审：同窗口内切班 / 切卷，旧确认回包不干扰新预览 ─────────────────────
+
+function createEntryCardHarness(apiMocks) {
+  const states = []
+  const refs = []
+  const effects = []
+  let sIdx = 0
+  let rIdx = 0
+  let eIdx = 0
+  let lastTree = null
+  let lastProps = null
+
+  const depsEqual = (a, b) =>
+    Boolean(a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i])))
+
+  const reactStub = {
+    Fragment: Symbol('Fragment'),
+    createElement(type, props, ...children) {
+      return { type, props: { ...(props || {}), children } }
+    },
+    useState(init) {
+      const idx = sIdx++
+      if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+      const setState = (val) => {
+        states[idx] = typeof val === 'function' ? val(states[idx]) : val
+      }
+      return [states[idx], setState]
+    },
+    useRef(init) {
+      const idx = rIdx++
+      if (!(idx in refs)) refs[idx] = { current: init }
+      return refs[idx]
+    },
+    useMemo(factory, deps) {
+      const idx = rIdx++
+      const prev = refs[idx]
+      if (!prev || !depsEqual(prev.deps, deps)) {
+        const value = factory()
+        refs[idx] = { value, deps }
+        return value
+      }
+      return prev.value
+    },
+    useEffect(fn, deps) {
+      const idx = eIdx++
+      const prev = effects[idx]
+      const shouldRun = !prev || !depsEqual(prev.deps, deps)
+      effects[idx] = { fn, deps, shouldRun, cleanup: prev?.cleanup }
+    },
+  }
+
+  const jsxRuntimeStub = {
+    Fragment: reactStub.Fragment,
+    jsx: (type, props) => ({ type, props: props || {} }),
+    jsxs: (type, props) => ({ type, props: props || {} }),
+  }
+
+  class MockApiV1Error extends Error {
+    constructor(status, message) {
+      super(message)
+      this.status = status
+    }
+  }
+
+  const passthrough = (name) => (props) => ({ type: name, props: props || {} })
+  const tsxPath = fileURLToPath(
+    new URL('../src/components/homework/HomeworkCorrectionEntryCard.tsx', import.meta.url),
+  )
+  const transpiled = ts.transpileModule(ENTRY_CARD_SRC, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+    fileName: tsxPath,
+  }).outputText
+
+  const mod = { exports: {} }
+  const customRequire = (id) => {
+    if (id === 'react') return reactStub
+    if (id === 'react/jsx-runtime') return jsxRuntimeStub
+    if (id === 'lucide-react') {
+      return {
+        AlertCircle: passthrough('AlertCircle'),
+        CheckCircle2: passthrough('CheckCircle2'),
+        Loader2: passthrough('Loader2'),
+        RefreshCw: passthrough('RefreshCw'),
+      }
+    }
+    if (id === '@/components/link/error-text') {
+      return { apiErrorMessage: (e) => (e && e.message) || String(e) }
+    }
+    if (id === '@/components/ui/badge') return { Badge: passthrough('Badge') }
+    if (id === '@/components/ui/button') return { Button: passthrough('button') }
+    if (id === '@/components/ui/input') return { Input: passthrough('input') }
+    if (id === '@/components/ui/card') {
+      return {
+        Card: passthrough('Card'),
+        CardContent: passthrough('CardContent'),
+        CardDescription: passthrough('CardDescription'),
+        CardHeader: passthrough('CardHeader'),
+        CardTitle: passthrough('CardTitle'),
+      }
+    }
+    if (id === '@/lib/item-stats-api') {
+      return { formatScoreNum: (n) => (n == null ? '—' : String(n)) }
+    }
+    if (id === '@/lib/api-v1') {
+      return {
+        ApiV1Error: MockApiV1Error,
+        homeworkConfirm: apiMocks.homeworkConfirm ?? (async () => ({})),
+        homeworkPreview: apiMocks.homeworkPreview ?? (async () => ({})),
+        homeworkCorrectionPapers: apiMocks.homeworkCorrectionPapers,
+        homeworkCorrectionPreview: apiMocks.homeworkCorrectionPreview,
+        homeworkCorrectionCancelPreview: apiMocks.homeworkCorrectionCancelPreview,
+        homeworkCorrectionConfirm: apiMocks.homeworkCorrectionConfirm,
+      }
+    }
+    throw new Error(`Unexpected require in HomeworkCorrectionEntryCard test: ${id}`)
+  }
+
+  vm.runInNewContext(
+    `(function(require, module, exports){${transpiled}\n})`,
+    { console, Date, Promise, JSON, Set, Number, String, Boolean, Error },
+  )(customRequire, mod, mod.exports)
+
+  const Comp = mod.exports.HomeworkCorrectionEntryCard
+
+  function render(props) {
+    lastProps = props
+    sIdx = 0
+    rIdx = 0
+    eIdx = 0
+    lastTree = Comp(props)
+    for (const ef of effects) {
+      if (ef.shouldRun) {
+        ef.shouldRun = false
+        if (typeof ef.cleanup === 'function') ef.cleanup()
+        ef.cleanup = ef.fn()
+      }
+    }
+    return lastTree
+  }
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    render(lastProps)
+  }
+
+  function unmount() {
+    for (const ef of effects) {
+      if (typeof ef.cleanup === 'function') ef.cleanup()
+    }
+  }
+
+  return { render, rerender: () => render(lastProps), flushMicrotasks, unmount, getTree: () => lastTree, ApiV1Error: MockApiV1Error }
+}
+
+test('PR #51 r4 P2: CorrectionAssignDialog switching class in same window isolates late confirm success and 409', async () => {
+  for (const outcome of ['success', '409']) {
+    const deferredConfirm1 = createDeferred()
+    const cancelled = []
+    const createdIds = []
+
+    const h = createDialogHarness({
+      homeworkCorrectionPapers: async () => ({ papers: [] }),
+      homeworkCorrectionPreview: async (req) =>
+        makePreviewPayload({
+          token: req.teaching_class_id === 1 ? `tok-r4-d-c1-${outcome}` : `tok-r4-d-c2-${outcome}`,
+          teaching_class_id: req.teaching_class_id,
+          assigned_date: req.assigned_date,
+          initial_status: req.initial_status,
+        }),
+      homeworkCorrectionCancelPreview: async (tok) => {
+        cancelled.push(tok)
+        return { success: true }
+      },
+      homeworkCorrectionConfirm: (tok) => {
+        if (tok.includes('-c1-')) return deferredConfirm1.promise
+        return Promise.resolve({ assignment_id: 302, snapshot_version: 1, expected_count: 1, total_item_count: 1 })
+      },
+    })
+
+    h.render(makeBaseProps({ open: true, defaultTeachingClassId: 1, onCreated: (r) => createdIds.push(r.assignment_id) }))
+    h.rerender()
+
+    // 班级 1 预览并点击确认（不关闭弹窗）
+    await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn').props.onClick()
+    await h.flushMicrotasks()
+    const confirm1Promise = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn').props.onClick()
+    h.rerender()
+
+    // 同一窗口直接切换班级 2 并重新预览
+    findNode(h.getTree(), (n) => n.props?.id === 'corr-class').props.onChange({ target: { value: '2' } })
+    h.rerender()
+    assert.deepEqual(cancelled, [], 'submitted class-1 token must not be cancelled on class switch')
+
+    await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-preview-btn').props.onClick()
+    await h.flushMicrotasks()
+    assert.ok(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn'))
+
+    // 放行班级 1 的迟到确认结果（成功或真实 ApiV1Error(409)）
+    if (outcome === 'success') {
+      deferredConfirm1.resolve({ assignment_id: 301, snapshot_version: 1, expected_count: 1, total_item_count: 1 })
+    } else {
+      deferredConfirm1.reject(Object.assign(new Error('stale 409'), { status: 409 }))
+    }
+    await confirm1Promise
+    await h.flushMicrotasks()
+
+    assert.equal(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-assign-success'), null)
+    const btn2 = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'correction-confirm-btn')
+    assert.ok(btn2, `class-2 confirm button must remain visible after stale confirm ${outcome}`)
+    assert.equal(btn2.props.disabled, false)
+    assert.equal(findNode(h.getTree(), (n) => n.props?.id === 'corr-class').props.value, 2)
+    const staleErrNode = findNode(
+      h.getTree(),
+      (n) => typeof n.props?.children === 'string' && n.props.children.includes('请重新预览后再确认'),
+    )
+    assert.equal(staleErrNode, null, `stale ${outcome} must not inject error into class-2 preview`)
+    if (outcome === 'success') assert.deepEqual(createdIds, [301])
+    h.unmount()
+  }
+})
+
+test('PR #51 r4 P2: HomeworkCorrectionEntryCard switching paper in same window isolates late confirm success and 409', async () => {
+  for (const outcome of ['success', '409']) {
+    const deferredConfirm10 = createDeferred()
+    const cancelled = []
+    let confirmedCount = 0
+
+    const papers = [
+      { id: 10, exam_name: '期中A卷', exam_date: '2026-11-10', paper_variant: 'A卷', version_no: 1, revision_counter: 1, student_count: 2, units: BASE_UNITS, existing_correction_batches: [] },
+      { id: 20, exam_name: '月考B卷', exam_date: '2026-11-20', paper_variant: 'B卷', version_no: 1, revision_counter: 1, student_count: 2, units: BASE_UNITS, existing_correction_batches: [] },
+    ]
+
+    const h = createEntryCardHarness({
+      homeworkCorrectionPapers: async () => ({ papers }),
+      homeworkCorrectionPreview: async (req) =>
+        makePreviewPayload({
+          token: req.paper_version_id === 10 ? `tok-r4-p10-${outcome}` : `tok-r4-p20-${outcome}`,
+          teaching_class_id: req.teaching_class_id,
+          assigned_date: req.assigned_date,
+          initial_status: req.initial_status,
+          correction_mode: req.correction_mode,
+          include_zero_loss: req.include_zero_loss,
+          paper_version: { id: req.paper_version_id, exam_name: req.paper_version_id === 10 ? '期中A卷' : '月考B卷', exam_date: '2026-11-10', paper_variant: 'A卷', version_no: 1, revision_counter: 1 },
+        }),
+      homeworkCorrectionCancelPreview: async (tok) => {
+        cancelled.push(tok)
+        return { success: true }
+      },
+      homeworkCorrectionConfirm: (tok) => {
+        if (tok.includes('-p10-')) return deferredConfirm10.promise
+        return Promise.resolve({ assignment_id: 402, expected_count: 1, total_item_count: 1 })
+      },
+    })
+
+    h.render({
+      mode: 'paper',
+      scopeSubject: '物理',
+      teachingClassId: 1,
+      academicYearId: 1,
+      onConfirmed: () => {
+        confirmedCount += 1
+      },
+    })
+    await h.flushMicrotasks()
+    h.rerender()
+
+    // 试卷 10 预览并点击确认（不离开页面）
+    await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-corr-preview-btn').props.onClick()
+    await h.flushMicrotasks()
+    const confirm10Promise = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-corr-confirm-btn').props.onClick()
+    h.rerender()
+
+    // 切换至试卷 20 并重新预览
+    findNode(h.getTree(), (n) => n.props?.id === 'hw-corr-paper').props.onChange({ target: { value: '20' } })
+    h.rerender()
+    assert.deepEqual(cancelled, [], 'submitted paper-10 token must not be cancelled on paper switch')
+
+    await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-corr-preview-btn').props.onClick()
+    await h.flushMicrotasks()
+    assert.ok(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-corr-confirm-btn'))
+
+    // 放行试卷 10 的迟到确认结果（成功或真实 ApiV1Error(409)）
+    if (outcome === 'success') {
+      deferredConfirm10.resolve({ assignment_id: 401, expected_count: 1, total_item_count: 1 })
+    } else {
+      deferredConfirm10.reject(new h.ApiV1Error(409, '试卷版本已变动'))
+    }
+    await confirm10Promise
+    await h.flushMicrotasks()
+
+    assert.equal(findNode(h.getTree(), (n) => n.props?.id === 'hw-corr-paper').props.value, 20)
+    const confirm20Btn = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-corr-confirm-btn')
+    assert.ok(confirm20Btn, `paper-20 confirm button must remain visible after stale confirm ${outcome}`)
+    assert.equal(confirm20Btn.props.disabled, false)
+    const staleErr = findNode(
+      h.getTree(),
+      (n) => typeof n.props?.children === 'string' && n.props.children.includes('请重新预览后再确认'),
+    )
+    assert.equal(staleErr, null, `stale ${outcome} must not inject error into paper-20 preview`)
+    if (outcome === 'success') assert.equal(confirmedCount, 1)
+    h.unmount()
+  }
+})

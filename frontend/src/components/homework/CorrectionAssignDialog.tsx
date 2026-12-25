@@ -209,7 +209,10 @@ export function CorrectionAssignDialog({
 
   function invalidatePreview() {
     previewReqSeqRef.current += 1
+    confirmReqSeqRef.current += 1
     setPreviewing(false)
+    setConfirming(false)
+    confirmingRef.current = false
     const active = activePreviewRef.current
     activePreviewRef.current = null
     setPreviewState(null)
@@ -419,10 +422,12 @@ export function CorrectionAssignDialog({
     const tokenToConfirm = preview.token
     const reqConfirmSeq = ++confirmReqSeqRef.current
     const reqSessionSeq = sessionSeqRef.current
+    const reqFormKey = currentFormKeyRef.current
     const isSameConfirmSession = () =>
       openRef.current &&
       sessionSeqRef.current === reqSessionSeq &&
-      confirmReqSeqRef.current === reqConfirmSeq
+      confirmReqSeqRef.current === reqConfirmSeq &&
+      currentFormKeyRef.current === reqFormKey
     submittedTokensRef.current.add(tokenToConfirm)
     confirmingRef.current = true
     setConfirming(true)
@@ -448,10 +453,7 @@ export function CorrectionAssignDialog({
         setError(apiErrorMessage(err))
       }
     } finally {
-      if (
-        sessionSeqRef.current === reqSessionSeq &&
-        confirmReqSeqRef.current === reqConfirmSeq
-      ) {
+      if (isSameConfirmSession()) {
         setConfirming(false)
         confirmingRef.current = false
       }
@@ -689,7 +691,7 @@ export function CorrectionAssignDialog({
                 </Button>
                 <Button
                   type="button"
-                  disabled={previewing || selectedClassId == null}
+                  disabled={previewing || confirming || selectedClassId == null}
                   onClick={handlePreview}
                   data-testid="correction-preview-btn"
                 >

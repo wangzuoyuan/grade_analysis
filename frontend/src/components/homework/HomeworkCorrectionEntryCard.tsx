@@ -86,7 +86,9 @@ export function HomeworkCorrectionEntryCard({
     formKey: string
   } | null>(null)
   const [paperResult, setPaperResult] = useState<HomeworkCorrectionConfirmResponse | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [previewing, setPreviewing] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const busy = previewing || confirming
   const [error, setError] = useState<string | null>(null)
   const paperReqSeqRef = useRef(0)
   const paperConfirmSeqRef = useRef(0)
@@ -118,10 +120,12 @@ export function HomeworkCorrectionEntryCard({
 
   function invalidatePaperPreview() {
     paperReqSeqRef.current += 1
+    paperConfirmSeqRef.current += 1
     const active = activePaperPreviewRef.current
     activePaperPreviewRef.current = null
     setPaperPreviewState(null)
-    setBusy(false)
+    setPreviewing(false)
+    setConfirming(false)
     if (active && !submittedPaperTokensRef.current.has(active.preview.token)) {
       void homeworkCorrectionCancelPreview(active.preview.token).catch(() => undefined)
     }
@@ -130,7 +134,8 @@ export function HomeworkCorrectionEntryCard({
   function invalidateManualPreview() {
     manualReqSeqRef.current += 1
     setManualPreview(null)
-    setBusy(false)
+    setPreviewing(false)
+    setConfirming(false)
   }
 
   useEffect(() => {
@@ -225,7 +230,7 @@ export function HomeworkCorrectionEntryCard({
     invalidatePaperPreview()
     const reqSeq = paperReqSeqRef.current
     const reqFormKey = currentPaperFormKeyRef.current
-    setBusy(true)
+    setPreviewing(true)
     setError(null)
     setPaperResult(null)
     try {
@@ -254,12 +259,12 @@ export function HomeworkCorrectionEntryCard({
       activePaperPreviewRef.current = bound
       setPaperPreviewState(bound)
     } catch (err) {
-      if (paperReqSeqRef.current === reqSeq) {
+      if (paperReqSeqRef.current === reqSeq && currentPaperFormKeyRef.current === reqFormKey) {
         setError(apiErrorMessage(err))
       }
     } finally {
-      if (paperReqSeqRef.current === reqSeq) {
-        setBusy(false)
+      if (paperReqSeqRef.current === reqSeq && currentPaperFormKeyRef.current === reqFormKey) {
+        setPreviewing(false)
       }
     }
   }
@@ -272,7 +277,8 @@ export function HomeworkCorrectionEntryCard({
       !active ||
       active.formKey !== currentPaperFormKeyRef.current ||
       !paperPreview.can_confirm ||
-      busy
+      previewing ||
+      confirming
     ) {
       if (active && active.formKey !== currentPaperFormKeyRef.current) {
         invalidatePaperPreview()
@@ -281,18 +287,22 @@ export function HomeworkCorrectionEntryCard({
     }
     const tok = paperPreview.token
     const reqConfirmSeq = ++paperConfirmSeqRef.current
+    const reqFormKey = currentPaperFormKeyRef.current
+    const isSamePaperConfirm = () =>
+      paperConfirmSeqRef.current === reqConfirmSeq &&
+      currentPaperFormKeyRef.current === reqFormKey
     submittedPaperTokensRef.current.add(tok)
-    setBusy(true)
+    setConfirming(true)
     setError(null)
     try {
       const res = await homeworkCorrectionConfirm(tok)
       onConfirmed()
-      if (paperConfirmSeqRef.current !== reqConfirmSeq) return
+      if (!isSamePaperConfirm()) return
       activePaperPreviewRef.current = null
       setPaperPreviewState(null)
       setPaperResult(res)
     } catch (err) {
-      if (paperConfirmSeqRef.current !== reqConfirmSeq) return
+      if (!isSamePaperConfirm()) return
       if (err instanceof ApiV1Error && err.status === 409) {
         activePaperPreviewRef.current = null
         setPaperPreviewState(null)
@@ -303,8 +313,8 @@ export function HomeworkCorrectionEntryCard({
           : apiErrorMessage(err),
       )
     } finally {
-      if (paperConfirmSeqRef.current === reqConfirmSeq) {
-        setBusy(false)
+      if (isSamePaperConfirm()) {
+        setConfirming(false)
       }
     }
   }
@@ -322,7 +332,7 @@ export function HomeworkCorrectionEntryCard({
       content.trim() || (manualExamName.trim() ? `${manualExamName.trim()} 订正` : '试卷订正')
     invalidateManualPreview()
     const reqSeq = manualReqSeqRef.current
-    setBusy(true)
+    setPreviewing(true)
     setError(null)
     setManualResult(null)
     try {
@@ -348,14 +358,14 @@ export function HomeworkCorrectionEntryCard({
       }
     } finally {
       if (manualReqSeqRef.current === reqSeq) {
-        setBusy(false)
+        setPreviewing(false)
       }
     }
   }
 
   async function handleManualConfirm() {
     if (!manualPreview || busy) return
-    setBusy(true)
+    setConfirming(true)
     setError(null)
     try {
       const res = await homeworkConfirm(manualPreview.token)
@@ -365,7 +375,7 @@ export function HomeworkCorrectionEntryCard({
     } catch (err) {
       setError(apiErrorMessage(err))
     } finally {
-      setBusy(false)
+      setConfirming(false)
     }
   }
 
