@@ -121,6 +121,10 @@ export interface KpCellComparison {
   prev_difficulty_evidences?: string[]
   prev_actual_score?: number | null
   prev_max_points?: number | null
+  prev_paper_max_points?: number | null
+  prev_effective_max_points?: number | null
+  prev_partial_unrecorded?: boolean
+  prev_unrecorded_item_count?: number
   prev_score_rate: number | null
   prev_valid_count?: number
   rate_delta: number | null
@@ -144,10 +148,14 @@ export interface KpMatrixCell {
   difficulty_evidences: string[]
   actual_score: number | null
   max_points: number | null
+  paper_max_points?: number | null
+  effective_max_points?: number | null
   score_rate: number | null
   valid_count: number
   absent_count: number
   unrecorded_count: number
+  unrecorded_item_count?: number
+  partial_unrecorded?: boolean
   secondary_hit_count: number
   items: KpCellItemDetail[]
   comparison: KpCellComparison | null

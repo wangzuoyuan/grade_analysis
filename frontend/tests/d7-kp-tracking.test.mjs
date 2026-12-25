@@ -62,3 +62,28 @@ test('kp-tracking-api covers class/student matrix, catalog, merge, confirm, and 
     assert.ok(API_SRC.includes(path), `missing expected API path: ${path}`)
   }
 })
+
+test('PR #49 review: effective/paper max notice and draft retention on single-row confirm', () => {
+  assert.ok(API_SRC.includes('paper_max_points'), 'API types missing paper_max_points')
+  assert.ok(API_SRC.includes('effective_max_points'), 'API types missing effective_max_points')
+  assert.ok(API_SRC.includes('partial_unrecorded'), 'API types missing partial_unrecorded')
+  assert.ok(WORKSPACE_SRC.includes('有效满分'), 'evidence panel missing 有效满分 label')
+  assert.ok(WORKSPACE_SRC.includes('卷面满分'), 'matrix/evidence missing 卷面满分 notice')
+  assert.ok(WORKSPACE_SRC.includes('题未录'), 'matrix/evidence missing 题未录 notice')
+
+  // fetchPaperKpLinks effect must NOT depend on matrixNonce (avoids wiping sibling unsaved drafts)
+  const effectMatch = WORKSPACE_SRC.match(
+    /fetchPaperKpLinks\([\s\S]*?\}, \[([^\]]+)\]\)/,
+  )
+  assert.ok(effectMatch, 'could not locate fetchPaperKpLinks useEffect deps')
+  assert.doesNotMatch(
+    effectMatch[1],
+    /matrixNonce/,
+    'fetchPaperKpLinks effect must not rerun on matrixNonce',
+  )
+  assert.match(
+    WORKSPACE_SRC,
+    /setItemDrafts\(\(prev\) => \(\{[\s\S]*?\.\.\.prev,[\s\S]*?\[scoringItemId\]:/,
+    'handleConfirmItemLink must merge only the confirmed row draft',
+  )
+})

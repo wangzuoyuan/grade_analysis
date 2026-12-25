@@ -944,3 +944,313 @@ print("MIGRATION_0031_OK")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "MIGRATION_0031_OK" in proc.stdout
+
+
+def test_pr49_review_partial_unrecorded_overmax_absence_bonus_merge_and_legacy(client):
+    """PR #49 审核意见全部 6 项后端 P2 回归：
+    1. 两题一空（部分未录）：单列卷面满分与有效满分，不出现 10/20 = 100%，不掩盖 unrecorded_count。
+    2. 超满分（10 分题录 16 分）：排除为待核分，不出 160%。
+    3. ScoreFact(score=None) 缺考仅在无小题响应时回退；有已确认小题分时不得丢弃。
+    4. 常规题 blank + 加分题 scored：保持 unrecorded，valid_count=0，绝不制造 real_zero。
+    5. 合并冲突（源 confirmed + 目标 suggested）：保留源已确认的 cognitive_action 与 difficulty_evidence。
+    6. 旧数据（无 exam_event_id）同名不同日期考试：按名称+日期区分时间线列，不吞没后续场次。
+    """
+    db = SessionLocal()
+    try:
+        ay = AcademicYear(
+            name="2026-2027-D7-pr49",
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 1),
+        )
+        db.add(ay)
+        db.flush()
+        tc = TeachingClass(academic_year_id=ay.id, subject="物理", grade=2, label="高二物理PR49班")
+        db.add(tc)
+        db.flush()
+
+        s_partial = WsStudentIdentity(data_domain="teaching", display_name="合成一空")
+        s_overmax = WsStudentIdentity(data_domain="teaching", display_name="合成超分")
+        s_sf_null = WsStudentIdentity(data_domain="teaching", display_name="合成总空有小题")
+        s_absent = WsStudentIdentity(data_domain="teaching", display_name="合成真缺考")
+        s_nov_only = WsStudentIdentity(data_domain="teaching", display_name="合成十一月插班")
+        db.add_all([s_partial, s_overmax, s_sf_null, s_absent, s_nov_only])
+        db.flush()
+        for st in (s_partial, s_overmax, s_sf_null, s_absent, s_nov_only):
+            db.add(
+                TeachingClassMember(
+                    teaching_class_id=tc.id,
+                    identity_id=st.id,
+                    valid_from=date(2026, 11, 1) if st.id == s_nov_only.id else date(2026, 9, 1),
+                )
+            )
+
+        # 旧数据同名不同日期（无 exam_event_id）
+        # 十月月考有试卷（前 4 名学生）；十一月月考仅存 ScoreFact（插班生，规避 uq_score_fact_natural_key 同人同名约束）
+        for st in (s_partial, s_overmax, s_sf_null, s_absent):
+            db.add(
+                ScoreFact(
+                    data_domain="teaching",
+                    academic_year_id=ay.id,
+                    subject="物理",
+                    exam_event_id=None,
+                    exam_name="月考",
+                    exam_date=date(2026, 10, 12),
+                    class_ref_id=tc.id,
+                    identity_id=st.id,
+                    score=None if st.id in (s_sf_null.id, s_absent.id) else 80.0,
+                )
+            )
+        db.add(
+            ScoreFact(
+                data_domain="teaching",
+                academic_year_id=ay.id,
+                subject="物理",
+                exam_event_id=None,
+                exam_name="月考",
+                exam_date=date(2026, 11, 12),
+                class_ref_id=tc.id,
+                identity_id=s_nov_only.id,
+                score=85.0,
+            )
+        )
+
+        # 1. 十月「月考」试卷（无 exam_event_id，对齐同名旧记录）：
+        #    - kp_part: q1(10) + q2(10) 两题一空（s_partial 得 10 + blank；s_overmax 得 8 + blank）
+        #    - kp_over: q3(10) （s_overmax 录 16.0 超满分）
+        #    - kp_mix_bonus: q4(10, regular) + b1(5, bonus) （s_partial q4=blank, b1=3）
+        #    - kp_merge_src / kp_merge_tgt: q5(10) 测合并保留证据
+        pv1 = WsPaperVersion(
+            academic_year_id=ay.id,
+            exam_event_id=None,
+            exam_name="月考",
+            exam_date=date(2026, 10, 12),
+            subject="物理",
+            paper_variant="main",
+            status="confirmed",
+        )
+        db.add(pv1)
+        db.flush()
+
+        item_specs = [
+            ("q1", "1", "regular", 10.0),
+            ("q2", "2", "regular", 10.0),
+            ("q3", "3", "regular", 10.0),
+            ("q4", "4", "regular", 10.0),
+            ("b1", "B1", "bonus", 5.0),
+            ("q5", "5", "regular", 10.0),
+        ]
+        imap = {}
+        for idx, (iid, qno, mode, mx) in enumerate(item_specs, start=1):
+            it = WsPaperScoringItem(
+                paper_version_id=pv1.id,
+                item_id=iid,
+                col_key=f"c{idx}",
+                source_col_index=idx,
+                source_label=f"第{qno}题",
+                question_no=qno,
+                question_type="计算题",
+                scoring_mode=mode,
+                max_points=mx,
+                max_points_source="paper",
+                max_points_evidence="卷面标注",
+                review_status="confirmed",
+                confirm_seq=1,
+                sort_order=idx,
+            )
+            db.add(it)
+            db.flush()
+            imap[iid] = it.id
+
+        ci = WsPaperClassImport(
+            paper_version_id=pv1.id,
+            academic_year_id=ay.id,
+            exam_event_id=None,
+            teaching_class_id=tc.id,
+            filename="月考-10月.xlsx",
+            file_format="xlsx",
+            content_digest="pr49-digest",
+            status="confirmed",
+        )
+        db.add(ci)
+        db.flush()
+
+        def _add_resp(sid, per_item):
+            resp = WsPaperStudentResponse(
+                class_import_id=ci.id,
+                paper_version_id=pv1.id,
+                teaching_class_id=tc.id,
+                identity_id=sid,
+                row_index=sid,
+                match_status="matched",
+                row_status="committed",
+            )
+            db.add(resp)
+            db.flush()
+            for ik, (st, val) in per_item.items():
+                db.add(
+                    WsPaperItemScore(
+                        response_id=resp.id,
+                        paper_version_id=pv1.id,
+                        scoring_item_id=imap[ik],
+                        identity_id=sid,
+                        score=val,
+                        score_status=st,
+                    )
+                )
+
+        _add_resp(
+            s_partial.id,
+            {
+                "q1": ("scored", 10.0),
+                "q2": ("blank", None),
+                "q3": ("scored", 5.0),
+                "q4": ("blank", None),
+                "b1": ("scored", 3.0),
+                "q5": ("scored", 7.0),
+            },
+        )
+        _add_resp(
+            s_overmax.id,
+            {
+                "q1": ("scored", 8.0),
+                "q2": ("blank", None),
+                "q3": ("scored", 16.0),  # 超满分！
+                "q4": ("scored", 6.0),
+                "b1": ("scored", 2.0),
+                "q5": ("scored", 6.0),
+            },
+        )
+        # s_sf_null 总分 ScoreFact=NULL，但小题表中有明确作答记录（8 分）
+        _add_resp(
+            s_sf_null.id,
+            {
+                "q1": ("scored", 8.0),
+                "q2": ("scored", 9.0),
+                "q3": ("scored", 8.0),
+                "q4": ("scored", 7.0),
+                "b1": ("blank", None),
+                "q5": ("scored", 8.0),
+            },
+        )
+        # s_absent 无小题响应，总分 ScoreFact=NULL -> 回退判为缺考
+        db.commit()
+        ay_id = ay.id
+        pv1_id = pv1.id
+        s_partial_id = s_partial.id
+        s_overmax_id = s_overmax.id
+        s_sf_null_id = s_sf_null.id
+        s_absent_id = s_absent.id
+    finally:
+        db.close()
+
+    ay_q = f"?academic_year_id={ay_id}&subject=物理"
+    kp_part = client.post(f"{API}/catalog{ay_q}", json={"canonical_name": "部分未录测试"}).json()
+    kp_over = client.post(f"{API}/catalog{ay_q}", json={"canonical_name": "超满分测试"}).json()
+    kp_mix = client.post(f"{API}/catalog{ay_q}", json={"canonical_name": "常规加分混合测试"}).json()
+    kp_src = client.post(f"{API}/catalog{ay_q}", json={"canonical_name": "合并源考点"}).json()
+    kp_tgt = client.post(f"{API}/catalog{ay_q}", json={"canonical_name": "合并目标考点"}).json()
+
+    assert client.post(
+        f"{API}/papers/{pv1_id}/links/confirm{ay_q}",
+        json={
+            "entries": [
+                {"scoring_item_id": imap["q1"], "primary_kp_id": kp_part["id"]},
+                {"scoring_item_id": imap["q2"], "primary_kp_id": kp_part["id"]},
+                {"scoring_item_id": imap["q3"], "primary_kp_id": kp_over["id"]},
+                {"scoring_item_id": imap["q4"], "primary_kp_id": kp_mix["id"]},
+                {"scoring_item_id": imap["b1"], "primary_kp_id": kp_mix["id"]},
+                {
+                    "scoring_item_id": imap["q5"],
+                    "primary_kp_id": kp_src["id"],
+                    "cognitive_action": "综合计算",
+                    "difficulty_evidence": "压轴",
+                },
+            ]
+        },
+    ).status_code == 200
+
+    # 在 q5 上追加一个 target 的 suggested 链接（无证据字段）
+    assert client.post(
+        f"{API}/papers/{pv1_id}/links/suggest{ay_q}",
+        json={
+            "suggestions": [
+                {
+                    "scoring_item_id": imap["q5"],
+                    "kp_id": kp_tgt["id"],
+                    "role": "primary",
+                    "source": "model",
+                }
+            ]
+        },
+    ).status_code == 200
+
+    # (1) 两题一空：个人矩阵与班级矩阵
+    st_part = client.get(f"{API}/matrix/student/{s_partial_id}{ay_q}&kp_id={kp_part['id']}").json()["rows"][0]["cells"][0]
+    assert st_part["status"] == "scored"
+    assert st_part["actual_score"] == 10.0
+    assert st_part["effective_max_points"] == 10.0
+    assert st_part["max_points"] == 10.0
+    assert st_part["paper_max_points"] == 20.0
+    assert st_part["score_rate"] == 1.0
+    assert st_part["partial_unrecorded"] is True
+    assert st_part["unrecorded_item_count"] == 1
+    assert st_part["unrecorded_count"] == 1
+    assert "未录" in (st_part["status_detail"] or "") and "20" in (st_part["status_detail"] or "")
+
+    cls_part = client.get(f"{API}/matrix/class{ay_q}&kp_id={kp_part['id']}").json()["rows"][0]["cells"][0]
+    assert cls_part["status"] == "scored"
+    assert cls_part["paper_max_points"] == 20.0
+    assert cls_part["effective_max_points"] == 20.0  # q1 有 3 人有效，q2 有 s_sf_null 1 人有效
+    assert cls_part["partial_unrecorded"] is True
+    assert cls_part["unrecorded_item_count"] == 1
+    assert cls_part["unrecorded_count"] == 2  # s_partial & s_overmax 在 q2 未录（绝不被 valid 掩盖）
+
+    # (2) 超满分（16 / 10）：个人矩阵排除为待核分/未录（绝非 160%）
+    st_over = client.get(f"{API}/matrix/student/{s_overmax_id}{ay_q}&kp_id={kp_over['id']}").json()["rows"][0]["cells"][0]
+    assert st_over["status"] == "unrecorded"
+    assert st_over["score_rate"] is None
+    assert st_over["actual_score"] is None
+    assert "超满分" in (st_over["status_detail"] or "")
+
+    # 班级矩阵中 q3 也必须排除 s_overmax 的 16 分（仅计 s_partial=5, s_sf_null=8 -> 13/20 = 0.65）
+    cls_over = client.get(f"{API}/matrix/class{ay_q}&kp_id={kp_over['id']}").json()["rows"][0]["cells"][0]
+    assert cls_over["valid_count"] == 2
+    assert abs(cls_over["score_rate"] - 0.65) < 1e-4
+    assert cls_over["items"][0]["pending_verification_count"] == 1
+
+    # (3) 总分 ScoreFact=NULL 仅在无小题响应时回退缺考
+    st_sf_null = client.get(f"{API}/matrix/student/{s_sf_null_id}{ay_q}&kp_id={kp_over['id']}").json()["rows"][0]["cells"][0]
+    assert st_sf_null["status"] == "scored"
+    assert st_sf_null["actual_score"] == 8.0
+    st_abs = client.get(f"{API}/matrix/student/{s_absent_id}{ay_q}&kp_id={kp_over['id']}").json()["rows"][0]["cells"][0]
+    assert st_abs["status"] == "absent"
+
+    # (4) 常规题 blank + 加分题 scored：保持 unrecorded，绝非 real_zero
+    st_mix = client.get(f"{API}/matrix/student/{s_partial_id}{ay_q}&kp_id={kp_mix['id']}").json()["rows"][0]["cells"][0]
+    assert st_mix["status"] == "unrecorded"
+    assert st_mix["valid_count"] == 0
+    assert st_mix["unrecorded_count"] == 1
+    assert st_mix["actual_score"] is None
+    assert st_mix["score_rate"] is None
+
+    # (5) 合并冲突保留已确认的 cognitive_action 与 difficulty_evidence
+    merge_res = client.post(
+        f"{API}/catalog/merge{ay_q}",
+        json={"source_kp_id": kp_src["id"], "target_kp_id": kp_tgt["id"], "reason": "PR49 合并测试"},
+    )
+    assert merge_res.status_code == 200
+    links_after = client.get(f"{API}/papers/{pv1_id}/links{ay_q}").json()["items"]
+    q5_link = next(it for it in links_after if it["scoring_item_id"] == imap["q5"])
+    assert q5_link["confirmed_primary"]["kp_id"] == kp_tgt["id"]
+    assert q5_link["confirmed_primary"]["cognitive_action"] == "综合计算"
+    assert q5_link["confirmed_primary"]["difficulty_evidence"] == "压轴"
+
+    # (6) 旧数据同名不同日期考试保留为两列，十一月不会被十月试卷覆盖
+    timeline_res = client.get(f"{API}/matrix/class{ay_q}").json()
+    exam_cols = timeline_res["exams"]
+    assert len(exam_cols) == 2
+    assert exam_cols[0]["col_key"] == f"pv:{pv1_id}"
+    assert exam_cols[0]["exam_date"] == "2026-10-12"
+    assert exam_cols[1]["col_key"] == "legacy:月考|2026-11-12"
+    assert exam_cols[1]["exam_date"] == "2026-11-12"
+

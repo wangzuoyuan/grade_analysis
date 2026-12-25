@@ -221,7 +221,7 @@ export function KpTrackingWorkspace({
     }
   }, [academicYearId, subject, includeMerged, matrixNonce])
 
-  // 加载试卷考点绑定
+  // 加载试卷考点绑定（不依赖 matrixNonce，避免单行保存时重置其他行的未保存草稿）
   useEffect(() => {
     if (activeTab !== 'confirm' || selectedPaperId == null) return
     let active = true
@@ -250,7 +250,7 @@ export function KpTrackingWorkspace({
     return () => {
       active = false
     }
-  }, [activeTab, selectedPaperId, academicYearId, subject, matrixNonce])
+  }, [activeTab, selectedPaperId, academicYearId, subject])
 
   const activeCatalog = useMemo(
     () => catalog.filter((k) => k.status === 'active'),
@@ -410,6 +410,20 @@ export function KpTrackingWorkspace({
         subject,
       )
       setPaperLinks(res.paper_links)
+      const savedItem = res.paper_links.items.find((it) => it.scoring_item_id === scoringItemId)
+      if (savedItem) {
+        setItemDrafts((prev) => ({
+          ...prev,
+          [scoringItemId]: {
+            primary_kp_id: savedItem.confirmed_primary
+              ? String(savedItem.confirmed_primary.kp_id)
+              : '',
+            secondary_kp_ids: savedItem.confirmed_secondaries.map((s) => s.kp_id),
+            cognitive_action: savedItem.confirmed_primary?.cognitive_action ?? '',
+            difficulty_evidence: savedItem.confirmed_primary?.difficulty_evidence ?? '',
+          },
+        }))
+      }
       setConfirmNotice('已人工确认本题标准考点关联')
       setMatrixNonce((n) => n + 1)
     } catch (err) {
@@ -697,10 +711,19 @@ export function KpTrackingWorkspace({
                                     <div className="mt-1 space-y-0.5 text-[11px]">
                                       <div>
                                         实得 {formatNum(cell.actual_score)}
-                                        {cell.max_points != null
-                                          ? ` / ${formatNum(cell.max_points)}`
+                                        {(cell.effective_max_points ?? cell.max_points) != null
+                                          ? ` / ${formatNum(cell.effective_max_points ?? cell.max_points)}`
                                           : ' / 满分未知'}
                                       </div>
+                                      {cell.partial_unrecorded ||
+                                      (cell.paper_max_points != null &&
+                                        cell.effective_max_points != null &&
+                                        cell.paper_max_points !== cell.effective_max_points) ? (
+                                        <div className="text-[10px] font-medium text-amber-800">
+                                          卷面满分 {formatNum(cell.paper_max_points ?? null)} · 含{' '}
+                                          {String(cell.unrecorded_item_count ?? 0)} 题未录
+                                        </div>
+                                      ) : null}
                                       <div className="opacity-80">
                                         有效 {String(cell.valid_count)} 人
                                         {cell.question_types.length > 0
@@ -806,11 +829,23 @@ export function KpTrackingWorkspace({
                               {(evidence.current.comparison.prev_cognitive_actions ?? []).join('/') || '未标'}
                             </div>
                             <div>
-                              实得/满分：
+                              实得/有效满分：
                               {formatNum(evidence.current.comparison.prev_actual_score ?? null)} /{' '}
-                              {formatNum(evidence.current.comparison.prev_max_points ?? null)}（得分率{' '}
-                              {formatRate(evidence.current.comparison.prev_score_rate)}，有效{' '}
-                              {String(evidence.current.comparison.prev_valid_count ?? 0)} 人）
+                              {formatNum(
+                                evidence.current.comparison.prev_effective_max_points ??
+                                  evidence.current.comparison.prev_max_points ??
+                                  null,
+                              )}
+                              （得分率 {formatRate(evidence.current.comparison.prev_score_rate)}，有效{' '}
+                              {String(evidence.current.comparison.prev_valid_count ?? 0)} 人
+                              {evidence.current.comparison.prev_partial_unrecorded ||
+                              (evidence.current.comparison.prev_paper_max_points != null &&
+                                evidence.current.comparison.prev_effective_max_points != null &&
+                                evidence.current.comparison.prev_paper_max_points !==
+                                  evidence.current.comparison.prev_effective_max_points)
+                                ? `，卷面满分 ${formatNum(evidence.current.comparison.prev_paper_max_points ?? null)}，含 ${String(evidence.current.comparison.prev_unrecorded_item_count ?? 0)} 题未录`
+                                : ''}
+                              ）
                             </div>
                           </div>
                         </div>
@@ -829,10 +864,20 @@ export function KpTrackingWorkspace({
                               难度证据：{evidence.current.difficulty_evidences.join('；') || '未标'}
                             </div>
                             <div>
-                              实得/满分：{formatNum(evidence.current.actual_score)} /{' '}
-                              {formatNum(evidence.current.max_points)}（得分率{' '}
-                              {formatRate(evidence.current.score_rate)}，有效{' '}
-                              {String(evidence.current.valid_count)} 人）
+                              实得/有效满分：{formatNum(evidence.current.actual_score)} /{' '}
+                              {formatNum(
+                                evidence.current.effective_max_points ?? evidence.current.max_points,
+                              )}
+                              （得分率 {formatRate(evidence.current.score_rate)}，有效{' '}
+                              {String(evidence.current.valid_count)} 人
+                              {evidence.current.partial_unrecorded ||
+                              (evidence.current.paper_max_points != null &&
+                                evidence.current.effective_max_points != null &&
+                                evidence.current.paper_max_points !==
+                                  evidence.current.effective_max_points)
+                                ? `，卷面满分 ${formatNum(evidence.current.paper_max_points ?? null)}，含 ${String(evidence.current.unrecorded_item_count ?? 0)} 题未录`
+                                : ''}
+                              ）
                             </div>
                           </div>
                         </div>
@@ -1004,7 +1049,7 @@ export function KpTrackingWorkspace({
                     <TableBody>
                       {catalog.map((kp) => (
                         <TableRow key={kp.id}>
-                          <TableCell className="font-mono text-xs">{kp.kp_code}</TableCell>
+                          <TableCell className="whitespace-nowrap font-mono text-xs">{kp.kp_code}</TableCell>
                           <TableCell className="text-xs">
                             <div className="font-medium text-slate-900">
                               {kp.canonical_name}
@@ -1073,7 +1118,10 @@ export function KpTrackingWorkspace({
                           </TableCell>
                           <TableCell className="text-xs">
                             <div className="flex items-center gap-2">
-                              <Badge variant={kp.status === 'active' ? 'outline' : 'secondary'}>
+                              <Badge
+                                variant={kp.status === 'active' ? 'outline' : 'secondary'}
+                                className="whitespace-nowrap"
+                              >
                                 {kp.status === 'active'
                                   ? `启用 v${String(kp.revision_no)}`
                                   : kp.status === 'merged'

@@ -673,6 +673,19 @@ def merge_kp(
                 conflict.confirm_state = "confirmed"
                 conflict.confirmed_by = link.confirmed_by
                 conflict.confirmed_at = link.confirmed_at
+                conflict.source = link.source
+                conflict.raw_label = link.raw_label
+                conflict.cognitive_action = link.cognitive_action
+                conflict.difficulty_evidence = link.difficulty_evidence
+                conflict.updated_at = datetime.utcnow()
+            elif link.confirm_state == "confirmed" and conflict.confirm_state == "confirmed":
+                if not conflict.cognitive_action and link.cognitive_action:
+                    conflict.cognitive_action = link.cognitive_action
+                if not conflict.difficulty_evidence and link.difficulty_evidence:
+                    conflict.difficulty_evidence = link.difficulty_evidence
+                if not conflict.raw_label and link.raw_label:
+                    conflict.raw_label = link.raw_label
+                conflict.updated_at = datetime.utcnow()
             db.delete(link)
         else:
             # 若同题已有其他 confirmed primary（目标或其他），避免重复主考点
@@ -1382,6 +1395,15 @@ def _roster_identities_for_classes(
     return {r.id: r for r in rows}
 
 
+def _legacy_exam_key(
+    exam_name: str,
+    exam_date: Optional[date],
+    source_exam_date: Optional[str] = None,
+) -> tuple[str, str]:
+    date_part = exam_date.isoformat() if exam_date is not None else (source_exam_date or "").strip()
+    return (exam_name, date_part)
+
+
 def _score_fact_absent_ids(
     db: Session,
     academic_year_id: int,
@@ -1389,6 +1411,7 @@ def _score_fact_absent_ids(
     class_ids: Sequence[int],
     exam_event_id: Optional[int],
     exam_name: str,
+    exam_date: Optional[date] = None,
 ) -> set[int]:
     if not class_ids:
         return set()
@@ -1407,6 +1430,10 @@ def _score_fact_absent_ids(
             ScoreFact.exam_event_id.is_(None),
             ScoreFact.exam_name == exam_name,
         )
+        if exam_date is not None:
+            q = q.filter(ScoreFact.exam_date == exam_date)
+        else:
+            q = q.filter(ScoreFact.exam_date.is_(None))
     return {r[0] for r in q.all()}
 
 
@@ -1415,7 +1442,7 @@ def _build_exam_timeline(
     ctx: Any,
     class_ids: Sequence[int],
 ) -> list[dict[str, Any]]:
-    """按日期构建当前学年+学科的全部考试列（含尚未建卷/尚未标注的考试，合并事件去重）。"""
+    """按日期构建当前学年+学科的全部考试列（含尚未建卷/尚未标注的考试，合并事件与同名旧考试分别去重）。"""
     pvs = (
         db.query(WsPaperVersion)
         .filter(
@@ -1430,7 +1457,16 @@ def _build_exam_timeline(
         for pv in pvs
         if pv.exam_event_id is not None
     }
-    covered_names = {pv.exam_name for pv in pvs}
+    covered_legacy_keys = {
+        _legacy_exam_key(pv.exam_name, pv.exam_date)
+        for pv in pvs
+        if pv.exam_event_id is None
+    }
+    # 亦纳入挂有事件但可能与无事件旧记录同日同名的试卷键，避免同场重复列
+    covered_legacy_keys.update(
+        _legacy_exam_key(pv.exam_name, pv.exam_date)
+        for pv in pvs
+    )
 
     columns: list[dict[str, Any]] = []
     for pv in pvs:
@@ -1450,10 +1486,15 @@ def _build_exam_timeline(
             }
         )
 
-    # 补充尚无试卷版本的考试事件（归为 unannotated，绝不判未考查；合并事件按根事件去重）
+    # 补充尚无试卷版本的考试事件（归为 unannotated，绝不判未考查；合并事件按根事件去重，旧记录按名称+日期去重）
     if class_ids:
         sf_rows = (
-            db.query(ScoreFact.exam_event_id, ScoreFact.exam_name, ScoreFact.exam_date)
+            db.query(
+                ScoreFact.exam_event_id,
+                ScoreFact.exam_name,
+                ScoreFact.exam_date,
+                ScoreFact.source_exam_date,
+            )
             .filter(
                 ScoreFact.data_domain == "teaching",
                 ScoreFact.academic_year_id == ctx.academic_year_id,
@@ -1464,13 +1505,13 @@ def _build_exam_timeline(
             .distinct()
             .all()
         )
-        seen_unpapered: set[tuple[Optional[int], str]] = set()
-        for ev_id, ev_name, ev_date in sf_rows:
+        seen_unpapered: set[tuple[str, ...]] = set()
+        for ev_id, ev_name, ev_date, src_date in sf_rows:
             if ev_id is not None:
                 canon_ev_id = events.canonical_id(db, ev_id)
                 if canon_ev_id in covered_event_ids:
                     continue
-                key = (canon_ev_id, "")
+                key = ("ev", str(canon_ev_id))
                 if key in seen_unpapered:
                     continue
                 seen_unpapered.add(key)
@@ -1489,15 +1530,16 @@ def _build_exam_timeline(
                     }
                 )
             else:
-                if ev_name in covered_names:
+                lkey = _legacy_exam_key(ev_name, ev_date, src_date)
+                if lkey in covered_legacy_keys:
                     continue
-                key = (None, ev_name)
+                key = ("legacy", lkey[0], lkey[1])
                 if key in seen_unpapered:
                     continue
                 seen_unpapered.add(key)
                 columns.append(
                     {
-                        "col_key": f"name:{ev_name}",
+                        "col_key": f"legacy:{lkey[0]}|{lkey[1]}",
                         "paper_version_id": None,
                         "exam_event_id": None,
                         "exam_name": ev_name,
@@ -1526,26 +1568,37 @@ def _evaluate_student_item_score(
     resp: Optional[WsPaperStudentResponse],
     item_score: Optional[WsPaperItemScore],
     is_sf_absent: bool,
+    max_confirmed: Optional[float] = None,
 ) -> tuple[str, Optional[float], Optional[str]]:
     """返回 (cell_state, valid_score, raw_answer)：
-    cell_state in ('valid', 'absent', 'unrecorded')。
+    cell_state in ('valid', 'absent', 'unrecorded', 'pending_verification')。
+
+    口径与 D6 item_stats._evaluate_raw_item_cell 对齐：
+    - 仅在无小题响应（resp is None）时回退使用总分 ScoreFact 缺考；
+    - 实得分超过已确认满分或无效/暂缓行归为 pending_verification，不计入分子与分母。
     """
-    if is_sf_absent:
-        return ("absent", None, item_score.raw_answer if item_score else None)
-    if resp is None or resp.row_status != "committed":
+    if resp is None:
+        if is_sf_absent:
+            return ("absent", None, None)
         return ("unrecorded", None, None)
+    if resp.row_status != "committed":
+        return ("pending_verification", None, item_score.raw_answer if item_score else None)
     if resp.match_status == "absent":
         return ("absent", None, item_score.raw_answer if item_score else None)
     if item_score is None:
         return ("unrecorded", None, None)
     if item_score.score_status == "absent":
         return ("absent", None, item_score.raw_answer)
-    if item_score.score_status in ("blank", "invalid", "optional_unselected"):
+    if item_score.score_status in ("blank", "optional_unselected"):
         return ("unrecorded", None, item_score.raw_answer)
+    if item_score.score_status == "invalid":
+        return ("pending_verification", None, item_score.raw_answer)
 
-    cleaned, _err = sanitize_raw_score(item_score.score)
-    if cleaned is None:
-        return ("unrecorded", None, item_score.raw_answer)
+    cleaned, err = sanitize_raw_score(item_score.score)
+    if err is not None or cleaned is None:
+        return ("pending_verification", None, item_score.raw_answer)
+    if max_confirmed is not None and cleaned > max_confirmed + _FLOAT_TOL:
+        return ("pending_verification", None, item_score.raw_answer)
     if item_score.score_status == "zero" or is_real_zero_score(cleaned):
         return ("valid", 0.0, item_score.raw_answer)
     return ("valid", float(cleaned), item_score.raw_answer)
@@ -1650,6 +1703,7 @@ def _evaluate_paper_context(
         class_ids,
         pv.exam_event_id,
         pv.exam_name,
+        exam_date=pv.exam_date,
     )
 
     return {
@@ -1691,10 +1745,14 @@ def _compute_cell(
         "difficulty_evidences": [],
         "actual_score": None,
         "max_points": None,
+        "paper_max_points": None,
+        "effective_max_points": None,
         "score_rate": None,
         "valid_count": 0,
         "absent_count": 0,
         "unrecorded_count": 0,
+        "unrecorded_item_count": 0,
+        "partial_unrecorded": False,
         "secondary_hit_count": 0,
         "items": [],
         "comparison": None,
@@ -1745,11 +1803,23 @@ def _compute_cell(
     total_valid_score_sum = 0.0
     total_valid_max_sum = 0.0
     regular_valid_score_sum = 0.0
+    effective_max_sum = 0.0
+    effective_max_complete = True
     non_bonus_count = 0
     bonus_only = True
-    valid_student_set: set[int] = set()
-    absent_student_set: set[int] = set()
-    unrecorded_student_set: set[int] = set()
+    regular_unrecorded_item_count = 0
+    regular_pending_item_count = 0
+    bonus_unrecorded_item_count = 0
+    bonus_pending_item_count = 0
+
+    regular_valid_student_set: set[int] = set()
+    regular_absent_student_set: set[int] = set()
+    regular_unrecorded_student_set: set[int] = set()
+    regular_pending_student_set: set[int] = set()
+    bonus_valid_student_set: set[int] = set()
+    bonus_absent_student_set: set[int] = set()
+    bonus_unrecorded_student_set: set[int] = set()
+    bonus_pending_student_set: set[int] = set()
 
     for it, lk in matched_pairs:
         if it.question_type and it.question_type not in q_types:
@@ -1761,6 +1831,7 @@ def _compute_cell(
 
         is_bonus = (it.scoring_mode or "regular") == "bonus"
         max_ok = _is_item_max_confirmed(it)
+        confirmed_max_val = float(it.max_points) if max_ok else None
         if not is_bonus:
             bonus_only = False
             non_bonus_count += 1
@@ -1772,32 +1843,71 @@ def _compute_cell(
         it_valid_scores: list[float] = []
         it_absent = 0
         it_unrecorded = 0
+        it_pending = 0
         student_raw_answer: Optional[str] = None
         student_item_state: Optional[str] = None
 
         for sid in student_ids:
             resp = responses.get(sid)
             sc = item_scores.get((resp.id, it.id)) if resp is not None else None
-            st, val, raw_ans = _evaluate_student_item_score(resp, sc, sid in sf_absent_ids)
+            st, val, raw_ans = _evaluate_student_item_score(
+                resp,
+                sc,
+                sid in sf_absent_ids,
+                max_confirmed=confirmed_max_val,
+            )
             if target_identity_id is not None and sid == target_identity_id:
                 student_raw_answer = raw_ans
                 student_item_state = st
             if st == "valid" and val is not None:
                 it_valid_scores.append(val)
-                valid_student_set.add(sid)
                 total_valid_score_sum += val
-                if not is_bonus:
+                if is_bonus:
+                    bonus_valid_student_set.add(sid)
+                else:
+                    regular_valid_student_set.add(sid)
                     regular_valid_score_sum += val
                     if max_ok:
                         total_valid_max_sum += float(it.max_points)
             elif st == "absent":
                 it_absent += 1
-                absent_student_set.add(sid)
+                if is_bonus:
+                    bonus_absent_student_set.add(sid)
+                else:
+                    regular_absent_student_set.add(sid)
+            elif st == "pending_verification":
+                it_pending += 1
+                it_unrecorded += 1
+                if is_bonus:
+                    bonus_pending_student_set.add(sid)
+                    bonus_unrecorded_student_set.add(sid)
+                else:
+                    regular_pending_student_set.add(sid)
+                    regular_unrecorded_student_set.add(sid)
             else:
                 it_unrecorded += 1
-                unrecorded_student_set.add(sid)
+                if is_bonus:
+                    bonus_unrecorded_student_set.add(sid)
+                else:
+                    regular_unrecorded_student_set.add(sid)
 
         it_valid_n = len(it_valid_scores)
+        if not is_bonus:
+            if it_unrecorded > 0:
+                regular_unrecorded_item_count += 1
+            if it_pending > 0:
+                regular_pending_item_count += 1
+            if it_valid_n > 0:
+                if max_ok:
+                    effective_max_sum += float(it.max_points)
+                else:
+                    effective_max_complete = False
+        else:
+            if it_unrecorded > 0:
+                bonus_unrecorded_item_count += 1
+            if it_pending > 0:
+                bonus_pending_item_count += 1
+
         it_avg = _round4(sum(it_valid_scores) / it_valid_n) if it_valid_n > 0 else None
         it_rate = (
             _round4(it_avg / float(it.max_points))
@@ -1825,6 +1935,7 @@ def _compute_cell(
                 "valid_count": it_valid_n,
                 "absent_count": it_absent,
                 "unrecorded_count": it_unrecorded,
+                "pending_verification_count": it_pending,
                 "score_rate": it_rate,
                 "student_raw_answer": student_raw_answer,
                 "student_item_state": student_item_state,
@@ -1835,18 +1946,53 @@ def _compute_cell(
     base["cognitive_actions"] = cog_actions
     base["difficulty_evidences"] = diff_evidences
     base["items"] = item_details
-    base["valid_count"] = len(valid_student_set)
-    base["absent_count"] = len(absent_student_set - valid_student_set)
-    base["unrecorded_count"] = len(unrecorded_student_set - valid_student_set - absent_student_set)
-    base["max_points"] = _round4(total_item_max) if (not bonus_only and all_max_known) else None
+
+    active_valid_set = bonus_valid_student_set if bonus_only else regular_valid_student_set
+    active_absent_set = bonus_absent_student_set if bonus_only else regular_absent_student_set
+    active_unrecorded_set = bonus_unrecorded_student_set if bonus_only else regular_unrecorded_student_set
+    active_pending_set = bonus_pending_student_set if bonus_only else regular_pending_student_set
+    unrec_item_count = bonus_unrecorded_item_count if bonus_only else regular_unrecorded_item_count
+    pending_item_count = bonus_pending_item_count if bonus_only else regular_pending_item_count
+
+    paper_max_points = _round4(total_item_max) if (not bonus_only and all_max_known) else None
+    effective_max_points = (
+        _round4(effective_max_sum)
+        if (not bonus_only and len(active_valid_set) > 0 and effective_max_complete)
+        else None
+    )
+
+    base["valid_count"] = len(active_valid_set)
+    base["absent_count"] = len(active_absent_set)
+    base["unrecorded_count"] = len(active_unrecorded_set | active_pending_set)
+    base["unrecorded_item_count"] = unrec_item_count
+    base["paper_max_points"] = paper_max_points
+    base["effective_max_points"] = effective_max_points
+    base["max_points"] = effective_max_points if len(active_valid_set) > 0 else paper_max_points
+    base["partial_unrecorded"] = bool(
+        not bonus_only and len(active_valid_set) > 0 and unrec_item_count > 0
+    )
+
+    def _partial_detail() -> Optional[str]:
+        if not base["partial_unrecorded"]:
+            return None
+        if effective_max_points is not None and paper_max_points is not None:
+            return (
+                f"含 {unrec_item_count} 题未录/待核分"
+                f"（已按有效满分 {effective_max_points:g} 核算，卷面满分 {paper_max_points:g}）"
+            )
+        return f"含 {unrec_item_count} 题未录/待核分，已按有实得分题项核算"
 
     if target_identity_id is not None:
         # 个人口径
         if base["valid_count"] == 0:
-            if base["absent_count"] > 0:
+            if base["absent_count"] > 0 and base["unrecorded_count"] == 0:
                 base["status"] = STATUS_ABSENT
                 base["status_label"] = CELL_STATUS_LABELS[STATUS_ABSENT]
                 base["status_detail"] = "本场考查了该知识点，该生缺考"
+            elif len(active_pending_set) > 0 or pending_item_count > 0:
+                base["status"] = STATUS_UNRECORDED
+                base["status_label"] = CELL_STATUS_LABELS[STATUS_UNRECORDED]
+                base["status_detail"] = "存在超满分或待核分记录，已排除出得分率与分母"
             else:
                 base["status"] = STATUS_UNRECORDED
                 base["status_label"] = CELL_STATUS_LABELS[STATUS_UNRECORDED]
@@ -1862,7 +2008,7 @@ def _compute_cell(
             base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
             base["status_detail"] = "仅含加分题（不计入常规满分分母）"
             return base
-        if not all_max_known:
+        if not effective_max_complete:
             base["status"] = STATUS_UNKNOWN_MAX
             base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
             base["status_detail"] = "存在未确认或未知满分的计分项，仅展示实得分，不计算得分率"
@@ -1877,18 +2023,24 @@ def _compute_cell(
         if non_bonus_count > 0 and abs(regular_valid_score_sum) <= _FLOAT_TOL:
             base["status"] = STATUS_REAL_ZERO
             base["status_label"] = CELL_STATUS_LABELS[STATUS_REAL_ZERO]
-            base["status_detail"] = "实考得 0 分（真实零分，非未考查）"
+            base["status_detail"] = _partial_detail() or "实考得 0 分（真实零分，非未考查）"
         else:
             base["status"] = STATUS_SCORED
             base["status_label"] = CELL_STATUS_LABELS[STATUS_SCORED]
+            if base["partial_unrecorded"]:
+                base["status_detail"] = _partial_detail()
         return base
 
-    # 班级口径：实得均分 = 各题有效实得均分之和（同有效分母按满分加权得分率，加分题不计入常规分母）
+    # 班级口径：实得均分 = 各有效题项实得均分之和（同有效分母按满分加权得分率，加分题不计入常规分母）
     if base["valid_count"] == 0:
-        if base["absent_count"] > 0:
+        if base["absent_count"] > 0 and base["unrecorded_count"] == 0:
             base["status"] = STATUS_ABSENT
             base["status_label"] = CELL_STATUS_LABELS[STATUS_ABSENT]
             base["status_detail"] = "本场考查了该知识点，但范围内实考人数为 0（均为缺考）"
+        elif len(active_pending_set) > 0 or pending_item_count > 0:
+            base["status"] = STATUS_UNRECORDED
+            base["status_label"] = CELL_STATUS_LABELS[STATUS_UNRECORDED]
+            base["status_detail"] = "存在超满分或待核分记录，已排除出得分率与分母"
         else:
             base["status"] = STATUS_UNRECORDED
             base["status_label"] = CELL_STATUS_LABELS[STATUS_UNRECORDED]
@@ -1909,7 +2061,7 @@ def _compute_cell(
         base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
         base["status_detail"] = "仅含加分题（不计入常规满分分母）"
         return base
-    if not all_max_known:
+    if not effective_max_complete:
         base["status"] = STATUS_UNKNOWN_MAX
         base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
         base["status_detail"] = "存在未确认或未知满分的计分项，仅展示班均实得分与有效人数，不计算得分率"
@@ -1924,10 +2076,12 @@ def _compute_cell(
     if non_bonus_count > 0 and abs(regular_valid_score_sum) <= _FLOAT_TOL:
         base["status"] = STATUS_REAL_ZERO
         base["status_label"] = CELL_STATUS_LABELS[STATUS_REAL_ZERO]
-        base["status_detail"] = "全员实考得 0 分（真实零分，非未考查）"
+        base["status_detail"] = _partial_detail() or "全员实考得 0 分（真实零分，非未考查）"
     else:
         base["status"] = STATUS_SCORED
         base["status_label"] = CELL_STATUS_LABELS[STATUS_SCORED]
+        if base["partial_unrecorded"]:
+            base["status_detail"] = _partial_detail()
     return base
 
 
@@ -1999,6 +2153,10 @@ def _attach_comparisons(cells: list[dict[str, Any]], all_columns: list[dict[str,
                 "prev_difficulty_evidences": prev_tested["difficulty_evidences"],
                 "prev_actual_score": prev_tested["actual_score"],
                 "prev_max_points": prev_tested["max_points"],
+                "prev_paper_max_points": prev_tested["paper_max_points"],
+                "prev_effective_max_points": prev_tested["effective_max_points"],
+                "prev_partial_unrecorded": prev_tested["partial_unrecorded"],
+                "prev_unrecorded_item_count": prev_tested["unrecorded_item_count"],
                 "prev_score_rate": prev_tested["score_rate"],
                 "prev_valid_count": prev_tested["valid_count"],
                 "rate_delta": rate_delta,
