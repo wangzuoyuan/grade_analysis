@@ -74,10 +74,13 @@ export function HomeworkCorrectionEntryCard({
   const [assignedDate, setAssignedDate] = useState(todayISO)
   const [dueDate, setDueDate] = useState('')
 
-  // ── 普通订正（无小题明细）状态 ──
+  // ── 普通订正（无小题明细）状态（绑定表单签名与请求序号，防迟到确认覆盖新表单） ──
   const [manualExamName, setManualExamName] = useState('')
   const [manualExamDate, setManualExamDate] = useState('')
-  const [manualPreview, setManualPreview] = useState<HomeworkPreviewResponse | null>(null)
+  const [manualPreviewState, setManualPreviewState] = useState<{
+    preview: HomeworkPreviewResponse
+    formKey: string
+  } | null>(null)
   const [manualResult, setManualResult] = useState<HomeworkConfirmResponse | null>(null)
 
   // ── 试卷订正预览/确认（绑定表单签名与请求序号，防慢响应错绑） ──
@@ -94,8 +97,13 @@ export function HomeworkCorrectionEntryCard({
   const paperConfirmSeqRef = useRef(0)
   const submittedPaperTokensRef = useRef<Set<string>>(new Set())
   const manualReqSeqRef = useRef(0)
+  const manualConfirmSeqRef = useRef(0)
   const activePaperPreviewRef = useRef<{
     preview: HomeworkCorrectionPreviewResponse
+    formKey: string
+  } | null>(null)
+  const activeManualPreviewRef = useRef<{
+    preview: HomeworkPreviewResponse
     formKey: string
   } | null>(null)
 
@@ -118,6 +126,20 @@ export function HomeworkCorrectionEntryCard({
   const currentPaperFormKeyRef = useRef(currentPaperFormKey)
   currentPaperFormKeyRef.current = currentPaperFormKey
 
+  const currentManualFormKey = JSON.stringify({
+    mode,
+    teachingClassId: typeof teachingClassId === 'number' ? teachingClassId : null,
+    academicYearId: typeof academicYearId === 'number' ? academicYearId : null,
+    subject: scopeSubject ?? null,
+    manualExamName: manualExamName.trim(),
+    manualExamDate,
+    content: content.trim(),
+    assignedDate,
+    dueDate,
+  })
+  const currentManualFormKeyRef = useRef(currentManualFormKey)
+  currentManualFormKeyRef.current = currentManualFormKey
+
   function invalidatePaperPreview() {
     paperReqSeqRef.current += 1
     paperConfirmSeqRef.current += 1
@@ -133,7 +155,9 @@ export function HomeworkCorrectionEntryCard({
 
   function invalidateManualPreview() {
     manualReqSeqRef.current += 1
-    setManualPreview(null)
+    manualConfirmSeqRef.current += 1
+    activeManualPreviewRef.current = null
+    setManualPreviewState(null)
     setPreviewing(false)
     setConfirming(false)
   }
@@ -141,6 +165,7 @@ export function HomeworkCorrectionEntryCard({
   useEffect(() => {
     setError(null)
     paperConfirmSeqRef.current += 1
+    manualConfirmSeqRef.current += 1
     invalidatePaperPreview()
     invalidateManualPreview()
     setPaperResult(null)
@@ -152,6 +177,8 @@ export function HomeworkCorrectionEntryCard({
       paperReqSeqRef.current += 1
       paperConfirmSeqRef.current += 1
       manualReqSeqRef.current += 1
+      manualConfirmSeqRef.current += 1
+      activeManualPreviewRef.current = null
       const active = activePaperPreviewRef.current
       activePaperPreviewRef.current = null
       if (active && !submittedPaperTokensRef.current.has(active.preview.token)) {
@@ -209,6 +236,11 @@ export function HomeworkCorrectionEntryCard({
       Boolean(paperPreviewState.preview.include_zero_loss) === effectiveIncludeZeroLoss,
   )
   const paperPreview = isPaperPreviewMatched && paperPreviewState ? paperPreviewState.preview : null
+  const isManualPreviewMatched = Boolean(
+    manualPreviewState != null && manualPreviewState.formKey === currentManualFormKey,
+  )
+  const manualPreview =
+    isManualPreviewMatched && manualPreviewState ? manualPreviewState.preview : null
 
   async function handleCancelPaperPreview() {
     invalidatePaperPreview()
@@ -332,6 +364,7 @@ export function HomeworkCorrectionEntryCard({
       content.trim() || (manualExamName.trim() ? `${manualExamName.trim()} 订正` : '试卷订正')
     invalidateManualPreview()
     const reqSeq = manualReqSeqRef.current
+    const reqFormKey = currentManualFormKeyRef.current
     setPreviewing(true)
     setError(null)
     setManualResult(null)
@@ -350,32 +383,69 @@ export function HomeworkCorrectionEntryCard({
         ...(dueDate ? { due_date: dueDate } : {}),
         input: { kind: 'full', exceptions: [] },
       })
-      if (manualReqSeqRef.current !== reqSeq) return
-      setManualPreview(resp)
+      if (
+        manualReqSeqRef.current !== reqSeq ||
+        currentManualFormKeyRef.current !== reqFormKey
+      ) {
+        return
+      }
+      const bound = { preview: resp, formKey: reqFormKey }
+      activeManualPreviewRef.current = bound
+      setManualPreviewState(bound)
     } catch (err) {
-      if (manualReqSeqRef.current === reqSeq) {
+      if (
+        manualReqSeqRef.current === reqSeq &&
+        currentManualFormKeyRef.current === reqFormKey
+      ) {
         setError(apiErrorMessage(err))
       }
     } finally {
-      if (manualReqSeqRef.current === reqSeq) {
+      if (
+        manualReqSeqRef.current === reqSeq &&
+        currentManualFormKeyRef.current === reqFormKey
+      ) {
         setPreviewing(false)
       }
     }
   }
 
   async function handleManualConfirm() {
-    if (!manualPreview || busy) return
+    const active = activeManualPreviewRef.current
+    if (
+      !isManualPreviewMatched ||
+      !manualPreview ||
+      !active ||
+      active.formKey !== currentManualFormKeyRef.current ||
+      previewing ||
+      confirming
+    ) {
+      if (active && active.formKey !== currentManualFormKeyRef.current) {
+        invalidateManualPreview()
+      }
+      return
+    }
+    const tok = manualPreview.token
+    const reqConfirmSeq = ++manualConfirmSeqRef.current
+    const reqFormKey = currentManualFormKeyRef.current
+    const isSameManualConfirm = () =>
+      manualConfirmSeqRef.current === reqConfirmSeq &&
+      currentManualFormKeyRef.current === reqFormKey
     setConfirming(true)
     setError(null)
     try {
-      const res = await homeworkConfirm(manualPreview.token)
-      setManualResult(res)
-      setManualPreview(null)
+      const res = await homeworkConfirm(tok)
       onConfirmed()
+      if (!isSameManualConfirm()) return
+      activeManualPreviewRef.current = null
+      setManualPreviewState(null)
+      setManualResult(res)
     } catch (err) {
+      if (!isSameManualConfirm()) return
       setError(apiErrorMessage(err))
     } finally {
-      setConfirming(false)
+      if (isSameManualConfirm()) {
+        setConfirming(false)
+      }
     }
   }
 
@@ -469,6 +539,7 @@ export function HomeworkCorrectionEntryCard({
                 type="button"
                 disabled={busy || typeof teachingClassId !== 'number'}
                 onClick={handleManualPreview}
+                data-testid="hw-entry-manual-preview-btn"
               >
                 {busy ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
                 预览普通订正批次
@@ -478,11 +549,16 @@ export function HomeworkCorrectionEntryCard({
                 <span className="text-xs text-slate-600">
                   将创建 1 个普通订正批次，应交 {String(manualPreview.assignment.expected_members.length)} 人。
                 </span>
-                <Button type="button" disabled={busy} onClick={handleManualConfirm}>
+                <Button
+                  type="button"
+                  disabled={!isManualPreviewMatched || busy}
+                  onClick={handleManualConfirm}
+                  data-testid="hw-entry-manual-confirm-btn"
+                >
                   {busy ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
                   确认创建
                 </Button>
-                <Button type="button" variant="outline" onClick={() => setManualPreview(null)}>
+                <Button type="button" variant="outline" onClick={invalidateManualPreview}>
                   取消
                 </Button>
               </>

@@ -1117,3 +1117,119 @@ test('PR #51 r4 P2: HomeworkCorrectionEntryCard switching paper in same window i
     h.unmount()
   }
 })
+
+test('PR #51 r5 P2: manual correction late confirm success/error/busy never overwrites new exam form', async () => {
+  for (const outcome of ['success', 'error', 'late_while_b_confirming']) {
+    const deferredA = createDeferred()
+    const deferredB = createDeferred()
+    let confirmedCount = 0
+
+    const h = createEntryCardHarness({
+      homeworkCorrectionPapers: async () => ({ papers: [] }),
+      homeworkCorrectionPreview: async () => makePreviewPayload(),
+      homeworkCorrectionCancelPreview: async () => ({ success: true }),
+      homeworkCorrectionConfirm: async () => ({}),
+      homeworkPreview: async (req) => ({
+        token: req.source_exam_name === 'A' ? 'tok-manual-A' : 'tok-manual-B',
+        assignment: { expected_members: [{ person_id: 1, name: '张明' }] },
+      }),
+      homeworkConfirm: (tok) => {
+        if (tok === 'tok-manual-A') return deferredA.promise
+        return deferredB.promise
+      },
+    })
+
+    h.render({
+      mode: 'manual',
+      scopeSubject: '物理',
+      teachingClassId: 1,
+      academicYearId: 1,
+      onConfirmed: () => {
+        confirmedCount += 1
+      },
+    })
+    h.rerender()
+
+    // 1. 填考试名 A → 预览 → 点击确认（延迟响应）
+    findNode(h.getTree(), (n) => n.props?.id === 'manual-corr-exam').props.onChange({ target: { value: 'A' } })
+    h.rerender()
+    await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-preview-btn').props.onClick()
+    await h.flushMicrotasks()
+    const confirmAPromise = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn').props.onClick()
+    h.rerender()
+
+    // 2. 不离页改考试名为 B → 预览 B
+    findNode(h.getTree(), (n) => n.props?.id === 'manual-corr-exam').props.onChange({ target: { value: 'B' } })
+    h.rerender()
+    await findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-preview-btn').props.onClick()
+    await h.flushMicrotasks()
+    assert.ok(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn'))
+
+    if (outcome === 'late_while_b_confirming') {
+      // 3a. B 进入确认中（忙碌态）时放行 A 的迟到成功回包
+      const confirmBPromise = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn').props.onClick()
+      h.rerender()
+      assert.equal(findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn').props.disabled, true)
+
+      deferredA.resolve({ assignment_id: 501 })
+      await confirmAPromise
+      await h.flushMicrotasks()
+
+      assert.equal(confirmedCount, 1)
+      const btnB = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn')
+      assert.ok(btnB, 'B confirm button must remain while B is confirming')
+      assert.equal(btnB.props.disabled, true, 'late A must not clear B confirming busy state')
+      assert.equal(
+        findNode(
+          h.getTree(),
+          (n) => Array.isArray(n.props?.children) && n.props.children.filter((c) => typeof c === 'string').join('').includes('#501'),
+        ),
+        null,
+        'late A result must not overwrite B form',
+      )
+
+      // 放行 B 成功 → 页面显示 B 的批次号 #502
+      deferredB.resolve({ assignment_id: 502 })
+      await confirmBPromise
+      await h.flushMicrotasks()
+      assert.equal(confirmedCount, 2)
+      const bResult = findNode(
+        h.getTree(),
+        (n) => Array.isArray(n.props?.children) && n.props.children.filter((c) => typeof c === 'string').join('').includes('#502'),
+      )
+      assert.ok(bResult, 'B success banner #502 should be rendered')
+    } else if (outcome === 'success') {
+      deferredA.resolve({ assignment_id: 501 })
+      await confirmAPromise
+      await h.flushMicrotasks()
+
+      assert.equal(confirmedCount, 1, 'onConfirmed should still refresh parent list for A')
+      const btnB = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn')
+      assert.ok(btnB, 'B confirm button must remain after late A success')
+      assert.equal(btnB.props.disabled, false)
+      assert.equal(
+        findNode(
+          h.getTree(),
+          (n) => Array.isArray(n.props?.children) && n.props.children.filter((c) => typeof c === 'string').join('').includes('#501'),
+        ),
+        null,
+        'late A success banner must not overwrite B form',
+      )
+    } else {
+      deferredA.reject(new Error('A 确认失败旧错误'))
+      await confirmAPromise
+      await h.flushMicrotasks()
+
+      assert.equal(confirmedCount, 0)
+      const btnB = findNode(h.getTree(), (n) => n.props?.['data-testid'] === 'hw-entry-manual-confirm-btn')
+      assert.ok(btnB, 'B confirm button must remain after late A error')
+      assert.equal(btnB.props.disabled, false)
+      assert.equal(
+        findNode(h.getTree(), (n) => typeof n.props?.children === 'string' && n.props.children.includes('A 确认失败旧错误')),
+        null,
+        'late A error must not appear in B form',
+      )
+    }
+    h.unmount()
+  }
+})
