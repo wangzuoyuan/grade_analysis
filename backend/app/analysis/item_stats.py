@@ -1872,7 +1872,26 @@ def get_student_paper_detail(
     if target is None:
         raise ResourceOutOfScope("未在当前试卷版本与权限范围内找到该学生记录")
 
-    unit_by_id = {u["unit_id"]: u for u in (stats.get("units") or [])}
+    # 省略 teaching_class_id 且同卷导入了多班时，按学生所在教学班重取单班统计，
+    # 确保 class_score_rate / class_avg_score 严格对齐 student.class_label（与显式传参完全一致）
+    target_class_id = int(target["teaching_class_id"])
+    if teaching_class_id is None and stats.get("selected_class_ids") != [target_class_id]:
+        stats = compute_paper_item_stats(
+            db, ctx, paper_version_id, teaching_class_ids=[target_class_id]
+        )
+        students = (stats.get("matrix") or {}).get("students") or []
+        target = next(
+            (
+                s
+                for s in students
+                if s.get("identity_id") is not None
+                and int(s["identity_id"]) == int(identity_id)
+            ),
+            None,
+        )
+        if target is None:
+            raise ResourceOutOfScope("未在当前试卷版本与权限范围内找到该学生记录")
+
     cells = target.get("cells") or {}
 
     items_out: list[dict[str, Any]] = []

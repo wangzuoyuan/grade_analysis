@@ -768,10 +768,23 @@ def test_same_paper_comparison_export_alignment_cache_refresh_and_auth(client):
     assert ",0," in full_text or '"0"' in full_text
     assert "待核分" in full_text
 
-    # 个人逐题明细接口（交付给 E1 / #24）：版本与分数对齐，不含错因臆断词
+    # 个人逐题明细接口（交付给 E1 / #24）：版本与分数对齐，不含错因臆断词，
+    # 且省略 teaching_class_id 与显式传所在教学班 ID 时班级基准（class_score_rate/class_avg_score）完全一致
     det = client.get(f"{API}/papers/{pv1_id}/students/{c1p2[0]}?academic_year_id={ay_id}")
     assert det.status_code == 200, det.text
     det_json = det.json()
+    det_with_cls = client.get(
+        f"{API}/papers/{pv1_id}/students/{c1p2[0]}?academic_year_id={ay_id}&teaching_class_id={c1_id}"
+    )
+    assert det_with_cls.status_code == 200, det_with_cls.text
+    det_cls_json = det_with_cls.json()
+    assert det_json["student"] == det_cls_json["student"]
+    assert det_json["summary"] == det_cls_json["summary"]
+    assert det_json["items"] == det_cls_json["items"]
+    q1_det = next(it for it in det_json["items"] if it["unit_id"] == "q1")
+    # 一班 q1=(4+0)/(4*2)=50%、均分 2.0（绝非跨两班合计的 66.67% / 2.67）
+    assert q1_det["class_score_rate"] == 0.5
+    assert q1_det["class_avg_score"] == 2.0
     assert det_json["paper_version"]["revision_counter"] == d1["paper_version"]["revision_counter"]
     assert det_json["summary"]["valid_score_sum"] == 6.0
     assert det_json["summary"]["effective_max_sum"] == 10.0
