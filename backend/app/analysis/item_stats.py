@@ -1909,11 +1909,14 @@ def get_student_paper_detail(
                 "unit_kind": u["unit_kind"],
                 "item_id": u.get("item_id"),
                 "group_key": u.get("group_key"),
+                "member_labels": list(u.get("member_labels") or []),
                 "label": u["label"],
                 "question_no": u.get("question_no"),
                 "sub_no": u.get("sub_no"),
                 "paper_path": u.get("paper_path"),
                 "page_label": u.get("page_label"),
+                "question_type": u.get("question_type"),
+                "review_status": u.get("review_status"),
                 "scoring_mode": u.get("scoring_mode"),
                 "scoring_mode_label": u.get("scoring_mode_label"),
                 "counted_in_total": bool(u.get("counted_in_total")),
@@ -1940,6 +1943,7 @@ def get_student_paper_detail(
         )
 
     counted_items = [x for x in items_out if x["counted_in_total"] and x["rate_status"] == RATE_STATUS_READY]
+    loss_items = [x for x in items_out if x["is_lost"]]
     return {
         "paper_version": stats["paper_version"],
         "cache": stats.get("cache"),
@@ -1966,8 +1970,320 @@ def get_student_paper_detail(
             "group_loss_unit_count": sum(1 for x in counted_items if x["category"] == "group_loss"),
             "full_unit_count": sum(1 for x in counted_items if x["category"] == "full"),
             "indeterminable_count": sum(1 for x in counted_items if x["category"] == "indeterminable"),
+            "all_indeterminable_count": sum(1 for x in items_out if x["category"] == "indeterminable"),
         },
+        "loss_items": loss_items,
         "items": items_out,
+        "disclaimer": DISCLAIMER_OBJECTIVE_ONLY,
+    }
+
+
+def _paper_exam_key(db: Session, pv: WsPaperVersion) -> str:
+    if pv.exam_event_id is not None:
+        return f"event:{events.canonical_id(db, int(pv.exam_event_id))}"
+    date_part = pv.exam_date.isoformat() if pv.exam_date else ""
+    return f"legacy:{pv.exam_name}|{date_part}"
+
+
+def list_student_item_analysis_papers(
+    db: Session,
+    ctx: Any,
+    identity_id: int,
+    *,
+    teaching_class_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """列出某学生在当前教学权限范围内具备小题分析明细的历次试卷版本（E1 / #24 档案复用）。
+
+    - 严格校验 identity_id 属于当前学年、学科及教学班权限，防止跨学年同名学生或越权读取；
+    - 每场试卷的汇总直接复用 ``get_student_paper_detail``（与班级矩阵共享同一 D6 核算与修订版本）。
+    """
+    scoped_class_ids = list(ctx.class_ids)
+    if teaching_class_id is not None:
+        if teaching_class_id not in ctx.class_ids:
+            raise ResourceOutOfScope(f"无权访问教学班 #{teaching_class_id} 的学生小题记录")
+        scoped_class_ids = [int(teaching_class_id)]
+
+    if not scoped_class_ids:
+        raise ResourceOutOfScope("当前教学范围无可用班级")
+
+    # 校验该学生是否属于当前教学权限（名册成员或本学年该学科已确认导入的匹配学生）
+    in_ctx_members = int(identity_id) in set(int(pid) for pid in (ctx.member_person_ids or []))
+    in_class_enrollment = (
+        db.query(TeachingClassMember.id)
+        .filter(
+            TeachingClassMember.teaching_class_id.in_(scoped_class_ids),
+            TeachingClassMember.identity_id == int(identity_id),
+        )
+        .first()
+        is not None
+    )
+    if not in_ctx_members and not in_class_enrollment:
+        raise ResourceOutOfScope("学生不在当前学年学科与权限范围内")
+
+    # 仅查找当前学年、当前学科下，在权限班级中有已确认导入的试卷版本
+    confirmed_pv_ids = [
+        int(row[0])
+        for row in (
+            db.query(WsPaperClassImport.paper_version_id)
+            .join(WsPaperVersion, WsPaperVersion.id == WsPaperClassImport.paper_version_id)
+            .filter(
+                WsPaperClassImport.status == "confirmed",
+                WsPaperClassImport.teaching_class_id.in_(scoped_class_ids),
+                WsPaperVersion.academic_year_id == ctx.academic_year_id,
+                WsPaperVersion.subject == ctx.subject,
+            )
+            .distinct()
+            .all()
+        )
+    ]
+    if not confirmed_pv_ids:
+        return {
+            "identity_id": int(identity_id),
+            "academic_year_id": ctx.academic_year_id,
+            "subject": ctx.subject,
+            "papers": [],
+            "disclaimer": DISCLAIMER_OBJECTIVE_ONLY,
+        }
+
+    pvs = (
+        db.query(WsPaperVersion)
+        .filter(WsPaperVersion.id.in_(confirmed_pv_ids))
+        .order_by(WsPaperVersion.exam_date.desc(), WsPaperVersion.id.desc())
+        .all()
+    )
+
+    papers_out: list[dict[str, Any]] = []
+    for pv in pvs:
+        try:
+            detail = get_student_paper_detail(
+                db,
+                ctx,
+                pv.id,
+                int(identity_id),
+                teaching_class_id=teaching_class_id,
+            )
+        except ResourceOutOfScope:
+            continue
+        papers_out.append(
+            {
+                "exam_key": _paper_exam_key(db, pv),
+                "paper_version": detail["paper_version"],
+                "student": detail["student"],
+                "summary": detail["summary"],
+                "loss_count": detail["summary"]["lost_unit_count"],
+                "loss_sum": detail["summary"]["loss_sum"],
+            }
+        )
+
+    return {
+        "identity_id": int(identity_id),
+        "academic_year_id": ctx.academic_year_id,
+        "subject": ctx.subject,
+        "papers": papers_out,
+        "disclaimer": DISCLAIMER_OBJECTIVE_ONLY,
+    }
+
+
+def preview_paper_loss_lists(
+    db: Session,
+    ctx: Any,
+    paper_version_id: int,
+    *,
+    teaching_class_ids: Optional[Sequence[int]] = None,
+    identity_ids: Optional[Sequence[int]] = None,
+    mode: str = "personal_loss",
+    unit_ids: Optional[Sequence[str]] = None,
+    include_zero_loss: bool = False,
+    expected_revision_counter: Optional[int] = None,
+) -> dict[str, Any]:
+    """按试卷修订版本预览逐人题单（E1 / #24 交付给 E2 / #25 布置订正使用）。
+
+    - 与 D6 ``compute_paper_item_stats`` 完全共用同一套核算与修订版本，严禁自行重算或跨卷；
+    - ``personal_loss`` 模式默认排除无失分题者（如全对、缺考、未录、仅未知满分）并给出客观排除原因；
+    - 只供有权限教师查看，不建立学生账号、不自动发送给学生、不臆断错因。
+    """
+    if mode not in ("personal_loss", "selected_units", "full_paper"):
+        raise InvalidScopeParam("mode 必须为 personal_loss / selected_units / full_paper")
+
+    stats = compute_paper_item_stats(
+        db,
+        ctx,
+        paper_version_id,
+        teaching_class_ids=teaching_class_ids,
+    )
+    pv_info = stats["paper_version"]
+    current_rev = int(pv_info.get("revision_counter") or 1)
+    rev_matched = expected_revision_counter is None or int(expected_revision_counter) == current_rev
+
+    units: list[dict[str, Any]] = list(stats.get("units") or [])
+    units_by_id = {u["unit_id"]: u for u in units}
+
+    requested_unit_ids: list[str] = []
+    if mode == "selected_units":
+        requested_unit_ids = [uid.strip() for uid in (unit_ids or []) if uid and uid.strip()]
+        if not requested_unit_ids:
+            raise InvalidScopeParam("selected_units 模式必须指定至少一个 unit_ids")
+        missing_uids = [uid for uid in requested_unit_ids if uid not in units_by_id]
+        if missing_uids:
+            raise InvalidScopeParam(f"指定题目不在当前试卷版本中：{', '.join(missing_uids)}")
+
+    all_students: list[dict[str, Any]] = list((stats.get("matrix") or {}).get("students") or [])
+    if identity_ids is not None:
+        req_id_list = [int(pid) for pid in identity_ids]
+        available_id_set = {
+            int(s["identity_id"]) for s in all_students if s.get("identity_id") is not None
+        }
+        missing_pids = [pid for pid in req_id_list if pid not in available_id_set]
+        if missing_pids:
+            raise ResourceOutOfScope(
+                f"部分学生不在当前试卷版本或权限范围内：{', '.join(str(p) for p in missing_pids)}"
+            )
+        req_id_set = set(req_id_list)
+        candidate_students = [
+            s for s in all_students
+            if s.get("identity_id") is not None and int(s["identity_id"]) in req_id_set
+        ]
+    else:
+        candidate_students = all_students
+
+    full_paper_units = [
+        u for u in units if u.get("counted_in_total") and u.get("rate_status") == RATE_STATUS_READY
+    ]
+    if not full_paper_units:
+        full_paper_units = units
+
+    def _snapshot_item(u: dict[str, Any], c: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "unit_id": u["unit_id"],
+            "unit_kind": u["unit_kind"],
+            "item_id": u.get("item_id"),
+            "group_key": u.get("group_key"),
+            "member_labels": list(u.get("member_labels") or []),
+            "label": u["label"],
+            "question_no": u.get("question_no"),
+            "sub_no": u.get("sub_no"),
+            "paper_path": u.get("paper_path"),
+            "page_label": u.get("page_label"),
+            "question_type": u.get("question_type"),
+            "scoring_mode": u.get("scoring_mode"),
+            "category": c.get("category", "indeterminable"),
+            "status": c.get("status", CELL_UNRECORDED),
+            "status_label": c.get("status_label", "未录"),
+            "score": c.get("score"),
+            "max_points": u.get("max_points"),
+            "loss": c.get("loss"),
+            "is_lost": bool(c.get("is_lost")),
+            "raw_answer": c.get("raw_answer"),
+            "reference_answer": u.get("reference_answer"),
+            "primary_kp": u.get("primary_kp"),
+            "secondary_kps": list(u.get("secondary_kps") or []),
+            "max_points_source": u.get("max_points_source"),
+            "max_points_evidence": u.get("max_points_evidence"),
+        }
+
+    assigned: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+
+    for s in candidate_students:
+        pid = s.get("identity_id")
+        if pid is None:
+            excluded.append(
+                {
+                    "identity_id": None,
+                    "student_key": s["student_key"],
+                    "student_name": s["student_name"],
+                    "student_id_text": s.get("student_id_text"),
+                    "teaching_class_id": s["teaching_class_id"],
+                    "class_label": s["class_label"],
+                    "exclude_reason": "未匹配名册身份（暂缓核对），不进入正式题单",
+                }
+            )
+            continue
+
+        if s.get("is_held"):
+            excluded.append(
+                {
+                    "identity_id": int(pid),
+                    "student_key": s["student_key"],
+                    "student_name": s["student_name"],
+                    "student_id_text": s.get("student_id_text"),
+                    "teaching_class_id": s["teaching_class_id"],
+                    "class_label": s["class_label"],
+                    "exclude_reason": "该行处于导入暂缓待核状态，不进入正式题单",
+                }
+            )
+            continue
+
+        cells = s.get("cells") or {}
+        if mode == "personal_loss":
+            selected_units_for_student = [
+                u for u in units if bool((cells.get(u["unit_id"]) or {}).get("is_lost"))
+            ]
+        elif mode == "selected_units":
+            selected_units_for_student = [units_by_id[uid] for uid in requested_unit_ids]
+        else:
+            selected_units_for_student = full_paper_units
+
+        item_snapshots = [
+            _snapshot_item(u, cells.get(u["unit_id"]) or {})
+            for u in selected_units_for_student
+        ]
+
+        if mode == "personal_loss" and not item_snapshots and not include_zero_loss:
+            valid_cnt = int(s.get("valid_unit_count") or 0)
+            reason = (
+                "本卷已核实题目全对，无失分题"
+                if valid_cnt > 0
+                else "本卷暂无可判定失分题（缺考、未录、未选做或满分未知）"
+            )
+            excluded.append(
+                {
+                    "identity_id": int(pid),
+                    "student_key": s["student_key"],
+                    "student_name": s["student_name"],
+                    "student_id_text": s.get("student_id_text"),
+                    "teaching_class_id": s["teaching_class_id"],
+                    "class_label": s["class_label"],
+                    "exclude_reason": reason,
+                }
+            )
+            continue
+
+        loss_total = round(
+            sum(float(x["loss"]) for x in item_snapshots if x.get("is_lost") and x.get("loss") is not None),
+            4,
+        )
+        assigned.append(
+            {
+                "identity_id": int(pid),
+                "student_key": s["student_key"],
+                "student_name": s["student_name"],
+                "student_id_text": s.get("student_id_text"),
+                "teaching_class_id": s["teaching_class_id"],
+                "class_label": s["class_label"],
+                "item_count": len(item_snapshots),
+                "lost_unit_count": int(s.get("lost_unit_count") or 0),
+                "loss_sum": loss_total if mode == "personal_loss" else s.get("loss_sum"),
+                "items": item_snapshots,
+            }
+        )
+
+    return {
+        "paper_version": pv_info,
+        "cache": stats.get("cache"),
+        "revision_check": {
+            "expected_revision_counter": expected_revision_counter,
+            "current_revision_counter": current_rev,
+            "matched": rev_matched,
+        },
+        "mode": mode,
+        "include_zero_loss": bool(include_zero_loss),
+        "selected_class_ids": stats.get("selected_class_ids") or [],
+        "total_candidate_students": len(candidate_students),
+        "assigned_student_count": len(assigned),
+        "excluded_student_count": len(excluded),
+        "students": assigned,
+        "excluded_students": excluded,
         "disclaimer": DISCLAIMER_OBJECTIVE_ONLY,
     }
 

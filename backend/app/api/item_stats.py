@@ -22,6 +22,8 @@ from app.analysis.item_stats import (
     compute_paper_item_stats,
     filter_paper_stats,
     get_student_paper_detail,
+    list_student_item_analysis_papers,
+    preview_paper_loss_lists,
 )
 from app.api import domain_endpoint
 from app.api.students_mgmt import _teaching_ctx
@@ -173,6 +175,69 @@ def get_student_item_detail(
         paper_version_id,
         identity_id,
         teaching_class_id=teaching_class_id,
+    )
+
+
+@router.get("/students/{identity_id}/papers")
+@domain_endpoint
+def get_student_item_analysis_papers(
+    identity_id: int,
+    academic_year_id: Optional[int] = Query(None),
+    term_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    teaching_class_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """查询学生在当前教学权限范围内的历次小题分析试卷清单（供学生档案复用 E1 个人题单）。"""
+    ctx = _teaching_ctx(
+        db,
+        academic_year_id,
+        teaching_class_id,
+        term_id=term_id,
+        subject=(subject or "").strip() or None,
+    )
+    return list_student_item_analysis_papers(
+        db,
+        ctx,
+        identity_id,
+        teaching_class_id=teaching_class_id,
+    )
+
+
+@router.get("/papers/{paper_version_id}/loss-list-preview")
+@domain_endpoint
+def get_paper_loss_list_preview(
+    paper_version_id: int,
+    academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
+    teaching_class_ids: Optional[str] = Query(None),
+    identity_ids: Optional[str] = Query(None),
+    mode: str = Query("personal_loss"),
+    unit_ids: Optional[str] = Query(None),
+    include_zero_loss: bool = Query(False),
+    expected_revision_counter: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """按试卷版本预览逐人失分题清单（E1 / #24 交付 E2 / #25 布置订正使用，只供有权限教师查看）。"""
+    class_ids = _parse_int_list(teaching_class_ids, "teaching_class_ids")
+    parsed_identity_ids = _parse_int_list(identity_ids, "identity_ids")
+    parsed_unit_ids = _parse_str_list(unit_ids)
+    ctx = _teaching_ctx_for_paper(
+        db,
+        paper_version_id,
+        academic_year_id=academic_year_id,
+        subject=subject,
+    )
+    return preview_paper_loss_lists(
+        db,
+        ctx,
+        paper_version_id,
+        teaching_class_ids=class_ids,
+        identity_ids=parsed_identity_ids,
+        mode=mode,
+        unit_ids=parsed_unit_ids,
+        include_zero_loss=include_zero_loss,
+        expected_revision_counter=expected_revision_counter,
     )
 
 

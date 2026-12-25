@@ -84,6 +84,13 @@ import { ProfileActions, ProfileAttention, ProfilePresentation, ProfileSection, 
 import { parsePositiveInt } from '@/lib/follow-up-sync'
 import { profileScope, teachingProfileTermFilter, updateProfileTermQuery } from '@/lib/student-profile'
 import { apiErrorMessage } from '@/components/link/error-text'
+import { StudentItemDetailDrawer } from '@/components/scores/StudentItemDetailDrawer'
+import {
+  fetchStudentItemAnalysisPapers,
+  formatScoreNum,
+  matchStudentPapersToExam,
+  type StudentItemAnalysisPaperEntry,
+} from '@/lib/item-stats-api'
 import { useWorkspace, WorkspaceSwitcher } from '@/lib/workspace'
 import { analysisScopeQuery } from '@/components/scores/shared'
 import HomeworkCard from '@/components/HomeworkCard'
@@ -216,6 +223,9 @@ export default function StudentPage() {
   const [profile, setProfile] = useState<StudentProfile | null>(null)
   const [ranks, setRanks] = useState<Map<string, ExamRankLookup>>(new Map())
   const [goalLines, setGoalLines] = useState<GoalStudentResponse | null>(null)
+  const [itemPapers, setItemPapers] = useState<StudentItemAnalysisPaperEntry[]>([])
+  const [lossDrawerPaper, setLossDrawerPaper] = useState<StudentItemAnalysisPaperEntry | null>(null)
+  const [lossDrawerOpen, setLossDrawerOpen] = useState(false)
   const [selectedMetricId, setSelectedMetricId] = useState<string | null>(null)
   const [terms, setTerms] = useState<TermWindow[]>([])
   const [localTermId, setLocalTermId] = useState<string | null>(null)
@@ -240,6 +250,9 @@ export default function StudentPage() {
     setProfile(null)
     setRanks(new Map())
     setGoalLines(null)
+    setItemPapers([])
+    setLossDrawerOpen(false)
+    setLossDrawerPaper(null)
     fetchStudent('teaching', personId, scopeQ)
       .then(async (p) => {
         // 逐场名次：对画像里出现过的每场考试按教学分析口径取一次该场学生表（使用稳定 exam_key）
@@ -252,6 +265,23 @@ export default function StudentPage() {
         )
         // B4（#11）目标线：可选叠加，无目标线时返回空 lines，不影响任何展示
         const goals = await fetchStudentGoalLines('teaching', personId, scopeQ).catch(() => null)
+        // E1（#24）个人失分题清单：按当前学年/学科/教学班范围加载该生已有小题分析的试卷清单
+        const resolvedYearId =
+          p.metadata?.scope?.academic_year_id ??
+          (typeof scopeQ.academic_year_id === 'number' ? scopeQ.academic_year_id : null)
+        const resolvedClassId =
+          typeof scopeQ.teaching_class_id === 'number'
+            ? scopeQ.teaching_class_id
+            : p.metadata?.scope?.teaching_class_id ?? null
+        const resolvedSubject = p.metadata?.subject ?? null
+        const resolvedTermId = typeof scopeQ.term_id === 'number' ? scopeQ.term_id : null
+        const itemPapersRes = await fetchStudentItemAnalysisPapers({
+          identityId: personId,
+          academicYearId: resolvedYearId,
+          termId: resolvedTermId,
+          subject: resolvedSubject,
+          teachingClassId: resolvedClassId,
+        }).catch(() => null)
         const rows = await Promise.all(
           examKeys.map((name) =>
             fetchTeachingStudents(name, scopeQ)
@@ -259,9 +289,9 @@ export default function StudentPage() {
               .catch(() => [name, null as TeachingStudentsResponse | null] as const),
           ),
         )
-        return { p, rows, goals }
+        return { p, rows, goals, itemPapersRes }
       })
-      .then(({ p, rows, goals }) => {
+      .then(({ p, rows, goals, itemPapersRes }) => {
         if (req !== reqRef.current) return
         const map = new Map<string, ExamRankLookup>()
         for (const [name, res] of rows) {
@@ -286,6 +316,7 @@ export default function StudentPage() {
         setProfile(p)
         setRanks(map)
         setGoalLines(goals)
+        setItemPapers(itemPapersRes?.papers ?? [])
         setLoading(false)
       })
       .catch((err: unknown) => {
@@ -1137,6 +1168,7 @@ export default function StudentPage() {
                     {goalOverlay.lines.length > 0 && <TableHead>目标线</TableHead>}
                     <TableHead>教学班</TableHead>
                     <TableHead className="text-right">范围名次</TableHead>
+                    <TableHead>失分题清单</TableHead>
                     <TableHead>来源</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -1146,6 +1178,12 @@ export default function StudentPage() {
                     const validScore = p.score != null
                     const rankPt = rankSeries.points.find((r) => r.examKey === point.examKey)
                     const denom = rankPt?.meta.rankMeta.denominator
+                    const matchedPapers = matchStudentPapersToExam(itemPapers, {
+                      examKey: point.examKey,
+                      examName: p.examName,
+                      examDate: p.examDate,
+                      subject: p.subject,
+                    })
                     return (
                       <TableRow key={`${point.examKey}-${p.subject}-${i}`} className="hover:bg-slate-50">
                         <TableCell className="font-medium">{p.examName}</TableCell>
@@ -1210,6 +1248,44 @@ export default function StudentPage() {
                             ? `${p.rank}${denom ? ` / ${denom}` : ''}`
                             : DASH}
                         </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          {matchedPapers.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {matchedPapers.map((entry) => {
+                                const pv = entry.paper_version
+                                const hasLoss = entry.loss_count > 0
+                                const labelText = hasLoss
+                                  ? `失分 ${String(entry.loss_count)} 题（-${formatScoreNum(entry.loss_sum)}分）`
+                                  : entry.summary.valid_unit_count > 0
+                                    ? '全对（0 失分）'
+                                    : '查看小题明细'
+                                return (
+                                  <button
+                                    key={pv.id}
+                                    type="button"
+                                    data-testid={`profile-loss-list-btn-${String(pv.id)}`}
+                                    onClick={() => {
+                                      setLossDrawerPaper(entry)
+                                      setLossDrawerOpen(true)
+                                    }}
+                                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs transition ${
+                                      hasLoss
+                                        ? 'border-rose-200 bg-rose-50 font-medium text-rose-700 hover:bg-rose-100'
+                                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <span>{labelText}</span>
+                                    <span className="text-[10px] text-slate-500">
+                                      {matchedPapers.length > 1 ? `${pv.paper_variant} ` : ''}v{String(pv.version_no)}·r{String(pv.revision_counter)}
+                                    </span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400">{DASH}</span>
+                          )}
+                        </TableCell>
                         <TableCell>
                           {p.sourceDomain === 'homeroom' ? (
                             <Badge variant="outline">班主任域投影</Badge>
@@ -1226,6 +1302,71 @@ export default function StudentPage() {
           ) : (
             <EmptyState title="暂无考试记录" />
           )}
+          {(() => {
+            const matchedIds = new Set<number>()
+            for (const point of metricSeries?.points ?? []) {
+              for (const entry of matchStudentPapersToExam(itemPapers, {
+                examKey: point.examKey,
+                examName: point.meta.examName,
+                examDate: point.meta.examDate,
+                subject: point.meta.subject,
+              })) {
+                matchedIds.add(entry.paper_version.id)
+              }
+            }
+            const extraPapers = itemPapers.filter((p) => {
+              if (matchedIds.has(p.paper_version.id)) return false
+              if (activeTerm) {
+                const ed = p.paper_version.exam_date
+                if (!ed) return false
+                if (activeTerm.start_date && ed < activeTerm.start_date) return false
+                if (activeTerm.end_date && ed > activeTerm.end_date) return false
+              }
+              return true
+            })
+            if (extraPapers.length === 0) return null
+            return (
+              <div className="mt-4 rounded-md border border-slate-200 bg-slate-50/70 p-3">
+                <div className="text-xs font-medium text-slate-700">
+                  其他已导入小题分析场次（点击查看个人失分题清单）
+                </div>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {extraPapers.map((entry) => {
+                    const pv = entry.paper_version
+                    const hasLoss = entry.loss_count > 0
+                    return (
+                      <button
+                        key={pv.id}
+                        type="button"
+                        data-testid={`profile-loss-list-btn-${String(pv.id)}`}
+                        onClick={() => {
+                          setLossDrawerPaper(entry)
+                          setLossDrawerOpen(true)
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs transition ${
+                          hasLoss
+                            ? 'border-rose-200 bg-rose-50 font-medium text-rose-700 hover:bg-rose-100'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span>{pv.exam_name}</span>
+                        <span>
+                          {hasLoss
+                            ? `失分 ${String(entry.loss_count)} 题（-${formatScoreNum(entry.loss_sum)}分）`
+                            : entry.summary.valid_unit_count > 0
+                              ? '全对'
+                              : '暂无有效分'}
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          v{String(pv.version_no)}·r{String(pv.revision_counter)}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })()}
         </CardContent>
       </Card>
       </ProfileSection>
@@ -1236,6 +1377,19 @@ export default function StudentPage() {
         {personId != null && <StudentNotes mode="teaching" personId={personId} scopeQ={scopeQ} />}
         {personId != null && <InterventionCard mode="teaching" personId={personId} scopeQ={scopeQ} />}
       </ProfileSection>
+
+      {/* E1 (#24) 与班级矩阵共用同一套个人失分题清单侧栏插槽 */}
+      <StudentItemDetailDrawer
+        open={lossDrawerOpen}
+        onOpenChange={setLossDrawerOpen}
+        paperVersionId={lossDrawerPaper?.paper_version.id ?? null}
+        identityId={personId}
+        studentNameHint={name || null}
+        classLabelHint={lossDrawerPaper?.student.class_label ?? classHeaderText ?? null}
+        academicYearId={academicYearId}
+        subject={lossDrawerPaper?.paper_version.subject ?? subject}
+        teachingClassId={lossDrawerPaper?.student.teaching_class_id ?? teachingClassId}
+      />
     </div>
   )
 }

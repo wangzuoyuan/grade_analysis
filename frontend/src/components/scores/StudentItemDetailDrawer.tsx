@@ -30,6 +30,8 @@ import {
   type StudentPaperDetailResponse,
 } from '@/lib/item-stats-api'
 
+export type StudentDetailCategoryFilter = 'lost' | 'all' | ItemDetailCategory
+
 export interface StudentItemDetailSlotProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -39,14 +41,20 @@ export interface StudentItemDetailSlotProps {
   classLabelHint?: string | null
   heldNotes?: string[]
   academicYearId?: number | null
+  subject?: string | null
   teachingClassId?: number | null
-  /** 通知宿主跳回/高亮讲评表与矩阵中的对应题目。 */
+  /** 默认进入的分类标签（默认 'lost' 聚焦个人失分题清单，可切全部/各类明细）。 */
+  defaultCategory?: StudentDetailCategoryFilter
+  /** 上层重新核分或刷新时递增，保证打开中的侧栏立即同步最新修订版本。 */
+  refreshKey?: number
+  /** 通知宿主跳回/高亮讲评表与矩阵中的对应题目（返回保留原筛选）。 */
   onJumpToUnit?: (unitId: string) => void
-  /** 预留给 E1 (#24) / E2 (#25) 注入「加入订正」等扩展动作插槽。 */
+  /** 预留给 E2 (#25) 注入「布置订正」等扩展动作插槽。 */
   renderFooterActions?: (detail: StudentPaperDetailResponse) => ReactNode
 }
 
-const CATEGORY_TABS: Array<{ key: 'all' | ItemDetailCategory; label: string }> = [
+const CATEGORY_TABS: Array<{ key: StudentDetailCategoryFilter; label: string }> = [
+  { key: 'lost', label: '失分题' },
   { key: 'all', label: '全部' },
   { key: 'zero', label: '零分' },
   { key: 'partial', label: '部分得分' },
@@ -75,18 +83,21 @@ export function StudentItemDetailDrawer({
   classLabelHint,
   heldNotes,
   academicYearId,
+  subject,
   teachingClassId,
+  defaultCategory = 'lost',
+  refreshKey = 0,
   onJumpToUnit,
   renderFooterActions,
 }: StudentItemDetailSlotProps) {
   const [detail, setDetail] = useState<StudentPaperDetailResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [categoryFilter, setCategoryFilter] = useState<'all' | ItemDetailCategory>('all')
+  const [categoryFilter, setCategoryFilter] = useState<StudentDetailCategoryFilter>(defaultCategory)
 
   useEffect(() => {
     if (!open) return
-    setCategoryFilter('all')
+    setCategoryFilter(defaultCategory)
     if (paperVersionId == null || identityId == null) {
       setDetail(null)
       setError(null)
@@ -100,6 +111,7 @@ export function StudentItemDetailDrawer({
       paperVersionId,
       identityId,
       academicYearId,
+      subject,
       teachingClassId,
     })
       .then((res) => {
@@ -117,10 +129,11 @@ export function StudentItemDetailDrawer({
     return () => {
       active = false
     }
-  }, [open, paperVersionId, identityId, academicYearId, teachingClassId])
+  }, [open, paperVersionId, identityId, academicYearId, subject, teachingClassId, defaultCategory, refreshKey])
 
   const visibleItems = (detail?.items ?? []).filter((item) => {
     if (categoryFilter === 'all') return true
+    if (categoryFilter === 'lost') return item.is_lost
     return item.category === categoryFilter
   })
 
@@ -140,10 +153,23 @@ export function StudentItemDetailDrawer({
               </span>
             ) : null}
           </SheetTitle>
-          <SheetDescription className="text-xs text-slate-500">
-            {detail
-              ? `${detail.paper_version.exam_name} · ${detail.paper_version.paper_variant} v${String(detail.paper_version.version_no)} · r${String(detail.paper_version.revision_counter)}`
-              : '仅呈现经核实的客观得分与作答事实，不根据失分推断错因。'}
+          <SheetDescription className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+            {detail ? (
+              <>
+                <span>
+                  {detail.paper_version.exam_name} · {detail.paper_version.paper_variant}
+                </span>
+                <Badge
+                  variant="outline"
+                  className="text-[10px] font-normal"
+                  data-testid="student-detail-revision"
+                >
+                  v{String(detail.paper_version.version_no)} · r{String(detail.paper_version.revision_counter)}
+                </Badge>
+              </>
+            ) : (
+              '仅呈现经核实的客观得分与作答事实，不根据失分推断错因。'
+            )}
           </SheetDescription>
         </SheetHeader>
 
@@ -210,12 +236,15 @@ export function StudentItemDetailDrawer({
                   const count =
                     tab.key === 'all'
                       ? detail.items.length
-                      : detail.items.filter((x) => x.category === tab.key).length
+                      : tab.key === 'lost'
+                        ? detail.items.filter((x) => x.is_lost).length
+                        : detail.items.filter((x) => x.category === tab.key).length
                   const active = categoryFilter === tab.key
                   return (
                     <button
                       key={tab.key}
                       type="button"
+                      data-testid={`student-detail-tab-${tab.key}`}
                       onClick={() => setCategoryFilter(tab.key)}
                       className={`rounded-full border px-2.5 py-1 text-xs transition ${
                         active
@@ -231,21 +260,46 @@ export function StudentItemDetailDrawer({
 
               <div className="space-y-2.5">
                 {visibleItems.length === 0 ? (
-                  <div className="rounded-md border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500">
-                    当前筛选分类下暂无题目。
+                  <div
+                    className="rounded-md border border-dashed border-slate-200 px-4 py-8 text-center text-xs text-slate-500"
+                    data-testid="student-detail-empty"
+                  >
+                    {categoryFilter === 'lost' ? (
+                      detail.summary.valid_unit_count > 0 ? (
+                        <span>
+                          本卷已核实计分题全部满分，暂无失分题。可切换「全部」或「满分」查看逐题得分。
+                        </span>
+                      ) : (
+                        <span>
+                          本卷暂无可判定的失分题（可能为缺考、未录、未选做或满分未知）。可切换「全部」或「不可判断」查看具体排除原因。
+                        </span>
+                      )
+                    ) : (
+                      <span>当前筛选分类下暂无题目。</span>
+                    )}
                   </div>
                 ) : (
                   visibleItems.map((it) => {
                     const badge = CATEGORY_BADGE[it.category]
+                    const questionNoText = it.question_no
+                      ? `${it.question_no}${it.sub_no ? `(${it.sub_no})` : ''}`
+                      : null
+                    const kpList = [it.primary_kp, ...(it.secondary_kps ?? [])].filter(Boolean) as string[]
                     return (
                       <div
                         key={it.unit_id}
+                        data-testid={`student-detail-item-${it.unit_id}`}
                         className="rounded-md border border-slate-200 bg-white p-3 text-xs"
                       >
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-medium text-slate-900">{it.label}</span>
+                              {questionNoText && questionNoText !== it.label ? (
+                                <span className="text-[11px] text-slate-500">
+                                  题号 {questionNoText}
+                                </span>
+                              ) : null}
                               {it.unit_kind === 'group_whole' ? (
                                 <Badge variant="secondary" className="text-[10px]">
                                   整组
@@ -263,14 +317,29 @@ export function StudentItemDetailDrawer({
                               </span>
                             </div>
                             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
-                              {it.page_label || it.paper_path ? (
-                                <span>卷面：{it.paper_path ?? it.page_label}</span>
+                              {it.page_label ? (
+                                <span>页码：{it.page_label}</span>
+                              ) : it.paper_path ? (
+                                <span>卷面：{it.paper_path}</span>
                               ) : null}
-                              {it.primary_kp ? <span>考点：{it.primary_kp}</span> : null}
+                              {it.page_label && it.paper_path && it.paper_path !== it.page_label ? (
+                                <span>位置：{it.paper_path}</span>
+                              ) : null}
+                              <span>
+                                考点：{kpList.length > 0 ? kpList.join(' / ') : '未标考点'}
+                              </span>
                               {it.class_score_rate != null ? (
                                 <span>班级得分率：{formatScoreRate(it.class_score_rate)}</span>
                               ) : null}
                             </div>
+                            {it.unit_kind === 'group_whole' ? (
+                              <div className="mt-1 text-[11px] text-slate-500">
+                                {it.member_labels && it.member_labels.length > 0
+                                  ? `含子项：${it.member_labels.join('、')} · `
+                                  : ''}
+                                仅按已确认整组满分计入一次，不拆分推断各分问错因
+                              </div>
+                            ) : null}
                           </div>
                           <div className="text-right tabular-nums">
                             <div className="font-semibold text-slate-900">
