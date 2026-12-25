@@ -359,3 +359,38 @@ test('UI 契约：工作台挂载、个人明细侧栏插槽、本地重算不�
     assert.ok(!WORKSPACE_SRC.includes(bad), `工作台不得臆断错因：${bad}`)
   }
 })
+
+
+test('PR #47 审核 P2：班级与得分率分段联合筛选时先按班级重算单题得分率，再应用分段（与后端导出一致）', () => {
+  const { applyItemStatsFilters, EMPTY_ITEM_STATS_FILTERS } = loadApiModule()
+  const base = makeSampleStats()
+  // 全样本 q1 得分率 = (6+0+6)/18 = 66.67%（medium），但仅物理 1 班时 q1 = (6+0)/12 = 50%（low）
+  const class1Low = applyItemStatsFilters(base, {
+    ...EMPTY_ITEM_STATS_FILTERS,
+    teachingClassIds: [1],
+    rateBand: 'low',
+  })
+  assert.deepEqual(
+    class1Low.units.map((u) => u.unit_id),
+    ['q1'],
+    '物理 1 班下 q1 得分率为 50%（<60%），必须命中 low 分段',
+  )
+  assert.equal(class1Low.summary.total_numerator, 6)
+  assert.equal(class1Low.summary.total_denominator, 12)
+  assert.equal(class1Low.summary.weighted_score_rate, 0.5)
+})
+
+test('PR #47 审核 P2：核对页确认/修订/撤销与重载后均递增 nonce 触发统计工作台刷新', () => {
+  for (const fnName of [
+    'handleConfirmItems',
+    'handleConfirmGroup',
+    'handleConfirmPaperMax',
+    'handleConfirmPaper',
+    'handleUnconfirm',
+  ]) {
+    const start = PANEL_SRC.indexOf(`async function ${fnName}(`)
+    assert.ok(start >= 0, `缺少 ${fnName}`)
+    const slice = PANEL_SRC.slice(start, start + 1200)
+    assert.match(slice, /setNonce\(\(n\) => n \+ 1\)/, `${fnName} 成功后必须递增 nonce 刷新 ItemStatsWorkspace`)
+  }
+})

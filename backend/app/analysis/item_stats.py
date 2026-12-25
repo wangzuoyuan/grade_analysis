@@ -239,11 +239,20 @@ def _score_fact_absent_ids(
             q = q.filter(ScoreFact.exam_date == pv.exam_date)
         else:
             q = q.filter(ScoreFact.exam_date.is_(None))
-    absent_ids: set[int] = set()
+    # 与 _queries._deduplicate_entries / validity.py 同口径：合并事件下按 identity_id
+    # 取最高 ScoreFact.id 作为权威记录，避免旧事件 NULL 覆盖新事件有效实考分
+    latest_by_person: dict[int, ScoreFact] = {}
     for sf in q.all():
+        pid = int(sf.identity_id)
+        prev = latest_by_person.get(pid)
+        if prev is None or int(sf.id) > int(prev.id):
+            latest_by_person[pid] = sf
+
+    absent_ids: set[int] = set()
+    for pid, sf in latest_by_person.items():
         cleaned, err = sanitize_raw_score(sf.score)
         if err is None and cleaned is None:
-            absent_ids.add(int(sf.identity_id))
+            absent_ids.add(pid)
     return absent_ids
 
 
@@ -256,36 +265,50 @@ def _compute_data_fingerprint(
     roster_by_class: dict[int, list[int]],
     absent_fact_ids: set[int],
 ) -> str:
-    """生成轻量级内容指纹，用于严格校验缓存与数据库当前状态一致。"""
+    """生成稳定内容指纹，纳入逐条响应与小题得分/状态/作答/归属，识别原地等总分改分。"""
     import_ids = sorted(ci.id for ci in class_imports)
-    resp_sig = (
+    resp_rows = (
         db.query(
-            func.count(WsPaperStudentResponse.id),
-            func.coalesce(func.max(WsPaperStudentResponse.id), 0),
+            WsPaperStudentResponse.id,
+            WsPaperStudentResponse.class_import_id,
+            WsPaperStudentResponse.teaching_class_id,
+            WsPaperStudentResponse.identity_id,
+            WsPaperStudentResponse.match_status,
+            WsPaperStudentResponse.row_status,
+            WsPaperStudentResponse.student_name,
+            WsPaperStudentResponse.student_id_text,
+            WsPaperStudentResponse.reported_total,
+            WsPaperStudentResponse.check_notes,
         )
         .filter(
             WsPaperStudentResponse.paper_version_id == pv.id,
-            WsPaperStudentResponse.class_import_id.in_(import_ids) if import_ids else False,
+            WsPaperStudentResponse.class_import_id.in_(import_ids),
         )
-        .first()
-        if import_ids
-        else (0, 0)
-    )
-    score_sig = (
-        db.query(
-            func.count(WsPaperItemScore.id),
-            func.coalesce(func.sum(WsPaperItemScore.score), 0.0),
-            func.coalesce(func.max(WsPaperItemScore.id), 0),
-        )
-        .filter(WsPaperItemScore.paper_version_id == pv.id)
-        .first()
-    )
-    # 细粒度状态分布签名（防止同 id/同 sum 的 score_status 或 raw_answer 被改写）
-    status_counts = (
-        db.query(WsPaperItemScore.score_status, func.count(WsPaperItemScore.id))
-        .filter(WsPaperItemScore.paper_version_id == pv.id)
-        .group_by(WsPaperItemScore.score_status)
+        .order_by(WsPaperStudentResponse.id)
         .all()
+        if import_ids
+        else []
+    )
+    resp_ids = [int(r[0]) for r in resp_rows]
+    score_rows = (
+        db.query(
+            WsPaperItemScore.id,
+            WsPaperItemScore.response_id,
+            WsPaperItemScore.scoring_item_id,
+            WsPaperItemScore.identity_id,
+            WsPaperItemScore.score,
+            WsPaperItemScore.score_status,
+            WsPaperItemScore.raw_answer,
+            WsPaperItemScore.raw_score_text,
+        )
+        .filter(
+            WsPaperItemScore.paper_version_id == pv.id,
+            WsPaperItemScore.response_id.in_(resp_ids),
+        )
+        .order_by(WsPaperItemScore.id)
+        .all()
+        if resp_ids
+        else []
     )
     payload = {
         "pv": [
@@ -339,9 +362,34 @@ def _compute_data_fingerprint(
             ]
             for g in sorted(groups, key=lambda x: x.id)
         ],
-        "resp_sig": [int(resp_sig[0] or 0), int(resp_sig[1] or 0)],
-        "score_sig": [int(score_sig[0] or 0), round(float(score_sig[1] or 0.0), 6), int(score_sig[2] or 0)],
-        "status_counts": sorted([str(k), int(v)] for k, v in status_counts),
+        "responses": [
+            [
+                int(r[0]),
+                int(r[1]),
+                int(r[2]),
+                int(r[3]) if r[3] is not None else None,
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+                round(float(r[8]), 6) if r[8] is not None else None,
+                r[9] if isinstance(r[9], list) else None,
+            ]
+            for r in resp_rows
+        ],
+        "scores": [
+            [
+                int(s[0]),
+                int(s[1]),
+                int(s[2]),
+                int(s[3]) if s[3] is not None else None,
+                round(float(s[4]), 6) if s[4] is not None else None,
+                s[5],
+                s[6],
+                s[7],
+            ]
+            for s in score_rows
+        ],
         "roster": {str(k): v for k, v in sorted(roster_by_class.items())},
         "absent_facts": sorted(absent_fact_ids),
     }
@@ -1168,15 +1216,15 @@ def _compute_stats_payload(
         )
         some_children_confirmed = any(item_confirmed_max[mid] is not None for mid in member_ids)
 
+        g_counted = False
         if g_confirmed and all_children_confirmed:
             # Case A: 整题与全部子项满分均已确认 → 仅计子项，整组只做参考（绝不把 8 和 3+5 算成 16）
             agg_mode = "children_confirmed"
             agg_note = "所有子项满分均已确认，统计仅计各子项，整组不重复计入满分分母。"
         elif g_confirmed and member_ids and not all_children_confirmed:
-            # Case B: 只知整组满分（或子项部分未知）→ 以整组为单位计入分母，子项不重复计入
+            # Case B: 只知整组满分（或子项部分未知）→ 仅当成员计分模式单一时按整组计入，
+            # 混合计分模式（如 bonus+excluded 或 regular+bonus）无法确定常规有效分母，留空不计入
             agg_mode = "group_whole"
-            agg_note = "仅整组满分已确认（子项满分未齐全），合计按整组计入；未知子项留空且缺任一子项实得分时整组排除。"
-            # 构建整组计分单位（锚定到第一个子项位置）
             first_it = member_items[0]
             g_max = float(g.max_points)
             group_unit_id = f"group:{g.group_key}"
@@ -1186,21 +1234,41 @@ def _compute_stats_payload(
                 g_rate_status = RATE_STATUS_EXCLUDED_MODE
                 g_rate_reason = "该题组全部子项均设为不计分"
                 g_counted = False
+                agg_note = "题组全部子项均设为不计分，不计入得分率与失分。"
             elif member_modes == {"bonus"}:
                 g_mode = "bonus"
                 g_rate_status = RATE_STATUS_READY
                 g_rate_reason = None
                 g_counted = False
+                agg_note = "整组为加分题，单列展示，不计入常规满分分母。"
             elif member_modes == {"optional"}:
                 g_mode = "optional"
                 g_rate_status = RATE_STATUS_READY
                 g_rate_reason = None
                 g_counted = True
-            else:
+                agg_note = "仅整组满分已确认（选做题组），按实际选作且子项齐全者计入，未知子项留空。"
+            elif member_modes == {"regular"}:
                 g_mode = "regular"
                 g_rate_status = RATE_STATUS_READY
                 g_rate_reason = None
                 g_counted = True
+                agg_note = "仅整组满分已确认（子项满分未齐全），合计按整组计入；未知子项留空且缺任一子项实得分时整组排除。"
+            else:
+                mode_labels_txt = "/".join(
+                    SCORING_MODE_LABELS.get(m, m) for m in sorted(member_modes)
+                )
+                g_mode = "excluded" if member_modes <= {"bonus", "excluded"} else "regular"
+                g_rate_status = (
+                    RATE_STATUS_EXCLUDED_MODE
+                    if member_modes <= {"bonus", "excluded"}
+                    else RATE_STATUS_UNKNOWN_MAX
+                )
+                g_rate_reason = (
+                    f"题组包含混合计分方式（{mode_labels_txt}）且子项满分未齐全，"
+                    "无法确定常规有效分母，不计入常规得分率与失分"
+                )
+                g_counted = False
+                agg_note = g_rate_reason
 
             g_evals: dict[str, dict[str, Any]] = {}
             for s in student_entries:
@@ -1274,7 +1342,7 @@ def _compute_stats_payload(
                 "is_mixed": bool(g.is_mixed),
                 "aggregation_mode": agg_mode,
                 "aggregation_note": agg_note,
-                "counted_in_total": agg_mode == "group_whole",
+                "counted_in_total": g_counted,
             }
         )
 
@@ -1571,8 +1639,21 @@ def compute_paper_item_stats(
 
     if cache_hit and cache_row is not None and isinstance(cache_row.payload_json, dict):
         result = json.loads(json.dumps(cache_row.payload_json))
-        # available_classes / unimported_requested 反映实时请求参数
-        result["unimported_requested_class_ids"] = sorted(unimported_requested)
+        # 根据当前请求参数同步重建未导入班级 ID 与标签，绝不复用上次请求残留
+        sorted_unimported = sorted(int(cid) for cid in unimported_requested)
+        if sorted_unimported:
+            unimp_label_map = {
+                int(c.id): c.label
+                for c in db.query(TeachingClass)
+                .filter(TeachingClass.id.in_(sorted_unimported))
+                .all()
+            }
+        else:
+            unimp_label_map = {}
+        result["unimported_requested_class_ids"] = sorted_unimported
+        result["unimported_requested_class_labels"] = [
+            unimp_label_map.get(cid, str(cid)) for cid in sorted_unimported
+        ]
         result["cache"] = {
             "hit": True,
             "scope_key": scope_key,

@@ -319,6 +319,9 @@ export function TeachingItemAnalysisPanel({
       defaults: payload.defaults,
       items: payload.items,
     })
+    if ((res.confirmed_count ?? 0) > 0) {
+      setNonce((n) => n + 1)
+    }
     return toConfirmResults(res)
   }
 
@@ -345,6 +348,7 @@ export function TeachingItemAnalysisPanel({
     })
     const rejected = (res.results ?? []).find((r) => r.status === 'rejected')
     if (rejected) return { ok: false, message: rejected.message }
+    setNonce((n) => n + 1)
     return { ok: true, message: '题组满分已确认（子项齐全时合计必须相等）。' }
   }
 
@@ -364,6 +368,7 @@ export function TeachingItemAnalysisPanel({
       evidence: payload.evidence || null,
     })
     if (!res.success) return { ok: false, message: res.message }
+    setNonce((n) => n + 1)
     return {
       ok: true,
       message: res.verifiable ? '全卷总分已确认（可核对一致）。' : `全卷总分已确认（${res.skip_reason ?? '未核对'}）。`,
@@ -380,6 +385,7 @@ export function TeachingItemAnalysisPanel({
       const problems = (res.problems ?? []).map((p) => p.detail ?? p.message).filter(Boolean)
       throw new Error(problems.length > 0 ? problems.join('；') : (res.message ?? '整卷确认未通过'))
     }
+    setNonce((n) => n + 1)
     return {
       ok: true,
       message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认（服务端复核通过）。',
@@ -394,6 +400,7 @@ export function TeachingItemAnalysisPanel({
       requestId: payload.requestId,
       itemIds: payload.itemIds,
     })
+    setNonce((n) => n + 1)
     return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效，统计刷新已通知。' }
   }
 
@@ -744,7 +751,10 @@ export function TeachingItemAnalysisPanel({
         <PaperItemReviewPanel
           review={review}
           busy={reviewBusy}
-          onReload={() => loadReview(review.paper_version.id)}
+          onReload={() => {
+            loadReview(review.paper_version.id)
+            setNonce((n) => n + 1)
+          }}
           onConfirmItems={handleConfirmItems}
           onConfirmGroup={handleConfirmGroup}
           onConfirmPaperMax={handleConfirmPaperMax}

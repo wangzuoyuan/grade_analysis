@@ -25,10 +25,43 @@ from app.analysis.item_stats import (
 )
 from app.api import domain_endpoint
 from app.api.students_mgmt import _teaching_ctx
-from app.core.errors import InvalidScopeParam
+from app.core.errors import InvalidScopeParam, ResourceOutOfScope
 from app.db.models import get_db
+from app.db.workspace_models import WsPaperVersion
 
 router = APIRouter(prefix="/teaching/item-analysis", tags=["item-analysis"])
+
+
+def _teaching_ctx_for_paper(
+    db: Session,
+    paper_version_id: int,
+    *,
+    academic_year_id: Optional[int] = None,
+    teaching_class_id: Optional[int] = None,
+    subject: Optional[str] = None,
+):
+    """按试卷版本解析教学工作台上下文：支持同一学年多学科并存且严格守住作用域边界。
+
+    - 若调用方显式传入 subject，按显式学科构建上下文（不匹配试卷学科时由下游 404 拒绝）；
+    - 若未传 subject，则从目标试卷推导其学科（避免多学科同学年触发 422）；
+    - 若目标试卷不存在或与显式 academic_year_id 不符，直接 404 ResourceOutOfScope。
+    """
+    explicit_subject = (subject or "").strip() or None
+    if explicit_subject is None:
+        pv = db.get(WsPaperVersion, paper_version_id)
+        if pv is None:
+            raise ResourceOutOfScope("试卷版本不存在或不在当前学年学科范围内")
+        if academic_year_id is not None and pv.academic_year_id != academic_year_id:
+            raise ResourceOutOfScope("试卷版本不存在或不在当前学年学科范围内")
+        resolved_subject = pv.subject
+    else:
+        resolved_subject = explicit_subject
+    return _teaching_ctx(
+        db,
+        academic_year_id,
+        teaching_class_id,
+        subject=resolved_subject,
+    )
 
 
 def _parse_int_list(raw: Optional[str], param_name: str) -> Optional[list[int]]:
@@ -70,6 +103,7 @@ def _csv_response(csv_text: str, filename_utf8: str) -> Response:
 def get_paper_item_stats(
     paper_version_id: int,
     academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
     teaching_class_ids: Optional[str] = Query(None),
     only_confirmed: bool = Query(False),
     refresh: bool = Query(False),
@@ -77,7 +111,9 @@ def get_paper_item_stats(
 ):
     """查询单卷本地小题统计（默认命中有效缓存，过期或 refresh=true 时自动重算）。"""
     class_ids = _parse_int_list(teaching_class_ids, "teaching_class_ids")
-    ctx = _teaching_ctx(db, academic_year_id, None)
+    ctx = _teaching_ctx_for_paper(
+        db, paper_version_id, academic_year_id=academic_year_id, subject=subject
+    )
     return compute_paper_item_stats(
         db,
         ctx,
@@ -93,13 +129,16 @@ def get_paper_item_stats(
 def refresh_paper_item_stats(
     paper_version_id: int,
     academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
     teaching_class_ids: Optional[str] = Query(None),
     only_confirmed: bool = Query(False),
     db: Session = Depends(get_db),
 ):
     """强制本地重算单卷小题统计并刷新缓存（纯本地计算，绝不调用 AI 模型）。"""
     class_ids = _parse_int_list(teaching_class_ids, "teaching_class_ids")
-    ctx = _teaching_ctx(db, academic_year_id, None)
+    ctx = _teaching_ctx_for_paper(
+        db, paper_version_id, academic_year_id=academic_year_id, subject=subject
+    )
     return compute_paper_item_stats(
         db,
         ctx,
@@ -116,11 +155,18 @@ def get_student_item_detail(
     paper_version_id: int,
     identity_id: int,
     academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
     teaching_class_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
 ):
     """个人逐题明细接口（供 D6 侧栏插槽与 E1 / #24 复用，严格校验权限与同卷边界）。"""
-    ctx = _teaching_ctx(db, academic_year_id, teaching_class_id)
+    ctx = _teaching_ctx_for_paper(
+        db,
+        paper_version_id,
+        academic_year_id=academic_year_id,
+        teaching_class_id=teaching_class_id,
+        subject=subject,
+    )
     return get_student_paper_detail(
         db,
         ctx,
@@ -136,6 +182,7 @@ def export_paper_item_stats(
     paper_version_id: int,
     kind: str = Query("lecture"),
     academic_year_id: Optional[int] = Query(None),
+    subject: Optional[str] = Query(None),
     teaching_class_ids: Optional[str] = Query(None),
     unit_ids: Optional[str] = Query(None),
     rate_band: Optional[str] = Query(None),
@@ -158,7 +205,9 @@ def export_paper_item_stats(
         raise InvalidScopeParam("student_filter 必须为 has_loss / has_zero / has_excluded / full_only")
 
     class_ids = _parse_int_list(teaching_class_ids, "teaching_class_ids")
-    ctx = _teaching_ctx(db, academic_year_id, None)
+    ctx = _teaching_ctx_for_paper(
+        db, paper_version_id, academic_year_id=academic_year_id, subject=subject
+    )
     base_stats = compute_paper_item_stats(
         db,
         ctx,

@@ -393,12 +393,14 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 export async function fetchPaperItemStats(params: {
   paperVersionId: number
   academicYearId?: number | null
+  subject?: string | null
   teachingClassIds?: number[]
   onlyConfirmed?: boolean
   refresh?: boolean
 }): Promise<PaperItemStatsResponse> {
   const q = new URLSearchParams()
   if (params.academicYearId != null) q.set('academic_year_id', String(params.academicYearId))
+  if (params.subject) q.set('subject', params.subject)
   if (params.teachingClassIds && params.teachingClassIds.length > 0) {
     q.set('teaching_class_ids', params.teachingClassIds.join(','))
   }
@@ -413,11 +415,13 @@ export async function fetchPaperItemStats(params: {
 export async function refreshPaperItemStats(params: {
   paperVersionId: number
   academicYearId?: number | null
+  subject?: string | null
   teachingClassIds?: number[]
   onlyConfirmed?: boolean
 }): Promise<PaperItemStatsResponse> {
   const q = new URLSearchParams()
   if (params.academicYearId != null) q.set('academic_year_id', String(params.academicYearId))
+  if (params.subject) q.set('subject', params.subject)
   if (params.teachingClassIds && params.teachingClassIds.length > 0) {
     q.set('teaching_class_ids', params.teachingClassIds.join(','))
   }
@@ -433,10 +437,12 @@ export async function fetchStudentPaperDetail(params: {
   paperVersionId: number
   identityId: number
   academicYearId?: number | null
+  subject?: string | null
   teachingClassId?: number | null
 }): Promise<StudentPaperDetailResponse> {
   const q = new URLSearchParams()
   if (params.academicYearId != null) q.set('academic_year_id', String(params.academicYearId))
+  if (params.subject) q.set('subject', params.subject)
   if (params.teachingClassId != null) q.set('teaching_class_id', String(params.teachingClassId))
   const qs = q.toString()
   return apiFetch<StudentPaperDetailResponse>(
@@ -448,11 +454,13 @@ export function buildPaperItemExportUrl(params: {
   paperVersionId: number
   kind: 'lecture' | 'matrix'
   academicYearId?: number | null
+  subject?: string | null
   filters: ItemStatsFilters
 }): string {
   const q = new URLSearchParams()
   q.set('kind', params.kind)
   if (params.academicYearId != null) q.set('academic_year_id', String(params.academicYearId))
+  if (params.subject) q.set('subject', params.subject)
   if (params.filters.teachingClassIds.length > 0) {
     q.set('teaching_class_ids', params.filters.teachingClassIds.join(','))
   }
@@ -682,7 +690,15 @@ export function applyItemStatsFilters(
   const classSet = filters.teachingClassIds.length > 0 ? new Set(filters.teachingClassIds) : null
   const query = filters.studentQuery.trim().toLowerCase()
 
-  const keptUnits = stats.units.filter((u) => {
+  // 与后端导出一致：先按教学班范围收敛学生并重算单题得分率，再按得分率分段筛选
+  const classScopedStudents = stats.matrix.students.filter(
+    (s) => !classSet || classSet.has(s.teaching_class_id),
+  )
+  const classScopedUnits = classSet
+    ? stats.units.map((u) => recomputeUnitRow(u, classScopedStudents))
+    : stats.units
+
+  const keptUnits = classScopedUnits.filter((u) => {
     if (unitSet && !unitSet.has(u.unit_id)) return false
     if (filters.onlyConfirmed && u.review_status !== 'confirmed') return false
     if (filters.primaryKp && (u.primary_kp || '') !== filters.primaryKp) return false
@@ -698,9 +714,7 @@ export function applyItemStatsFilters(
     return true
   })
 
-  const baseStudents = stats.matrix.students
-    .filter((s) => !classSet || classSet.has(s.teaching_class_id))
-    .map((s) => recomputeStudentRow(s, keptUnits))
+  const baseStudents = classScopedStudents.map((s) => recomputeStudentRow(s, keptUnits))
 
   const keptStudents = baseStudents.filter((s) => {
     if (query) {

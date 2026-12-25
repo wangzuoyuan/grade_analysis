@@ -895,3 +895,301 @@ def test_alembic_0029_to_0030_and_wal_backup_restore(tmp_path: Path):
     assert "ws_paper_stats_cache" in inspect(_db_engine).get_table_names()
     with _db_engine.connect() as conn:
         assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == ALEMBIC_HEAD
+
+
+# ─────────────────────────────────────────────────────────────
+# 5. PR #47 审核整改专项回归（覆盖全部 5 项后端 P2 意见）
+# ─────────────────────────────────────────────────────────────
+
+
+def test_pr47_equal_sum_inplace_swap_invalidates_cache_and_unimported_labels_sync(client):
+    """覆盖审核 P2：
+    1) 原地等总分改分（4,3 → 3,4）必须使缓存失效并重算出新得分率（7/12=58.33%）；
+    2) 命中缓存时未导入班级 ID 与标签均按当前请求重建（正反顺序均验证）。
+    """
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, [c1_id, c2_id], roster = _seed_workspace(db, "pr47cache", class_sizes=(2, 1))
+        c1_label = db.get(TeachingClass, c1_id).label
+        pv, imap = _create_paper_with_items(
+            db, ay_id, ev_id, exam_name="高二期中D6-pr47cache", variant="A",
+            items_spec=[
+                {
+                    "item_id": "q1", "source_label": "第1题", "max_points": 4.0,
+                    "max_points_source": "official", "review_status": "confirmed", "confirm_seq": 1,
+                },
+                {
+                    "item_id": "q2", "source_label": "第2题", "max_points": 6.0,
+                    "max_points_source": "official", "review_status": "confirmed", "confirm_seq": 1,
+                },
+            ],
+        )
+        pv_b, imap_b = _create_paper_with_items(
+            db, ay_id, ev_id, exam_name="高二期中D6-pr47cache", variant="B",
+            items_spec=[
+                {
+                    "item_id": "q1", "source_label": "第1题B", "max_points": 4.0,
+                    "max_points_source": "official", "review_status": "confirmed", "confirm_seq": 1,
+                }
+            ],
+        )
+        c1p1, c1p2 = roster[c1_id]
+        c2p1 = roster[c2_id][0]
+        _import_class_scores(
+            db, pv, ay_id, ev_id, c1_id, imap,
+            [
+                {"identity_id": c1p1[0], "sid": c1p1[1], "name": c1p1[2], "scores": {"q1": 4.0, "q2": 3.0}},
+                {"identity_id": c1p2[0], "sid": c1p2[1], "name": c1p2[2], "scores": {"q1": 0.0, "q2": 6.0}},
+            ],
+            filename="c1.xlsx", digest="pr47-c1",
+        )
+        _import_class_scores(
+            db, pv, ay_id, ev_id, c2_id, imap,
+            [{"identity_id": c2p1[0], "sid": c2p1[1], "name": c2p1[2], "scores": {"q1": 4.0, "q2": 1.0}}],
+            filename="c2.xlsx", digest="pr47-c2",
+        )
+        # pv_b 仅导入 c2（c1 未导入）
+        _import_class_scores(
+            db, pv_b, ay_id, ev_id, c2_id, imap_b,
+            [{"identity_id": c2p1[0], "sid": c2p1[1], "name": c2p1[2], "scores": {"q1": 4.0}}],
+            filename="c2b.xlsx", digest="pr47-c2b",
+        )
+        pv_id = pv.id
+        pv_b_id = pv_b.id
+        q1_db_id = imap["q1"].id
+        q2_db_id = imap["q2"].id
+    finally:
+        db.close()
+
+    # 1) 等总分原地改分：初始 q1=(4+0+4)/12=66.67%
+    r0 = client.get(f"{API}/papers/{pv_id}/stats?academic_year_id={ay_id}").json()
+    assert r0["cache"]["hit"] is False
+    assert r0["units"][0]["score_rate"] == round(8.0 / 12.0, 4)
+
+    # 再次请求命中缓存
+    r1 = client.get(f"{API}/papers/{pv_id}/stats?academic_year_id={ay_id}").json()
+    assert r1["cache"]["hit"] is True
+
+    # 原地把 c1p1 两题从 4、3 改为 3、4（总分不变，版本/状态/导入记录不变）
+    db = SessionLocal()
+    try:
+        s_q1 = (
+            db.query(WsPaperItemScore)
+            .filter(
+                WsPaperItemScore.paper_version_id == pv_id,
+                WsPaperItemScore.identity_id == c1p1[0],
+                WsPaperItemScore.scoring_item_id == q1_db_id,
+            )
+            .first()
+        )
+        s_q2 = (
+            db.query(WsPaperItemScore)
+            .filter(
+                WsPaperItemScore.paper_version_id == pv_id,
+                WsPaperItemScore.identity_id == c1p1[0],
+                WsPaperItemScore.scoring_item_id == q2_db_id,
+            )
+            .first()
+        )
+        s_q1.score = 3.0
+        s_q2.score = 4.0
+        db.commit()
+    finally:
+        db.close()
+
+    r2 = client.get(f"{API}/papers/{pv_id}/stats?academic_year_id={ay_id}").json()
+    assert r2["cache"]["hit"] is False
+    assert r2["units"][0]["real_score_sum"] == 7.0
+    assert r2["units"][0]["score_rate"] == round(7.0 / 12.0, 4)
+
+    # 2) 未导入班级 ID 与标签正反顺序命中缓存均准确同步
+    # 正向：先带 [c1, c2]（仅 c2 导入）→ 再不带班级参数（命中 classes:c2）
+    fwd1 = client.get(
+        f"{API}/papers/{pv_b_id}/stats?academic_year_id={ay_id}&teaching_class_ids={c1_id},{c2_id}"
+    ).json()
+    assert fwd1["cache"]["hit"] is False
+    assert fwd1["unimported_requested_class_ids"] == [c1_id]
+    assert fwd1["unimported_requested_class_labels"] == [c1_label]
+
+    fwd2 = client.get(f"{API}/papers/{pv_b_id}/stats?academic_year_id={ay_id}").json()
+    assert fwd2["cache"]["hit"] is True
+    assert fwd2["unimported_requested_class_ids"] == []
+    assert fwd2["unimported_requested_class_labels"] == []
+
+    # 反向：清缓存后先不带班级参数 → 再带 [c1, c2]（命中 classes:c2）
+    db = SessionLocal()
+    try:
+        db.query(WsPaperStatsCache).filter(WsPaperStatsCache.paper_version_id == pv_b_id).delete()
+        db.commit()
+    finally:
+        db.close()
+
+    rev1 = client.get(f"{API}/papers/{pv_b_id}/stats?academic_year_id={ay_id}").json()
+    assert rev1["cache"]["hit"] is False
+    assert rev1["unimported_requested_class_ids"] == []
+    assert rev1["unimported_requested_class_labels"] == []
+
+    rev2 = client.get(
+        f"{API}/papers/{pv_b_id}/stats?academic_year_id={ay_id}&teaching_class_ids={c1_id},{c2_id}"
+    ).json()
+    assert rev2["cache"]["hit"] is True
+    assert rev2["unimported_requested_class_ids"] == [c1_id]
+    assert rev2["unimported_requested_class_labels"] == [c1_label]
+
+
+def test_pr47_mixed_mode_whole_group_not_counted_as_regular(client):
+    """覆盖审核 P2：整组子项存在混合计分方式（如 bonus+excluded 或 regular+bonus）且子项满分不全时，
+    绝不回退为 regular 计入常规分子/分母与个人失分。"""
+    db = SessionLocal()
+    try:
+        ay_id, ev_id, [c1_id], roster = _seed_workspace(db, "pr47mixed", class_sizes=(2,))
+        pv, imap = _create_paper_with_items(
+            db, ay_id, ev_id, exam_name="高二期中D6-pr47mixed",
+            items_spec=[
+                {
+                    "item_id": "reg1", "source_label": "必做1", "max_points": 4.0,
+                    "max_points_source": "paper", "review_status": "confirmed", "confirm_seq": 1,
+                },
+                {
+                    "item_id": "m1", "source_label": "混组(加分)", "group_key": "gm1", "group_label": "混合组1",
+                    "scoring_mode": "bonus", "max_points": None, "max_points_source": "unknown",
+                    "review_status": "confirmed", "confirm_seq": 1,
+                },
+                {
+                    "item_id": "m2", "source_label": "混组(不计)", "group_key": "gm1", "group_label": "混合组1",
+                    "scoring_mode": "excluded", "max_points": None, "max_points_source": "unknown",
+                    "review_status": "confirmed", "confirm_seq": 1,
+                },
+                {
+                    "item_id": "m3", "source_label": "混组2(必做)", "group_key": "gm2", "group_label": "混合组2",
+                    "scoring_mode": "regular", "max_points": None, "max_points_source": "unknown",
+                    "review_status": "confirmed", "confirm_seq": 1,
+                },
+                {
+                    "item_id": "m4", "source_label": "混组2(加分)", "group_key": "gm2", "group_label": "混合组2",
+                    "scoring_mode": "bonus", "max_points": None, "max_points_source": "unknown",
+                    "review_status": "confirmed", "confirm_seq": 1,
+                },
+            ],
+            groups_spec=[
+                {
+                    "group_key": "gm1", "group_label": "混合组1", "max_points": 8.0,
+                    "max_points_source": "rubric", "member_item_ids": ["m1", "m2"], "confirm_seq": 1,
+                },
+                {
+                    "group_key": "gm2", "group_label": "混合组2", "max_points": 10.0,
+                    "max_points_source": "rubric", "member_item_ids": ["m3", "m4"], "confirm_seq": 1,
+                },
+            ],
+        )
+        p1, p2 = roster[c1_id]
+        _import_class_scores(
+            db, pv, ay_id, ev_id, c1_id, imap,
+            [
+                {"identity_id": p1[0], "sid": p1[1], "name": p1[2], "scores": {"reg1": 4.0, "m1": 3.0, "m2": 2.0, "m3": 4.0, "m4": 1.0}},
+                {"identity_id": p2[0], "sid": p2[1], "name": p2[2], "scores": {"reg1": 2.0, "m1": 1.0, "m2": 0.0, "m3": 2.0, "m4": 0.0}},
+            ],
+        )
+        pv_id = pv.id
+    finally:
+        db.close()
+
+    res = client.get(f"{API}/papers/{pv_id}/stats?academic_year_id={ay_id}").json()
+    by_id = {u["unit_id"]: u for u in res["units"]}
+    assert by_id["group:gm1"]["counted_in_total"] is False
+    assert by_id["group:gm1"]["score_rate"] is None
+    assert by_id["group:gm2"]["counted_in_total"] is False
+    assert by_id["group:gm2"]["score_rate"] is None
+    # 常规合计仅含 reg1：有效满分 4，两生 (4+2)/8 = 75%
+    assert res["summary"]["effective_paper_max"] == 4.0
+    assert res["summary"]["total_numerator"] == 6.0
+    assert res["summary"]["total_denominator"] == 8.0
+    assert res["summary"]["weighted_score_rate"] == 0.75
+
+    # 个人失分亦不受混合组污染：p1 失 0 分，p2 仅在 reg1 失 2 分
+    det1 = client.get(f"{API}/papers/{pv_id}/students/{p1[0]}?academic_year_id={ay_id}").json()
+    assert det1["summary"]["lost_unit_count"] == 0
+    assert det1["summary"]["loss_sum"] == 0.0
+
+
+def test_pr47_multi_subject_year_endpoints_and_merged_event_fact_dedup(client):
+    """覆盖审核 P2：
+    1) 同一学年存在多学科活跃教学班时，四个新端点均不因未传 subject 报 422，且显式错学科仍 404；
+    2) 合并考试事件中旧事件 ScoreFact 为 NULL、新事件为有效实考分时，缺小题响应行判为未录而非缺考。
+    """
+    db = SessionLocal()
+    try:
+        ay_id, ev_old_id, [c_phys_id], roster = _seed_workspace(db, "pr47multi", class_sizes=(2,), subject="物理")
+        # 同一学年增加第二个活跃学科（化学），形成多学科工作台
+        c_chem = TeachingClass(academic_year_id=ay_id, subject="化学", grade=2, label="高二化学1班-pr47multi")
+        db.add(c_chem)
+        db.flush()
+
+        # 合并考试事件：ev_old（旧事件）并入 ev_root（根事件）
+        ev_root = WorkspaceExamEvent(academic_year_id=ay_id, grade=2, exam_name="高二期中D6-pr47multi-合并根")
+        db.add(ev_root)
+        db.flush()
+        ev_old = db.get(WorkspaceExamEvent, ev_old_id)
+        ev_old.merged_into_id = ev_root.id
+
+        p1, p2 = roster[c_phys_id]
+        # p2 在旧事件中有一条 NULL（缺考）记录，但在新根事件中有更高 id 的有效分 85.0
+        old_sf = (
+            db.query(ScoreFact)
+            .filter(ScoreFact.exam_event_id == ev_old_id, ScoreFact.identity_id == p2[0])
+            .first()
+        )
+        old_sf.score = None
+        db.add(
+            ScoreFact(
+                data_domain="teaching",
+                academic_year_id=ay_id,
+                subject="物理",
+                exam_event_id=ev_root.id,
+                exam_name=ev_root.exam_name,
+                exam_date=date(2026, 11, 20),
+                class_ref_id=c_phys_id,
+                identity_id=p2[0],
+                score=85.0,
+            )
+        )
+        db.flush()
+
+        pv, imap = _create_paper_with_items(
+            db, ay_id, ev_root.id, subject="物理", exam_name=ev_root.exam_name,
+            items_spec=[
+                {
+                    "item_id": "q1", "source_label": "第1题", "max_points": 4.0,
+                    "max_points_source": "official", "review_status": "confirmed", "confirm_seq": 1,
+                }
+            ],
+        )
+        # 仅导入 p1 的小题响应，p2 无小题响应行（应判 unrecorded 未录，而非 absent 缺考）
+        _import_class_scores(
+            db, pv, ay_id, ev_root.id, c_phys_id, imap,
+            [{"identity_id": p1[0], "sid": p1[1], "name": p1[2], "scores": {"q1": 4.0}}],
+        )
+        pv_id = pv.id
+    finally:
+        db.close()
+
+    # 四个端点在不传 subject 时均可在多学科同学年正常工作（绝不 422）
+    r_stats = client.get(f"{API}/papers/{pv_id}/stats?academic_year_id={ay_id}")
+    assert r_stats.status_code == 200, r_stats.text
+    d = r_stats.json()
+    assert d["units"][0]["absent_count"] == 0
+    assert d["units"][0]["unrecorded_count"] == 1
+    p2_row = next(s for s in d["matrix"]["students"] if s["identity_id"] == p2[0])
+    assert p2_row["cells"]["q1"]["status"] == "unrecorded"
+
+    r_ref = client.post(f"{API}/papers/{pv_id}/stats/refresh?academic_year_id={ay_id}")
+    assert r_ref.status_code == 200, r_ref.text
+
+    r_stu = client.get(f"{API}/papers/{pv_id}/students/{p1[0]}?academic_year_id={ay_id}")
+    assert r_stu.status_code == 200, r_stu.text
+
+    r_exp = client.get(f"{API}/papers/{pv_id}/export?kind=lecture&academic_year_id={ay_id}")
+    assert r_exp.status_code == 200, r_exp.text
+
+    # 显式传入错误学科仍被 404 拦截
+    assert client.get(f"{API}/papers/{pv_id}/stats?academic_year_id={ay_id}&subject=化学").status_code == 404
