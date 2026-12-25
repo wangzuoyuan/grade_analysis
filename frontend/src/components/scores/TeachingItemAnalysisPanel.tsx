@@ -34,6 +34,14 @@ export interface TeachingClassOption {
   label: string
 }
 
+interface PreviewScope {
+  examKey: string
+  academicYearId: number | null
+  teachingClassId: number
+  paperVariant: string
+  reuseVersionId: string
+}
+
 export function TeachingItemAnalysisPanel({
   examKey,
   examLabel,
@@ -61,7 +69,10 @@ export function TeachingItemAnalysisPanel({
   const [loadingOverview, setLoadingOverview] = useState(false)
   const [overviewVersionId, setOverviewVersionId] = useState<string>('')
   const [preview, setPreview] = useState<ItemImportPreviewResponse | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [previewScope, setPreviewScope] = useState<PreviewScope | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
+  const busy = previewing || actionBusy
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
@@ -69,6 +80,19 @@ export function TeachingItemAnalysisPanel({
   // 用户显式切换过教学班后，父组件异步到达的默认班不再覆盖该选择
   // （多班教师必须能在面板内切换导入/查看班级，#39 复审）
   const userPickedClassRef = useRef(false)
+  // 预览请求序号与当前作用域引用：切换班级/卷别/复用目标时立即作废旧预览
+  // 并丢弃在途迟到响应，避免用上一班凭据确认入库（#39 复审 P1）
+  const previewReqIdRef = useRef(0)
+  const selectedClassIdRef = useRef<number | null>(selectedClassId)
+  selectedClassIdRef.current = selectedClassId
+  const prevScopeKeyRef = useRef(`${examKey}::${String(academicYearId)}::${String(selectedClassId)}`)
+
+  function invalidatePreview() {
+    previewReqIdRef.current += 1
+    setPreview(null)
+    setPreviewScope(null)
+    setPreviewing(false)
+  }
 
   useEffect(() => {
     if (userPickedClassRef.current) return
@@ -78,6 +102,15 @@ export function TeachingItemAnalysisPanel({
       setSelectedClassId(classes[0].id)
     }
   }, [defaultClassId, classes, selectedClassId])
+
+  useEffect(() => {
+    const nextScopeKey = `${examKey}::${String(academicYearId)}::${String(selectedClassId)}`
+    if (prevScopeKeyRef.current !== nextScopeKey) {
+      prevScopeKeyRef.current = nextScopeKey
+      selectedClassIdRef.current = selectedClassId
+      invalidatePreview()
+    }
+  }, [examKey, academicYearId, selectedClassId])
 
   useEffect(() => {
     let active = true
@@ -103,36 +136,69 @@ export function TeachingItemAnalysisPanel({
     }
   }, [examKey, academicYearId, selectedClassId, overviewVersionId, nonce])
 
+  const normalizedVariant = paperVariant.trim() || 'main'
+  const previewMatchesCurrent =
+    preview != null &&
+    previewScope != null &&
+    selectedClassId != null &&
+    previewScope.teachingClassId === selectedClassId &&
+    previewScope.examKey === examKey &&
+    previewScope.academicYearId === academicYearId &&
+    previewScope.paperVariant === normalizedVariant &&
+    previewScope.reuseVersionId === reuseVersionId
+
   async function runPreview(nextOverrides?: Record<number, { col_role?: string }>) {
     if (!file || selectedClassId == null) return
-    setBusy(true)
+    const reqId = ++previewReqIdRef.current
+    const capturedScope: PreviewScope = {
+      examKey,
+      academicYearId,
+      teachingClassId: selectedClassId,
+      paperVariant: paperVariant.trim() || 'main',
+      reuseVersionId,
+    }
+    setPreviewing(true)
     setError(null)
     setNotice(null)
     try {
       const res = await previewItemScoreImport({
         file,
-        examKey,
-        teachingClassId: selectedClassId,
-        academicYearId,
-        paperVariant: paperVariant.trim() || 'main',
-        reusePaperVersionId: reuseVersionId ? Number(reuseVersionId) : null,
+        examKey: capturedScope.examKey,
+        teachingClassId: capturedScope.teachingClassId,
+        academicYearId: capturedScope.academicYearId,
+        paperVariant: capturedScope.paperVariant,
+        reusePaperVersionId: capturedScope.reuseVersionId ? Number(capturedScope.reuseVersionId) : null,
         columnOverrides: nextOverrides ?? columnOverrides,
       })
+      if (previewReqIdRef.current !== reqId) return
       setPreview(res)
+      setPreviewScope(capturedScope)
     } catch (err) {
+      if (previewReqIdRef.current !== reqId) return
       setError(apiErrorMessage(err))
     } finally {
-      setBusy(false)
+      if (previewReqIdRef.current === reqId) {
+        setPreviewing(false)
+      }
     }
   }
 
   async function handleConfirm() {
-    if (!preview) return
-    setBusy(true)
+    if (
+      !preview ||
+      !previewScope ||
+      !previewMatchesCurrent ||
+      selectedClassIdRef.current !== previewScope.teachingClassId
+    ) {
+      invalidatePreview()
+      setError('当前班级或导入参数已变更，旧预览凭据已失效，请重新解析并预览。')
+      return
+    }
+    setActionBusy(true)
     setError(null)
     try {
       const res = await confirmItemScoreImport(preview.token)
-      setPreview(null)
+      invalidatePreview()
       setFile(null)
       setColumnOverrides({})
       setNotice(
@@ -142,12 +208,12 @@ export function TeachingItemAnalysisPanel({
     } catch (err) {
       setError(apiErrorMessage(err))
     } finally {
-      setBusy(false)
+      setActionBusy(false)
     }
   }
 
   async function handleRevert(importId: number) {
-    setBusy(true)
+    setActionBusy(true)
     setError(null)
     try {
       await revertItemClassImport(importId, academicYearId)
@@ -156,7 +222,7 @@ export function TeachingItemAnalysisPanel({
     } catch (err) {
       setError(apiErrorMessage(err))
     } finally {
-      setBusy(false)
+      setActionBusy(false)
     }
   }
 
@@ -210,8 +276,11 @@ export function TeachingItemAnalysisPanel({
                 aria-label="小题导入教学班"
                 value={selectedClassId != null ? String(selectedClassId) : ''}
                 onChange={(e) => {
+                  const nextClassId = Number(e.target.value)
                   userPickedClassRef.current = true
-                  setSelectedClassId(Number(e.target.value))
+                  selectedClassIdRef.current = nextClassId
+                  setSelectedClassId(nextClassId)
+                  invalidatePreview()
                 }}
                 className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
               >
@@ -232,7 +301,7 @@ export function TeachingItemAnalysisPanel({
                   setPaperVariant(e.target.value)
                   // 预览凭据绑定生成时的参数：卷别/复用目标变化后旧预览不再
                   // 代表表单当前状态，必须重新解析预览才能确认（#39 复审）
-                  setPreview(null)
+                  invalidatePreview()
                 }}
                 placeholder="main / A卷 / B卷"
                 className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
@@ -248,7 +317,7 @@ export function TeachingItemAnalysisPanel({
                   setReuseVersionId(e.target.value)
                   // 切换复用目标后旧预览仍指向原版本，确认会按原版本落库；
                   // 清空预览强制重新解析（#39 复审）
-                  setPreview(null)
+                  invalidatePreview()
                 }}
                 className="w-full rounded-md border border-slate-200 bg-white pl-2.5 py-1.5 text-sm"
               >
@@ -269,7 +338,7 @@ export function TeachingItemAnalysisPanel({
                 accept=".xlsx,.xls"
                 onChange={(e) => {
                   setFile(e.target.files?.[0] ?? null)
-                  setPreview(null)
+                  invalidatePreview()
                   setColumnOverrides({})
                 }}
                 className="block w-full text-xs text-slate-600 file:mr-2 file:rounded file:border-0 file:bg-slate-100 file:px-2.5 file:py-1.5 file:text-xs file:font-medium"
@@ -286,8 +355,8 @@ export function TeachingItemAnalysisPanel({
               <Upload className="h-4 w-4" />
               {busy ? '解析中…' : '解析并预览'}
             </Button>
-            {preview ? (
-              <Button size="sm" variant="default" disabled={busy} onClick={handleConfirm}>
+            {previewMatchesCurrent ? (
+              <Button size="sm" variant="default" disabled={busy || !previewMatchesCurrent} onClick={handleConfirm}>
                 <CheckCircle2 className="h-4 w-4" />
                 确认入库
               </Button>
@@ -297,7 +366,7 @@ export function TeachingItemAnalysisPanel({
       </Card>
 
       {/* 预览结果：摘要、列角色人工纠正、逐人核对 */}
-      {preview ? (
+      {previewMatchesCurrent && preview ? (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">
