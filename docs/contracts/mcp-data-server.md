@@ -66,7 +66,7 @@ MCP_ALLOWED_ORIGINS=https://school.example.com
 
 ## 5. 表可见性与可选环境变量策略
 
-- **始终屏蔽内部运维表**：`alembic_version`、`sqlite_*`、`chat_session`、`chat_message`、`import_batch`、`migration_run`、`source_map`、`source_projection_map`。
+- **始终屏蔽内部运维表**：`alembic_version`、`sqlite_*`、`chat_session`、`chat_message`、`import_batch`、`migration_run`、`source_map`、`source_projection_map`、`ws_ai_model_connection`、`ws_ai_purpose_binding`（含模型凭据，绝不向 MCP 暴露）。
 - **默认隐藏旧版遗留与归档表**：设 `MCP_INCLUDE_LEGACY_TABLES=true` 可按需只读开放（含 `imported_history`、`source_archive_record`、`pending_import_row` 等）。
 - **可选屏蔽成长/干预档案**：设 `MCP_EXCLUDE_NOTES=true` 后，`get_notes_and_interventions_dataset` 与 SQL 引擎均拒绝访问 `ws_student_note` / `ws_intervention_target` / `student_note`。
 - **可选限定数据域**：设 `MCP_ALLOWED_DOMAINS=homeroom` 或 `teaching` 时，所有结构化工具、目录计数与样本行共享统一的单域隔离规则：
