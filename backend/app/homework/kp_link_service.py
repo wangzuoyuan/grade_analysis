@@ -1204,9 +1204,7 @@ def _prepare_ai_context(
 
     preview = ai.build_ai_suggestion_preview(
         paper_version_id=pv.id,
-        exam_name=pv.exam_name,
         subject=pv.subject,
-        paper_variant=pv.paper_variant,
         batches_input=batches_input,
         candidate_catalog=catalog_items,
         catalog_scope=catalog_scope,

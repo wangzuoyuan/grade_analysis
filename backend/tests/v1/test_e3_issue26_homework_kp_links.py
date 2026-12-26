@@ -1292,3 +1292,254 @@ def test_review_p2_merged_kp_restore_empty_hint_window_guard_and_e2_correction(c
     assert hw_normal_ref.id not in excl_ids
     assert hw_e2_corr.id in excl_ids
     assert hw_e2_corr.id not in cand_ids
+
+
+def test_review_6511109566_p1_subject_score_submission_status_and_stem_control(
+    client, db_session, monkeypatch
+):
+    """PR #50 Review #6511109566 P1 #1：
+    拦截学科分数、个人已交状态与“脱敏身份+裸分”组合（正文与补充材料均阻断且 0 次模型调用），
+    同时保留「本题满分6分」「第2题（8分）」「限时10分钟」等正常题干分值正例。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    hw_repro = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01：物理82分，作业已交",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r6511-repro",
+    )
+    hw_bare_score_with_name = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01：82分",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r6511-bare",
+    )
+    hw_subject_score_only = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 物理82分",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r6511-subj",
+    )
+    hw_submitted_with_name = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01：已交",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r6511-sub",
+    )
+    hw_clean = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习，本题满分6分，第2题（8分），限时10分钟",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-r6511-clean",
+    )
+
+    calls = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        calls.append(user_prompt)
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "assignment_id": hw_clean.id,
+                        "matches": [
+                            {
+                                "kp_id": env["kp_momentum"],
+                                "kp_code": "PHY-MOM-01",
+                                "evidence_excerpt": "两车碰撞练习",
+                                "matched_questions": ["1"],
+                                "reason": "碰撞情境对应动量守恒定律",
+                            }
+                        ],
+                        "no_match_reason": None,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    # 1. 正文四种违规形态均必须在预览和推荐两端阻断，0 次模型调用
+    for hw_bad in (hw_repro, hw_bare_score_with_name, hw_subject_score_only, hw_submitted_with_name):
+        prev_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert prev_r.status_code == 200, prev_r.text
+        pb = prev_r.json()
+        assert pb["blocked"] is True, f"应阻断批次: {hw_bad.content}"
+        ser = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+        assert "物理82分" not in ser
+        assert "作业已交" not in ser
+        assert "合成生01" not in ser
+        assert "82分" not in ser
+
+        sugg_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert sugg_r.status_code == 422, sugg_r.text
+        assert sugg_r.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 2. 相同违规文本放入补充材料（正文干净）同样阻断，0 次模型调用
+    prev_mat = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): "两车碰撞练习 合成生01：物理82分，作业已交"},
+        },
+    )
+    assert prev_mat.status_code == 200, prev_mat.text
+    assert prev_mat.json()["blocked"] is True
+    ser_mat = json.dumps(prev_mat.json()["outbound_payload"], ensure_ascii=False)
+    assert "物理82分" not in ser_mat
+    assert "作业已交" not in ser_mat
+    assert "合成生01" not in ser_mat
+
+    sugg_mat = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): "两车碰撞练习 合成生01：物理82分，作业已交"},
+        },
+    )
+    assert sugg_mat.status_code == 422, sugg_mat.text
+    assert sugg_mat.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 3. 正常题干分值正例对照：预览不阻断，推荐返回 200 且仅调用 1 次模型
+    prev_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): "第1小问满分4分，每空2分，共6分"},
+        },
+    )
+    assert prev_ok.status_code == 200, prev_ok.text
+    assert prev_ok.json()["blocked"] is False
+
+    sugg_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): "第1小问满分4分，每空2分，共6分"},
+        },
+    )
+    assert sugg_ok.status_code == 200, sugg_ok.text
+    assert sugg_ok.json()["model_called"] is True
+    assert len(calls) == 1
+
+
+def test_review_6511109566_p1_exam_name_not_leaked_outbound(client, db_session, monkeypatch):
+    """PR #50 Review #6511109566 P1 #2：
+    当前试卷与关联往期试卷的 exam_name / paper_variant 含姓名、学号时，绝不进入 outbound_payload 或 user_prompt。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+
+    env["pv_cur"].exam_name = "合成生01补测 2026001"
+    env["pv_cur"].paper_variant = "合成生01专属"
+    env["pv_prev"].exam_name = "合成生02重考 2026002"
+    db_session.commit()
+
+    hw_ref = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="动量守恒综合练习", assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r6511-examname", source="correction",
+        source_paper_version_id=env["pv_prev"].id,
+    )
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    prev_r = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={"assignment_ids": [hw_ref.id]},
+    )
+    assert prev_r.status_code == 200, prev_r.text
+    pb = prev_r.json()
+    assert pb["blocked"] is False
+
+    outbound = pb["outbound_payload"]
+    assert "exam_name" not in outbound["paper"]
+    assert "paper_variant" not in outbound["paper"]
+    batch_hint = outbound["batches"][0]["linked_paper_hint"]
+    assert batch_hint is not None
+    assert "exam_name" not in batch_hint
+    assert batch_hint["paper_version_id"] == env["pv_prev"].id
+
+    ser_outbound = json.dumps(outbound, ensure_ascii=False)
+    for forbidden in ("合成生01", "2026001", "合成生02", "2026002", "补测", "重考"):
+        assert forbidden not in ser_outbound, f"outbound_payload 泄露: {forbidden}"
+
+    captured = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        captured.append((system_prompt, user_prompt))
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "assignment_id": hw_ref.id,
+                        "matches": [
+                            {
+                                "kp_id": env["kp_momentum"],
+                                "kp_code": "PHY-MOM-01",
+                                "evidence_excerpt": "动量守恒综合练习",
+                                "matched_questions": ["1"],
+                                "reason": "匹配动量守恒定律",
+                            }
+                        ],
+                        "no_match_reason": None,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    sugg_r = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={"assignment_ids": [hw_ref.id]},
+    )
+    assert sugg_r.status_code == 200, sugg_r.text
+    assert len(captured) == 1
+    _sys_prompt, user_prompt = captured[0]
+    for forbidden in ("合成生01", "2026001", "合成生02", "2026002", "补测", "重考"):
+        assert forbidden not in user_prompt, f"user_prompt 泄露: {forbidden}"
+
+
+def test_review_6511109566_outbound_identity_leak_guard():
+    """最终出站载荷兜底扫描：即使未来有字段绕过单字段脱敏，也必须在本地阻断。"""
+    preview = ai.build_ai_suggestion_preview(
+        paper_version_id=1,
+        subject="物理",
+        batches_input=[
+            {
+                "assignment_id": 10,
+                "content": "两车碰撞练习",
+                "assigned_date": "2026-10-15",
+                "due_date": "2026-10-18",
+                "material_text": "",
+                "linked_paper_hint": None,
+            }
+        ],
+        candidate_catalog=[
+            {
+                "kp_id": 1,
+                "kp_code": "PHY-01",
+                "canonical_name": "合成生01专项考点",
+                "domain": "力学",
+                "aliases": [],
+                "question_labels": [],
+            }
+        ],
+        catalog_scope="paper_confirmed",
+        forbidden_names={"合成生01"},
+    )
+    assert preview["blocked"] is True
+    assert any(b["field"] == "outbound_payload" for b in preview["blocked_batches"])
