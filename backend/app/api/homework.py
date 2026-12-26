@@ -117,6 +117,7 @@ from app.db.workspace_models import (
     TeachingClassMember,
     WsHomeworkCorrectionItem,
     WsHomeworkCorrectionRevision,
+    WsPaperVersion,
     WsStudentNote,
     WsHomeworkSemester,
 )
@@ -1497,6 +1498,23 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         if source_exam_name is None:
             source_exam_name = ev.exam_name
 
+    # E2/E3 约定：校验来源试卷版本 ID（零 AI 调用；存在且属于当前学年，
+    # 教学模式下须匹配当前学科，防跨科/跨学年挂载）
+    source_paper_version_id: Optional[int] = None
+    if req.source_paper_version_id is not None:
+        pv = db.get(WsPaperVersion, int(req.source_paper_version_id))
+        if (
+            pv is None
+            or pv.academic_year_id != ctx.academic_year_id
+            or (ctx.mode == "teaching" and pv.subject != ctx.subject)
+            or pv.subject != subject
+        ):
+            raise ResourceOutOfScope(
+                "source paper version not found in current workspace scope",
+                details={"source_paper_version_id": req.source_paper_version_id},
+            )
+        source_paper_version_id = pv.id
+
     # 2026-10-24 两域单账本：对侧关联班同日同学科**同内容**已有批次 → 422
     # 阻断（#14 起判定键从作业种类平移到内容；不同内容=两份作业放行），
     # 先于解析与快照写入（fail fast；改既有批次不走本门）。
@@ -1630,6 +1648,7 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
         "source_exam_name": source_exam_name,
         "source_exam_date": source_exam_date.isoformat() if source_exam_date else None,
         "correction_mode": corr_mode,
+        "source_paper_version_id": source_paper_version_id,
         "assigned_date": assigned_date.isoformat(),
         "due_date": due_date.isoformat() if due_date else None,
         "expected_member_ids": expected_ids,
@@ -1663,6 +1682,8 @@ def homework_preview(req: HomeworkPreviewRequest, db: Session = Depends(get_db))
             content=content,
             assigned_date=assigned_date.isoformat(),
             due_date=due_date.isoformat() if due_date else None,
+            source=source,
+            source_paper_version_id=source_paper_version_id,
             expected_members=[
                 HomeworkPersonBrief(person_id=pid, name=name_map.get(pid))
                 for pid in expected_ids
@@ -1836,6 +1857,7 @@ def homework_confirm(req: HomeworkConfirmRequest, db: Session = Depends(get_db))
                 else None
             ),
             correction_mode=snapshot.get("correction_mode"),
+            source_paper_version_id=snapshot.get("source_paper_version_id"),
             assigned_date=date.fromisoformat(snapshot["assigned_date"]),
             due_date=(
                 date.fromisoformat(snapshot["due_date"])

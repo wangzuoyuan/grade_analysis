@@ -1784,3 +1784,106 @@ class WsKnowledgePointRevisionLog(Base):
         Index("idx_kp_rev_kp", "kp_id"),
         Index("idx_kp_rev_subject", "subject", "created_at"),
     )
+
+
+# ─────────────────────────────────────────────────────────────
+# 考后按需关联作业与知识点（E3 / #26，迁移 0032）
+# ─────────────────────────────────────────────────────────────
+
+class WsHomeworkKpLink(Base):
+    """作业批次 ↔ 标准知识点关联表（E3 / #26）。
+
+    红线：
+    - 日常保存作业零模型调用；仅教师主动点击才产生 source='ai',
+      confirm_state='suggested' 建议；
+    - 仅 confirm_state='confirmed' 参与按题/按生回查与跨考试复用；
+    - 同批次同标准考点唯一去重（uq_hw_kp_link_pair）；
+    - 未关联不影响任何作业提交率统计；缺交不推断错因，已交不推断已掌握。
+    """
+    __tablename__ = "ws_homework_kp_link"
+    id = Column(Integer, primary_key=True)
+    assignment_id = Column(
+        Integer, ForeignKey("homework_assignment.id", ondelete="CASCADE"), nullable=False
+    )
+    kp_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="CASCADE"), nullable=False
+    )
+    subject = Column(String(32), nullable=False)
+    confirm_state = Column(
+        String(16), nullable=False, default="suggested", server_default="suggested"
+    )
+    source = Column(String(24), nullable=False, default="teacher", server_default="teacher")
+    suggested_for_paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="SET NULL"), nullable=True
+    )
+    evidence_excerpt = Column(Text, nullable=True)
+    reason = Column(Text, nullable=True)
+    matched_questions_json = Column(JSON, nullable=True)
+    material_excerpt = Column(Text, nullable=True)
+    confirmed_by = Column(Integer, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "confirm_state IN ('suggested', 'confirmed', 'ignored', 'revoked')",
+            name="ck_hw_kp_link_confirm_state",
+        ),
+        CheckConstraint(
+            "source IN ('teacher', 'ai', 'paper_reuse')",
+            name="ck_hw_kp_link_source",
+        ),
+        UniqueConstraint("assignment_id", "kp_id", name="uq_hw_kp_link_pair"),
+        Index("idx_hw_kp_link_assignment", "assignment_id", "confirm_state"),
+        Index("idx_hw_kp_link_kp", "kp_id", "confirm_state"),
+        Index("idx_hw_kp_link_subject", "subject", "confirm_state"),
+    )
+
+
+class WsPaperHomeworkExclusion(Base):
+    """按本场试卷排除已确认的作业↔知识点复用关联（下次再考可复用或排除，不破坏历史场次）。"""
+    __tablename__ = "ws_paper_homework_exclusion"
+    id = Column(Integer, primary_key=True)
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="CASCADE"), nullable=False
+    )
+    assignment_id = Column(
+        Integer, ForeignKey("homework_assignment.id", ondelete="CASCADE"), nullable=False
+    )
+    kp_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="CASCADE"), nullable=False
+    )
+    reason = Column(Text, nullable=True)
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "paper_version_id", "assignment_id", "kp_id", name="uq_paper_hw_kp_excl"
+        ),
+        Index("idx_paper_hw_excl_paper", "paper_version_id"),
+    )
+
+
+class WsHomeworkKpLinkLog(Base):
+    """作业↔知识点关联、确认、修改、忽略、撤销及本场排除的审计日志。"""
+    __tablename__ = "ws_homework_kp_link_log"
+    id = Column(Integer, primary_key=True)
+    assignment_id = Column(
+        Integer, ForeignKey("homework_assignment.id", ondelete="CASCADE"), nullable=False
+    )
+    kp_id = Column(
+        Integer, ForeignKey("ws_knowledge_point.id", ondelete="SET NULL"), nullable=True
+    )
+    paper_version_id = Column(
+        Integer, ForeignKey("ws_paper_version.id", ondelete="SET NULL"), nullable=True
+    )
+    action = Column(String(32), nullable=False)
+    actor_teacher_id = Column(Integer, nullable=True)
+    detail_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("idx_hw_kp_log_assignment", "assignment_id", "created_at"),
+    )

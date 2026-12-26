@@ -57,6 +57,8 @@ class HomeworkPreviewRequest(BaseModel):
     source_exam_name: Optional[str] = None
     source_exam_date: Optional[str] = None
     correction_mode: Optional[str] = None
+    # 来源试卷版本 ID（E2/E3 约定，已由 0032 建列）：可空，写入时校验同作用域存在
+    source_paper_version_id: Optional[int] = None
     input: HomeworkInputSpec
 
 
@@ -116,6 +118,8 @@ class HomeworkPreviewAssignment(BaseModel):
     content: Optional[str] = None
     assigned_date: str
     due_date: Optional[str] = None
+    source: str = "teacher"
+    source_paper_version_id: Optional[int] = None
     expected_members: List[HomeworkPersonBrief]
     submissions: List[HomeworkSubmissionBrief]
     warnings: List[str]
