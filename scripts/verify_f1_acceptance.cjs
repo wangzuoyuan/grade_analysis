@@ -41,7 +41,10 @@ async function assertTextsVisible(page, texts, label, timeout = 20000) {
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const browser = await chromium.launch({ channel: "chrome", headless: true });
-  const context = await browser.newContext({
+  let context;
+  let report;
+  try {
+  context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
   });
@@ -221,9 +224,7 @@ async function assertTextsVisible(page, texts, label, timeout = 20000) {
   );
   checks.push("mobile-390px");
 
-  await browser.close();
-
-  const report = {
+  report = {
     checks,
     mobileMetrics,
     mobileOverflow: false,
@@ -232,8 +233,11 @@ async function assertTextsVisible(page, texts, label, timeout = 20000) {
     errors,
     assetWarnings,
   };
+  } finally {
+    await browser.close();
+  }
   console.log(JSON.stringify(report, null, 2));
-  assert.deepEqual(errors, [], `存在运行/API错误: ${errors.join("; ")}`);
+  assert.deepEqual(report.errors, [], `存在运行/API错误: ${report.errors.join("; ")}`);
 })().catch((err) => {
   console.error(err);
   process.exit(1);

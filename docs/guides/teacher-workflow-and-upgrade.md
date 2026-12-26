@@ -64,10 +64,20 @@
 2. **以只读方式对源库执行一致性备份并核验快照与配套资产**（将下方路径替换为你的实际目录；**绝不修改源目录**）：
    ```python
    import hashlib
+   import json
    import shutil
    import sqlite3
    from datetime import datetime
    from pathlib import Path
+
+
+   def _sha256(path: Path) -> str:
+       h = hashlib.sha256()
+       with path.open("rb") as f:
+           for chunk in iter(lambda: f.read(1024 * 1024), b""):
+               h.update(chunk)
+       return h.hexdigest()
+
 
    src_dir = Path("/path/to/data")
    src_db = src_dir / "db.sqlite"
@@ -79,8 +89,9 @@
    backup_dir.mkdir(parents=True, exist_ok=False)
    dst_db = backup_dir / "db.sqlite"
 
-   # 以只读 URI 打开已存在的源库（不写源库），通过 SQLite backup API 复制包含 WAL 已提交页的一致性快照
-   src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=30)
+   # 以只读 URI（通过 Path.resolve().as_uri() 正确百分号编码 %20、空格、?、# 等字符）打开源库，
+   # 通过 SQLite backup API 复制包含 WAL 已提交页的一致性快照，绝不写源库
+   src = sqlite3.connect(src_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
    try:
        dst = sqlite3.connect(str(dst_db))
        try:
@@ -91,24 +102,37 @@
        src.close()
 
    # 核验快照完整性与外键约束
-   check = sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True)
+   check = sqlite3.connect(dst_db.resolve().as_uri() + "?mode=ro", uri=True)
    try:
        assert check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
        assert check.execute("PRAGMA foreign_key_check").fetchall() == []
-       version = check.execute("SELECT version_num FROM alembic_version").fetchall()
+       version = [row[0] for row in check.execute("SELECT version_num FROM alembic_version").fetchall()]
    finally:
        check.close()
 
-   # 同步备份配套目录资产（上传原件、导出文件等，存在即复制）
-   manifest = {"version": version, "files": {}}
+   # 同步备份配套目录资产（上传原件、导出文件等），并直接与源文件 SHA-256 逐一比对
+   files: dict[str, str] = {"db.sqlite": _sha256(dst_db)}
    for name in ("raw", "homework_exports"):
        asset_src = src_dir / name
        if asset_src.is_dir():
-           shutil.copytree(asset_src, backup_dir / name)
+           asset_dst = backup_dir / name
+           shutil.copytree(asset_src, asset_dst)
+           for src_file in sorted(p for p in asset_src.rglob("*") if p.is_file()):
+               rel_in_asset = src_file.relative_to(asset_src)
+               dst_file = asset_dst / rel_in_asset
+               assert dst_file.is_file(), f"缺少备份资产: {dst_file}"
+               src_hash = _sha256(src_file)
+               dst_hash = _sha256(dst_file)
+               assert dst_hash == src_hash, f"资产复制校验不一致: {dst_file}"
+               files[(Path(name) / rel_in_asset).as_posix()] = dst_hash
 
-   for f in sorted(p for p in backup_dir.rglob("*") if p.is_file()):
-       rel = str(f.relative_to(backup_dir))
-       manifest["files"][rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+   manifest = {
+       "version": version,
+       "created_at": datetime.now().isoformat(timespec="seconds"),
+       "files": dict(sorted(files.items())),
+   }
+   manifest_path = backup_dir / "manifest.json"
+   manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
    print(f"BACKUP_OK dir={backup_dir} version={version} files={len(manifest['files'])}")
    ```
@@ -137,8 +161,66 @@
 ### 3. 恢复步骤（先验备、后切换、全程保留原库与 WAL）
 1. **停写并关闭后端进程**，确认没有任何进程持有 `db.sqlite`。
 2. **在全新暂存目录还原并完整核验备份**（此时**不要触碰或删除**现有生产目录及其 `-wal`/`-shm`）：
-   - 将一致性备份中的 `db.sqlite` 及配套目录资产（如 `raw/`、`homework_exports/`）复制到全新的 `/path/to/data-restored-staging`；确保该暂存目录中不存在任何旧的 `-wal`/`-shm`/`-journal` 伴生文件。
-   - 在暂存目录核对 SHA-256 摘要、`PRAGMA integrity_check` → `ok`、`PRAGMA foreign_key_check` → 空结果集、`alembic_version` 及各核心表行数。
+   - 将一致性备份中的 `manifest.json`、`db.sqlite` 及配套目录资产（如 `raw/`、`homework_exports/`）复制到全新的 `/path/to/data-restored-staging`，确保暂存目录中不存在任何旧的 `-wal`/`-shm`/`-journal` 伴生文件。
+   - 执行下方核验脚本，逐一核对 `manifest.json` 记录的全部 SHA-256 摘要（缺失、篡改或多出未登记文件都会失败），再以只读 URI 打开暂存库核验 `PRAGMA integrity_check`、`PRAGMA foreign_key_check` 与 `alembic_version`：
+   ```python
+   import hashlib
+   import json
+   import shutil
+   import sqlite3
+   from pathlib import Path
+
+
+   def _sha256(path: Path) -> str:
+       h = hashlib.sha256()
+       with path.open("rb") as f:
+           for chunk in iter(lambda: f.read(1024 * 1024), b""):
+               h.update(chunk)
+       return h.hexdigest()
+
+
+   backup_dir = Path("/path/to/backups/pre-upgrade-YYYYMMDD-HHMMSS")
+   staging_dir = Path("/path/to/data-restored-staging")
+   staging_dir.mkdir(parents=True, exist_ok=False)
+
+   shutil.copytree(backup_dir, staging_dir, dirs_exist_ok=True)
+
+   # 拒绝任何遗留的 SQLite WAL/SHM/JOURNAL 伴生文件
+   for sidecar in ("db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal"):
+       assert not (staging_dir / sidecar).exists(), f"暂存目录存在遗留伴生文件: {sidecar}"
+
+   manifest_path = staging_dir / "manifest.json"
+   assert manifest_path.is_file(), f"缺少备份清单: {manifest_path}"
+   manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+   expected_files: dict[str, str] = manifest["files"]
+   assert "db.sqlite" in expected_files, "清单缺少 db.sqlite"
+
+   for rel, expected_hash in expected_files.items():
+       target = staging_dir / rel
+       assert target.is_file(), f"暂存目录缺少清单文件: {rel}"
+       actual_hash = _sha256(target)
+       assert actual_hash == expected_hash, f"SHA-256 校验失败: {rel}"
+
+   actual_rels = {
+       p.relative_to(staging_dir).as_posix()
+       for p in staging_dir.rglob("*")
+       if p.is_file()
+   }
+   unexpected = sorted(actual_rels - set(expected_files.keys()) - {"manifest.json"})
+   assert not unexpected, f"暂存目录存在未登记文件: {unexpected}"
+
+   staged_db = staging_dir / "db.sqlite"
+   check = sqlite3.connect(staged_db.resolve().as_uri() + "?mode=ro", uri=True)
+   try:
+       assert check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+       assert check.execute("PRAGMA foreign_key_check").fetchall() == []
+       version = [row[0] for row in check.execute("SELECT version_num FROM alembic_version").fetchall()]
+       assert version == manifest["version"], f"版本不匹配: {version} != {manifest['version']}"
+   finally:
+       check.close()
+
+   print(f"RESTORE_VERIFY_OK dir={staging_dir} version={version} files={len(expected_files)}")
+   ```
 3. **保留原库并原子切换**：将当前原数据目录（连同 `db.sqlite` 与 `-wal`/`-shm`/`-journal` 完整保留）重命名为带时间戳的归档目录（如 `/path/to/data-pre-restore-YYYYMMDD-HHMMSS`），再将已核验通过的暂存目录切换为正式目录。**切勿在确认备份可用与切换验收通过前删除原库或唯一可恢复的 WAL 文件。**
 4. **启动应用并抽样验收**：核对成绩、作业与档案读取正常；确认无误后继续留存归档目录直至观察期结束。
 

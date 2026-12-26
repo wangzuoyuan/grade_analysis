@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -240,3 +242,147 @@ def test_f1_continuous_upgrade_0003_to_head_preserves_legacy_homework():
         assert _query(
             db_path, "SELECT homework_type, content FROM homework_assignment WHERE batch_token='f1-0003-hw'"
         ) == [("早期作业种类", None)]
+
+
+def _extract_guide_python_block(guide_text: str, marker: str) -> str:
+    """从升级指南 Markdown 中提取包含指定标记的 fenced ```python 代码块。"""
+    blocks = re.findall(r"```python\n(.*?)\n[ \t]*```", guide_text, flags=re.DOTALL)
+    matches = [b for b in blocks if marker in b]
+    assert len(matches) == 1, f"期望找到唯一包含 {marker!r} 的 Python 代码块，实际 {len(matches)}"
+    # 去掉 Markdown 列表缩进（3 个空格）
+    lines = matches[0].splitlines()
+    non_empty = [ln for ln in lines if ln.strip()]
+    indent = min(len(ln) - len(ln.lstrip(" ")) for ln in non_empty)
+    return "\n".join(ln[indent:] for ln in lines) + "\n"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def test_guide_backup_and_restore_scripts_handle_percent20_and_tamper(tmp_path: Path):
+    """直接提取并执行手册中的备份/恢复核验脚本：
+
+    1) 同级存在 ``a b`` (0022) 与 ``a%20b`` (0033) 时，备份 ``a%20b`` 必须精确命中 0033 库与对应资产，
+       严禁因 URI 未编码而误备 ``a b``；
+    2) 必须落盘 ``manifest.json`` 并在备份阶段与源文件比对 SHA-256；
+    3) 暂存恢复核验脚本必须通过干净备份，且在资产被篡改、DB 被篡改或存在遗留 ``-wal`` 时均报错退出。
+    """
+    guide_path = REPO_ROOT / "docs" / "guides" / "teacher-workflow-and-upgrade.md"
+    guide_text = guide_path.read_text(encoding="utf-8")
+    assert 'f"file:' not in guide_text, "手册严禁直接用 f-string 拼接 SQLite file: URI"
+
+    backup_tpl = _extract_guide_python_block(guide_text, "BACKUP_OK")
+    restore_tpl = _extract_guide_python_block(guide_text, "RESTORE_VERIFY_OK")
+
+    # 1) 构造同级双目录：a b (0022) vs a%20b (0033)
+    dir_space = tmp_path / "a b"
+    dir_pct20 = tmp_path / "a%20b"
+    dir_space.mkdir()
+    dir_pct20.mkdir()
+
+    proc_s_init = _ensure_schema(str(dir_space))
+    assert proc_s_init.returncode == 0, proc_s_init.stdout + proc_s_init.stderr
+    proc_s_down = _alembic(str(dir_space), "downgrade", "0022")
+    assert proc_s_down.returncode == 0, proc_s_down.stdout + proc_s_down.stderr
+    conn_s = sqlite3.connect(str(dir_space / "db.sqlite"))
+    conn_s.execute(
+        "INSERT INTO academic_year (id, name, start_date, end_date) "
+        "VALUES (1, 'YEAR-SPACE-0022', '2024-09-01', '2025-07-15')"
+    )
+    conn_s.commit()
+    conn_s.close()
+    (dir_space / "raw").mkdir()
+    (dir_space / "raw" / "sample.txt").write_text("from-space-dir", encoding="utf-8")
+
+    proc_p_init = _ensure_schema(str(dir_pct20))
+    assert proc_p_init.returncode == 0, proc_p_init.stdout + proc_p_init.stderr
+    conn_p = sqlite3.connect(str(dir_pct20 / "db.sqlite"))
+    conn_p.execute(
+        "INSERT INTO academic_year (id, name, start_date, end_date) "
+        "VALUES (1, 'YEAR-PCT20-0033', '2025-09-01', '2026-07-15')"
+    )
+    conn_p.commit()
+    conn_p.close()
+    (dir_pct20 / "raw").mkdir()
+    (dir_pct20 / "raw" / "sample.txt").write_text("from-percent20-dir", encoding="utf-8")
+
+    # 2) 执行手册原样备份脚本（指向含字面 %20 的目录，输出到含字面 %20 的备份目录）
+    backup_dir = tmp_path / "backups" / "bk%20pct20"
+    backup_dir.parent.mkdir(parents=True)
+    backup_code = backup_tpl.replace(
+        'src_dir = Path("/path/to/data")', f"src_dir = Path({str(dir_pct20)!r})"
+    ).replace(
+        'backup_dir = Path(f"/path/to/backups/pre-upgrade-{stamp}")',
+        f"backup_dir = Path({str(backup_dir)!r})",
+    )
+    res_bk = subprocess.run(
+        [sys.executable, "-c", backup_code], capture_output=True, text=True, timeout=60
+    )
+    assert res_bk.returncode == 0, res_bk.stdout + res_bk.stderr
+    assert "BACKUP_OK" in res_bk.stdout, res_bk.stdout
+
+    manifest_path = backup_dir / "manifest.json"
+    assert manifest_path.is_file(), "备份脚本必须将 manifest.json 持久化落盘"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["version"] == [ALEMBIC_HEAD], manifest
+
+    bk_db_conn = sqlite3.connect((backup_dir / "db.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        years = [r[0] for r in bk_db_conn.execute("SELECT name FROM academic_year").fetchall()]
+        versions = [r[0] for r in bk_db_conn.execute("SELECT version_num FROM alembic_version").fetchall()]
+    finally:
+        bk_db_conn.close()
+    assert versions == [ALEMBIC_HEAD], versions
+    assert years == ["YEAR-PCT20-0033"], years
+    assert "YEAR-SPACE-0022" not in years
+
+    bk_asset = backup_dir / "raw" / "sample.txt"
+    assert bk_asset.read_text(encoding="utf-8") == "from-percent20-dir"
+    assert manifest["files"]["raw/sample.txt"] == _sha256_file(dir_pct20 / "raw" / "sample.txt")
+    assert manifest["files"]["raw/sample.txt"] == _sha256_file(bk_asset)
+    assert manifest["files"]["db.sqlite"] == _sha256_file(backup_dir / "db.sqlite")
+
+    # 3) 执行手册原样恢复核验脚本（正常备份应通过）
+    def _run_restore_verify(bk_dir: Path, st_dir: Path) -> subprocess.CompletedProcess:
+        code = restore_tpl.replace(
+            'backup_dir = Path("/path/to/backups/pre-upgrade-YYYYMMDD-HHMMSS")',
+            f"backup_dir = Path({str(bk_dir)!r})",
+        ).replace(
+            'staging_dir = Path("/path/to/data-restored-staging")',
+            f"staging_dir = Path({str(st_dir)!r})",
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        )
+
+    res_ok = _run_restore_verify(backup_dir, tmp_path / "restored%20staging")
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "RESTORE_VERIFY_OK" in res_ok.stdout, res_ok.stdout
+
+    # 4) 负向篡改校验：资产改 1 字节 / DB 改 1 字节 / 遗留 db.sqlite-wal 均必须失败
+    bk_tamper_asset = tmp_path / "bk_tamper_asset"
+    shutil.copytree(backup_dir, bk_tamper_asset)
+    raw_file = bk_tamper_asset / "raw" / "sample.txt"
+    raw_bytes = bytearray(raw_file.read_bytes())
+    raw_bytes[0] ^= 0x01
+    raw_file.write_bytes(raw_bytes)
+    res_bad_asset = _run_restore_verify(bk_tamper_asset, tmp_path / "st_bad_asset")
+    assert res_bad_asset.returncode != 0, "资产被篡改时恢复核验必须失败"
+
+    bk_tamper_db = tmp_path / "bk_tamper_db"
+    shutil.copytree(backup_dir, bk_tamper_db)
+    db_file = bk_tamper_db / "db.sqlite"
+    db_bytes = bytearray(db_file.read_bytes())
+    db_bytes[-1] ^= 0x01
+    db_file.write_bytes(db_bytes)
+    res_bad_db = _run_restore_verify(bk_tamper_db, tmp_path / "st_bad_db")
+    assert res_bad_db.returncode != 0, "DB 被篡改时恢复核验必须失败"
+
+    bk_stale_wal = tmp_path / "bk_stale_wal"
+    shutil.copytree(backup_dir, bk_stale_wal)
+    (bk_stale_wal / "db.sqlite-wal").write_bytes(b"stale-wal-bytes")
+    res_bad_wal = _run_restore_verify(bk_stale_wal, tmp_path / "st_bad_wal")
+    assert res_bad_wal.returncode != 0, "存在遗留 db.sqlite-wal 时恢复核验必须失败"

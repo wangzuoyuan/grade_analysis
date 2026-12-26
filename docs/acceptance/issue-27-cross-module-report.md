@@ -13,8 +13,8 @@
 
 | 检查项 | 命令 | 结果 |
 |---|---|---|
-| 后端全量（含 F1 新增 7 项） | `EXAM_TRACKER_DIR=... EXAM_TRACKER_BACKUP_DIR=... .venv/bin/pytest tests/ -q -rs`（于 `backend/`） | **1567 passed, 9 skipped, 1 warning**（基线 `origin/main` 为 `1560 passed, 9 skipped`） |
-| 后端 F1 专项 | `pytest tests/v1/test_f1_issue27_cross_module_acceptance.py tests/v1/test_f1_issue27_migration_recovery.py -v` | **7 passed** |
+| 后端全量（含 F1 新增 8 项） | `EXAM_TRACKER_DIR=... EXAM_TRACKER_BACKUP_DIR=... .venv/bin/pytest tests/ -q -rs`（于 `backend/`） | **1568 passed, 9 skipped, 1 warning**（基线 `origin/main` 为 `1560 passed, 9 skipped`） |
+| 后端 F1 专项 | `pytest tests/v1/test_f1_issue27_cross_module_acceptance.py tests/v1/test_f1_issue27_migration_recovery.py -v` | **8 passed** |
 | 前端类型检查 | `npx tsc --noEmit`（于 `frontend/`） | **0 errors** |
 | 前端 UI 契约测试（含 F1 新增 6 项） | `npm run test:ui`（于 `frontend/`） | **513 passed, 0 failed**（基线 `origin/main` 为 `507 passed`） |
 | 前端生产构建 | `npm run build`（于 `frontend/`） | **31/31 static pages succeeded** |
@@ -40,8 +40,8 @@
 
 ### 1. 双工作台与五面口径一致性（`test_five_surface_consistency_and_isolation`）
 - **同名异日与根事件**：同一学年两场同名「月考」（`2025-09-20`、`2025-10-20`）与「期中」（`2025-11-20`）通过 `WorkspaceExamEvent`（`event_id`）及独立哈希键完全区分，不混并。
-- **跨班换科与碰撞隔离**：未关联教学班 `T8` 含与行政班 `H6` 完全同名同裸号的学生；非绑定行政班 `H9` 含高分学生。在 v1 API、报告、应用内对话工具及单域 MCP 中均**无越界泄露**。
-- **缺考、零分与残留值屏蔽**：真实 `0.0` 分保留；缺考行故意写入残留 `grade_percentile=0.01`，在统计、学生明细（界面明确显示「已屏蔽残留指标 2 条 / 1 条」）中均正确屏蔽。
+- **跨班换科与碰撞隔离**：未关联教学班 `T8` 含与行政班 `H6` 完全同名同裸号的学生；非绑定行政班 `H9` 含高分学生。在 v1 API、报告、应用内对话工具及指定 `class_id=T6` 的单域 MCP 查询中均**无越界泄露**；未传 `class_id` 的域级单域 MCP 按数据域授权仍包含同域其他教学班（`T8`），详见下方「五面核对」。
+- **缺考、零分与残留值屏蔽**：真实 `0.0` 分保留；缺考行故意写入残留 `grade_percentile=0.01`、`grade_score=99.0`，在 API（`score`/`percentiles`/`grade_scores` 均为 `None`、`statuses` 为 `absent`）及学生明细界面（明确显示「已屏蔽残留指标 2 条 / 1 条」）中均正确屏蔽。
 - **改分重算**：修改 `ScoreFact` 后，API 即时返回最新分值。
 - **旧版作业兼容**：旧版 `homework_type`-only 批次与 C1 `content` 批次在 API、MCP 与前端列表中共存展示，互不丢失。
 - **五面核对（严格区分 MCP 数据域授权与应用班级权限）**：
@@ -51,12 +51,12 @@
 
 ### 2. 教师路径 1（`test_teacher_journey_1_comparison_attention_review_feedback`）
 - 无目标线时正常展示自然变化；启用可选目标线（如 `percent_rank = 40.0`）后跨线分析激活。
-- 行动首页摘要、关注队列与固定起点复查（`follow-ups`）读取同源数据，已建档跟进（基线 180 → 期中 320）保留可见。
-- 预警反馈与处置状态分离，同提醒重复反馈追加版本不覆盖历史；漏报抽查批次同日生成幂等。
+- 行动首页摘要（`open_n=1, due_ready_n=1`）、关注队列（`林甲` 位于 `due_ready` 桶）与固定起点复查（`follow-ups`）读取同源数据，已建档跟进（基线学籍名次 `180` → 期中 `320`，`contrast.status=ready`）保留可见。
+- 预警反馈与处置状态分离：对关注队列真实提醒提交 `helpful`（`version_no=1`）再改为 `duplicate`（`version_no=2`），`alert-effectiveness` 同步反映 `reviewed_n=1, duplicate_n=1`，且处置状态仍保持 `due_ready` 未被反馈改写；漏报抽查批次同日生成返回非空且一致的 `batch_id`（`reused=true`）。
 
 ### 3. 教师路径 2 · 零 AI 模型基线（`test_teacher_journey_2_zero_ai_full_pipeline`）
 - 在 `ws_ai_model_connection` 与 `ws_ai_purpose_binding` 均为空（零模型、零密钥）的前提下，完整跑通：
-  `.xlsx` 动态小题分导入 → D3 人工确认与整卷确认 → D6 本地讲评表与 CSV 导出 → E1 个人失分题清单（全对无失分、部分/零分精确列出）→ E2 个人订正批次创建（同 token 幂等、仅应交有失分者、逐题改对状态与交作业状态分离、不回写原成绩）→ D7 跨考次知识点矩阵（`电磁感应` 未考查 `tested_exam_count=0`，不记 0 分）→ E3 考后按需人工关联考前窗口作业与知识点（考前窗口精确截止 `2025-09-19`）→ 陈旧 `base_revision=1` 返回 `409` 防覆盖 → 改分后 `correction-sync/preview` 检出差异且确认前不静默改写冻结题单。
+  `.xlsx` 动态小题分导入 → D3 人工确认与整卷确认 → D6 本地讲评表与含 BOM CSV 导出（断言包含题项、考点、`50%`/`80%` 与未录排除说明）→ E1 个人失分题清单（全对无失分、部分/零分精确列出）→ E2 个人订正批次创建（同 token 幂等、仅应交有失分者、逐题改对状态与交作业状态分离、回查确认已持久化且不回写原成绩）→ D7 跨考次知识点矩阵（`电磁感应` 未考查 `tested_exam_count=0`、`latest_tested=None`、`pv:1` 单元格 `tested=false, status=not_tested, actual_score=None, score_rate=None`，不记 0 分）→ E3 考后按需人工关联考前窗口作业与知识点（考前窗口精确截止 `2025-09-19`）→ 陈旧 `base_revision=1` 返回 `409` 防覆盖 → 改分后 `correction-sync/preview` 严格断言 `has_changes=true`、`token` 非空、`林乙` 的 `removed_items` 含被改满分的 `item_001`（快照分 `0.0`、`corrected`），且确认前重读的冻结题单（版本、提交状态、每题快照与备注）完全不变。
 
 ### 4. 双 AI 通道同候选一致性（`test_dual_ai_channels_produce_identical_official_outputs`）
 - 将**完全相同的 D1 v1 候选 JSON** 分别注入：
@@ -77,6 +77,7 @@
 | 活跃 WAL 一致性备份恢复 | `sqlite3.Connection.backup` → 全新目录 | 含升级后新写入 `ws_goal_line:1, ws_ai_model_connection:1, ws_knowledge_point:1, ws_homework_kp_link:1` | **100% 保留** | `ok` / `[]` | 通过 |
 | 降级回退限制演练 | `0033 → downgrade 0022 → upgrade 0033` | 核心旧表同上 | 核心旧表保留；**`0023–0033` 新表在 `0022` 下被移除** | `ok` / `[]` | 通过（确认新数据回退需先留存升级后备份与增量清单） |
 | 早期历史库连续升级 | `0003 → 0033` | `homework_assignment:1`（`早期作业种类`） | `homework_assignment:1`（`content=NULL`） | `ok` / `[]` | 通过 |
+| 手册备份/恢复脚本实测 | `a b` (`0022`) 与 `a%20b` (`0033`) 同级并存 | 含字面 `%20` 路径及配套 `raw/sample.txt` | 精确命中 `0033` 与 `a%20b` 资产，`manifest.json` 落盘且与源 SHA-256 一致；资产/DB 篡改 1 字节或遗留 `db.sqlite-wal` 均报错退出 | `ok` / `[]` | 通过（`test_guide_backup_and_restore_scripts_handle_percent20_and_tamper`） |
 
 ---
 
@@ -124,7 +125,7 @@
 | 级别 | 关联子单 | 问题描述 | 验证/现状 |
 |---|---|---|---|
 | P2（已知限制） | #19 (D3) | `backend/app/api/item_confirmation.py` 的 6 个写端点（`items/confirm`、`groups/confirm`、`paper-max/confirm`、`confirm-paper`、`unconfirm`、`items/manual`）硬编码 `_teaching_ctx(db, None, None)`，多学年库中修订非最新学年试卷会返回 `404` | 已由 `test_cross_module_observation_d3_non_latest_year_write` 锁定复现 |
-| P3（观察） | #13 (B6) / MCP | `backend/app/mcp/readonly_db.py` 的 `NOTE_TABLES` 已屏蔽 `ws_student_note`/`ws_intervention_target`/`student_note` 且 `ALWAYS_HIDDEN` 已屏蔽 `ws_ai_model_connection`/`ws_ai_purpose_binding`；若需在 `MCP_EXCLUDE_NOTES=true` 时同步屏蔽预警反馈文本表 `ws_alert_feedback`/`ws_missed_alert_sample`，建议单独评估 | 只读检查确认 |
+| P3（观察） | #13 (B6) / MCP | `backend/app/mcp/readonly_db.py` 的 `NOTE_TABLES` 已屏蔽 `ws_student_note`/`ws_intervention_target`/`student_note` 且 `INTERNAL_HIDDEN_TABLES` 已屏蔽 `ws_ai_model_connection`/`ws_ai_purpose_binding`；若需在 `MCP_EXCLUDE_NOTES=true` 时同步屏蔽预警反馈文本表 `ws_alert_feedback`/`ws_missed_alert_sample`，建议单独评估 | 只读检查确认 |
 | P3（UI 细节） | #12 (B5) | 直接对 `/homeroom/profile` 执行 `@media print` 时渲染空白，正式打印路径为 `/homeroom/students/[id]/report`（已验证正常，见 `03b`） | 浏览器实测确认 |
 | P3（UI 细节） | #21 (D5) | `/teaching/paper-parse` 顶栏面包屑显示为 `教学工作台 #paper-parse`，可后续替换为中文标题「试卷解析」 | 见截图 `05` |
 | P3（UI 细节） | #24 (E1) | 开发模式打开 `StudentItemDetailDrawer` 时存在 Radix `SheetDescription` 内嵌套 `<Badge>`（`<div>` inside `<p>`）的 React 控制台警告（PR #48 已知） | 不影响功能 |

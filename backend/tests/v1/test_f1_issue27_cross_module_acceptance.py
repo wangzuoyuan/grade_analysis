@@ -193,7 +193,7 @@ def _seed_dual_workbench(db) -> SimpleNamespace:
     db.add_all([h6, h9, h6_prev, t6, t8, t_empty, t6_prev])
     db.flush()
 
-    def _id(domain: str, name: str, xueji: str | None = None) -> wm.WsStudentIdentity:
+    def _id(domain: str, name: str, xueji: int | None = 1) -> wm.WsStudentIdentity:
         obj = wm.WsStudentIdentity(data_domain=domain, display_name=name, xueji=xueji)
         db.add(obj)
         db.flush()
@@ -211,17 +211,17 @@ def _seed_dual_workbench(db) -> SimpleNamespace:
             )
         )
 
-    # H6 学生（林甲/林乙/林丙/林丁），T6 关联交集林甲/林乙/林丙 + 教学独有林丁T
-    jia_h = _id("homeroom", "林甲", "20250601")
-    yi_h = _id("homeroom", "林乙", "20250602")
-    bing_h = _id("homeroom", "林丙", "20250603")
-    outsider_h = _id("homeroom", "林越", "20250901")
+    # H6 学生（林甲/林乙/林丙），T6 关联交集林甲/林乙/林丙
+    jia_h = _id("homeroom", "林甲", 1)
+    yi_h = _id("homeroom", "林乙", 1)
+    bing_h = _id("homeroom", "林丙", 1)
+    outsider_h = _id("homeroom", "林越", 1)
 
-    jia_t = _id("teaching", "林甲", "20250601")
-    yi_t = _id("teaching", "林乙", "20250602")
-    bing_t = _id("teaching", "林丙", "20250603")
+    jia_t = _id("teaching", "林甲", 1)
+    yi_t = _id("teaching", "林乙", 1)
+    bing_t = _id("teaching", "林丙", 1)
     # T8 碰撞学生：与 H6 林甲完全同名、同裸号 01，严禁自动合并或泄露
-    collide_t8 = _id("teaching", "林甲", "20250801")
+    collide_t8 = _id("teaching", "林甲", 1)
     # 旧学年学生
     prev_t = _id("teaching", "旧届甲", "20240601")
 
@@ -659,7 +659,7 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
     ev3_key = key_by_event[s.ev3_id]
     assert len({ev1_key, ev2_key, ev3_key}) == 3  # 同名异日两场月考键必须不同
 
-    # 期中学生明细：林甲=60、林乙=82、林丙缺考（score=None 且无残留百分位进入有效口径）
+    # 期中学生明细：林甲=60、林乙=82、林丙缺考（score=None 且残留百分位/等级分均已屏蔽）
     r_stu_h = client.get(
         "/api/v1/homeroom/analysis/exams/期中/students",
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
@@ -668,6 +668,11 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
     rows_h = {row["person_id"]: row for row in r_stu_h.json()["students"]}
     assert set(rows_h.keys()) == {s.jia_h_id, s.yi_h_id, s.bing_h_id}
     assert s.outsider_h_id not in rows_h  # H9 不泄露
+    assert rows_h[s.jia_h_id]["scores"]["物理"] == 60.0
+    assert rows_h[s.bing_h_id]["scores"]["物理"] is None
+    assert rows_h[s.bing_h_id]["percentiles"]["物理"] is None
+    assert rows_h[s.bing_h_id]["grade_scores"]["物理"] is None
+    assert rows_h[s.bing_h_id]["statuses"]["物理"] == "absent"
 
     # 月考2（通过 event:<id> 精确区分同名异日，严禁回退到其他考试）：林乙真实 0.0 分保留，不得变成 null/缺考
     r_stu_t2 = client.get(
@@ -692,20 +697,19 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
     assert rows_t3[s.yi_t_id]["score"] == 82.0
     assert rows_t3[s.bing_t_id]["score"] is None
 
-    # 2) 空班与越界访问：返回诚实空态或 4xx，不回退全年级
+    # 2) 空班与越界访问：返回诚实空态或确定性 404，不回退全年级
     r_empty = client.get(
         "/api/v1/teaching/analysis/exams/期中/students",
         params={"academic_year_id": s.ay_curr_id, "teaching_class_id": s.t_empty_id},
     )
-    assert r_empty.status_code in (200, 404)
-    if r_empty.status_code == 200:
-        assert r_empty.json().get("students") == []
+    assert r_empty.status_code == 200, r_empty.text
+    assert r_empty.json().get("students") == []
 
     r_out_cls = client.get(
         "/api/v1/homeroom/analysis/exams/月考/students",
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h9_id},
     )
-    assert r_out_cls.status_code in (403, 404), r_out_cls.text
+    assert r_out_cls.status_code == 404, r_out_cls.text
 
     # 3) 学生报告 & 诊断报告：不包含他班数据；教学域报告不包含私密谈话或语文/总分
     r_rep_h = client.get(
@@ -713,7 +717,9 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
     )
     assert r_rep_h.status_code == 200, r_rep_h.text
-    assert "班主任私密谈话内容" in json.dumps(r_rep_h.json(), ensure_ascii=False)
+    rep_h_dump = json.dumps(r_rep_h.json(), ensure_ascii=False)
+    assert "班主任私密谈话内容" in rep_h_dump
+    assert "林越" not in rep_h_dump
 
     r_rep_t = client.get(
         "/api/v1/teaching/diagnosis/report",
@@ -874,7 +880,10 @@ def test_teacher_journey_1_comparison_attention_review_feedback(client, isolated
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
     )
     assert r_goals_after.status_code == 200
-    assert len(r_goals_after.json().get("lines", [])) >= 1
+    goal_lines = r_goals_after.json().get("lines", [])
+    created_goal = next((ln for ln in goal_lines if ln.get("id") == line_id), None)
+    assert created_goal is not None, goal_lines
+    assert created_goal.get("line_value") == 40.0
 
     # 2) 关注队列 → 行动首页摘要计数一致
     r_act = client.get(
@@ -882,24 +891,37 @@ def test_teacher_journey_1_comparison_attention_review_feedback(client, isolated
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
     )
     assert r_act.status_code == 200, r_act.text
+    act_follow_ups = r_act.json()["sections"]["follow_ups"]
+    assert act_follow_ups["open_n"] == 1, act_follow_ups
+    assert act_follow_ups["due_ready_n"] == 1, act_follow_ups
     r_q = client.get(
         "/api/v1/homeroom/diagnosis/attention-queue",
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
     )
     assert r_q.status_code == 200, r_q.text
-    assert isinstance(r_q.json().get("items"), list)
+    q_items = r_q.json().get("items")
+    assert isinstance(q_items, list) and len(q_items) >= 1, r_q.json()
+    jia_q = next((it for it in q_items if it.get("person_id") == s.jia_h_id), None)
+    assert jia_q is not None and "due_ready" in jia_q.get("buckets", []), q_items
 
-    # 3) 固定起点复查：保留已建档跟进（林甲基线 180 → 期中 320）
+    # 3) 固定起点复查：保留已建档跟进（林甲月考2学籍名次 180 → 期中 320，ready）
     r_fu = client.get(
         "/api/v1/homeroom/diagnosis/research/follow-ups",
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
     )
     assert r_fu.status_code == 200, r_fu.text
-    fu_rows = r_fu.json().get("items") or r_fu.json().get("records") or []
-    assert any(row.get("person_id") == s.jia_h_id for row in fu_rows), r_fu.json()
+    fu_rows = r_fu.json().get("records") or []
+    jia_fu = next((row for row in fu_rows if row.get("person_id") == s.jia_h_id), None)
+    assert jia_fu is not None, r_fu.json()
+    jia_target = jia_fu["targets"][0]
+    assert jia_target["baseline_value"]["unit"] == "rank", jia_target
+    assert jia_target["baseline_value"]["value"] == 180, jia_target
+    contrast = jia_fu["contrast"]
+    assert contrast["status"] == "ready", contrast
+    assert contrast["baseline"]["value"] == 180.0, contrast
+    assert contrast["latest"]["value"] == 320.0, contrast
 
     # 4) 预警有效性评价：教师反馈与处置状态分开；重复提交追加版本
-    q_items = r_q.json().get("items", [])
     alert_pair = next(
         (
             (it["person_id"], src)
@@ -909,41 +931,61 @@ def test_teacher_journey_1_comparison_attention_review_feedback(client, isolated
         ),
         None,
     )
-    if alert_pair is not None:
-        fb_pid, src = alert_pair
-        fb_meta = src.get("alert_meta") or {
-            "alert_kind": src.get("kind") or "score_decline",
-            "fact_code": src.get("fact_code"),
-            "record_id": src.get("record_id"),
-            "exam_key": src.get("exam_key"),
-            "exam_name": src.get("exam_name"),
-            "rules_version": src.get("rules_version") or "facts-v1",
-        }
-        fb_payload = {
-            "person_id": fb_pid,
-            "alert_key": src["alert_key"],
-            "feedback": "helpful",
-            "comment": "确实存在知识漏洞",
-            "alert_meta": fb_meta,
-        }
-        r_fb1 = client.post(
-            "/api/v1/homeroom/diagnosis/alert-feedback",
-            params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
-            json=fb_payload,
-        )
-        assert r_fb1.status_code == 200, r_fb1.text
-        r_fb2 = client.post(
-            "/api/v1/homeroom/diagnosis/alert-feedback",
-            params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
-            json={**fb_payload, "feedback": "duplicate"},
-        )
-        assert r_fb2.status_code == 200, r_fb2.text
+    assert alert_pair is not None, r_q.json()
+    fb_pid, src = alert_pair
+    fb_meta = src.get("alert_meta") or {
+        "alert_kind": src.get("kind") or "score_decline",
+        "fact_code": src.get("fact_code"),
+        "record_id": src.get("record_id"),
+        "exam_key": src.get("exam_key"),
+        "exam_name": src.get("exam_name"),
+        "rules_version": src.get("rules_version") or "facts-v1",
+    }
+    fb_payload = {
+        "person_id": fb_pid,
+        "alert_key": src["alert_key"],
+        "feedback": "helpful",
+        "comment": "确实存在知识漏洞",
+        "alert_meta": fb_meta,
+    }
+    r_fb1 = client.post(
+        "/api/v1/homeroom/diagnosis/alert-feedback",
+        params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
+        json=fb_payload,
+    )
+    assert r_fb1.status_code == 200, r_fb1.text
+    assert r_fb1.json()["version_no"] == 1, r_fb1.json()
+    assert r_fb1.json()["feedback"] == "helpful", r_fb1.json()
+    r_fb2 = client.post(
+        "/api/v1/homeroom/diagnosis/alert-feedback",
+        params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
+        json={**fb_payload, "feedback": "duplicate"},
+    )
+    assert r_fb2.status_code == 200, r_fb2.text
+    assert r_fb2.json()["version_no"] == 2, r_fb2.json()
+    assert r_fb2.json()["feedback"] == "duplicate", r_fb2.json()
 
     r_eff = client.get(
         "/api/v1/homeroom/diagnosis/research/alert-effectiveness",
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id, "exam_key": f"event:{s.ev3_id}"},
     )
     assert r_eff.status_code == 200, r_eff.text
+    eff_body = r_eff.json()
+    assert eff_body["totals"]["reviewed_n"] == 1, eff_body
+    dup_rule = next((r for r in eff_body["rules"] if r.get("duplicate_n") == 1), None)
+    assert dup_rule is not None, eff_body
+
+    # 反馈绝不改变处置状态，且关注队列可见最新版本反馈
+    r_q_after_fb = client.get(
+        "/api/v1/homeroom/diagnosis/attention-queue",
+        params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
+    )
+    assert r_q_after_fb.status_code == 200, r_q_after_fb.text
+    jia_q_after = next((it for it in r_q_after_fb.json()["items"] if it.get("person_id") == fb_pid), None)
+    assert jia_q_after is not None and "due_ready" in jia_q_after.get("buckets", []), jia_q_after
+    fb_src_after = next(sc for sc in jia_q_after["sources"] if sc.get("alert_key") == src["alert_key"])
+    assert fb_src_after["current_feedback"]["feedback"] == "duplicate", fb_src_after
+    assert fb_src_after["current_feedback"]["version_no"] == 2, fb_src_after
 
     # 漏报抽查批次生成幂等
     r_sample1 = client.post(
@@ -956,7 +998,10 @@ def test_teacher_journey_1_comparison_attention_review_feedback(client, isolated
         params={"academic_year_id": s.ay_curr_id, "class_id": s.h6_id},
     )
     assert r_sample2.status_code == 200, r_sample2.text
-    assert r_sample1.json().get("batch_id") == r_sample2.json().get("batch_id")
+    batch_id = r_sample1.json().get("batch_id")
+    assert isinstance(batch_id, str) and len(batch_id) > 0, r_sample1.json()
+    assert r_sample2.json().get("batch_id") == batch_id, r_sample2.json()
+    assert r_sample2.json().get("reused") is True, r_sample2.json()
 
     # 5) 教学域同样可走关注队列与反馈（不泄露班主任字段）
     r_qt = client.get(
@@ -1039,8 +1084,19 @@ def test_teacher_journey_2_zero_ai_full_pipeline(client, isolated_module_schema)
         params={"kind": "lecture", "academic_year_id": s.ay_curr_id, "teaching_class_id": s.t6_id},
     )
     assert r_csv.status_code == 200
+    assert r_csv.text.startswith("\ufeff")
+    for expected_token in (
+        "第1题",
+        "第2题",
+        "牛顿运动定律",
+        "动能定理",
+        "50%",
+        "80%",
+        "得分单元格为空（未录），不按零分计入",
+    ):
+        assert expected_token in r_csv.text, f"CSV 缺少 {expected_token!r}: {r_csv.text[:400]}"
     csv_rows = list(csv.reader(io.StringIO(r_csv.text.lstrip("\ufeff"))))
-    assert len(csv_rows) >= 3
+    assert len(csv_rows) >= 5
 
     # E1 个人失分题清单：林乙失 2 题（共失 5 分）；林甲全对无失分
     r_yi_detail = client.get(
@@ -1116,6 +1172,37 @@ def test_teacher_journey_2_zero_ai_full_pipeline(client, isolated_module_schema)
         },
     )
     assert r_patch_corr.status_code == 200, r_patch_corr.text
+
+    def _sheet_tuple(sheet: dict) -> tuple:
+        return (
+            sheet["snapshot_version"],
+            sheet["submission_status"],
+            [
+                (
+                    it["unit_id"],
+                    it["correction_status"],
+                    it["correction_note"],
+                    it["score_snapshot"],
+                    it["max_points_snapshot"],
+                    it["loss_snapshot"],
+                    it["is_active"],
+                )
+                for it in sheet["items"]
+            ],
+        )
+
+    r_sheet_before_regrade = client.get(
+        f"/api/v1/homework/assignments/{corr_aid}/students/{s.yi_t_id}/correction-items",
+        params={"mode": "teaching", "academic_year_id": s.ay_curr_id, "teaching_class_id": s.t6_id},
+    )
+    assert r_sheet_before_regrade.status_code == 200, r_sheet_before_regrade.text
+    sheet_before_regrade = r_sheet_before_regrade.json()
+    assert sheet_before_regrade["submission_status"] == sheet_data["submission_status"]
+    assert sheet_before_regrade["items"][0]["correction_status"] == "corrected"
+    assert sheet_before_regrade["items"][0]["correction_note"] == "已复述"
+    assert sheet_before_regrade["items"][1]["correction_status"] == "pending"
+    frozen_before_regrade = _sheet_tuple(sheet_before_regrade)
+
     # 验证原成绩未被订正修改
     with SessionLocal() as db:
         si = (
@@ -1137,8 +1224,17 @@ def test_teacher_journey_2_zero_ai_full_pipeline(client, isolated_module_schema)
     )
     assert r_kp_mat.status_code == 200, r_kp_mat.text
     kp_rows = {row["kp_id"]: row for row in r_kp_mat.json()["rows"]}
-    assert kp_rows[kp_map["em"]]["tested_exam_count"] == 0
-    assert kp_rows[kp_map["newton"]]["tested_exam_count"] == 1
+    em_row = kp_rows[kp_map["em"]]
+    assert em_row["tested_exam_count"] == 0
+    assert em_row["latest_tested"] is None
+    em_pv1_cell = next(c for c in em_row["cells"] if c.get("col_key") == f"pv:{pv1_id}")
+    assert em_pv1_cell["tested"] is False
+    assert em_pv1_cell["status"] == "not_tested"
+    assert em_pv1_cell["actual_score"] is None
+    assert em_pv1_cell["score_rate"] is None
+    newton_row = kp_rows[kp_map["newton"]]
+    assert newton_row["tested_exam_count"] == 1
+    assert newton_row["latest_tested"]["score_rate"] == 0.5
 
     # E3 考后按需人工关联考前作业与知识点（无 AI 可用；legacy_hw 布置于 2025-09-15，位于月考1 2025-09-20 考前窗口内）
     r_hw_link = client.post(
@@ -1206,13 +1302,27 @@ def test_teacher_journey_2_zero_ai_full_pipeline(client, isolated_module_schema)
         json={},
     )
     assert r_sync_prev.status_code == 200, r_sync_prev.text
-    # 确认前，原冻结题单与提交状态保持不变
+    sync_body = r_sync_prev.json()
+    assert sync_body["has_changes"] is True, sync_body
+    assert sync_body["assignment_id"] == corr_aid, sync_body
+    assert isinstance(sync_body.get("token"), str) and len(sync_body["token"]) > 0, sync_body
+    yi_diff = next(
+        (d for d in sync_body.get("student_diffs", []) if d.get("person_id") == s.yi_t_id),
+        None,
+    )
+    assert yi_diff is not None, sync_body
+    assert yi_diff["current_submission_status"] == sheet_before_regrade["submission_status"], yi_diff
+    removed_units = {it["unit_id"]: it for it in yi_diff.get("removed_items", [])}
+    assert first_unit_id in removed_units, yi_diff
+    assert removed_units[first_unit_id]["score_snapshot"] == 0.0, removed_units
+    assert removed_units[first_unit_id]["correction_status"] == "corrected", removed_units
+    # 确认前，原冻结题单（每题明细、改对状态、备注、快照版本）与提交状态完全不变
     r_sheet_after = client.get(
         f"/api/v1/homework/assignments/{corr_aid}/students/{s.yi_t_id}/correction-items",
         params={"mode": "teaching", "academic_year_id": s.ay_curr_id, "teaching_class_id": s.t6_id},
     )
     assert r_sheet_after.status_code == 200
-    assert len(r_sheet_after.json()["items"]) == 2
+    assert _sheet_tuple(r_sheet_after.json()) == frozen_before_regrade
 
 
 # ─────────────────────────────────────────────────────────────
