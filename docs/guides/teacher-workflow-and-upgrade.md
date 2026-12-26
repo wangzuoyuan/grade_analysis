@@ -61,14 +61,19 @@
 
 ### 1. 升级前准备（必做：正式库一致性备份）
 1. **停止写入**：暂停 Web 入口、反向代理写入与后台任务，关闭所有后端数据库连接；不要在并发写入期间直接拷贝 `db.sqlite`。
-2. **以只读方式对源库执行一致性备份并核验快照与配套资产**（将下方路径替换为你的实际目录；**绝不修改源目录**）：
+2. **以只读方式对源库执行一致性备份并核验快照与配套资产**（将下方路径替换为你的实际目录；**绝不写入源库业务数据**；所有校验均为显式 `if ...: raise RuntimeError(...)`，不会在 `python -O` / `PYTHONOPTIMIZE=1` 下被跳过）：
    ```python
    import hashlib
    import json
    import shutil
    import sqlite3
    from datetime import datetime
-   from pathlib import Path
+   from pathlib import Path, PurePosixPath
+
+
+   def _require(cond: bool, msg: str) -> None:
+       if not cond:
+           raise RuntimeError(msg)
 
 
    def _sha256(path: Path) -> str:
@@ -79,18 +84,19 @@
        return h.hexdigest()
 
 
+   SIDECARS = ("db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal")
+
    src_dir = Path("/path/to/data")
    src_db = src_dir / "db.sqlite"
-   if not src_db.is_file():
-       raise FileNotFoundError(f"未找到源数据库: {src_db}")
+   _require(src_db.is_file(), f"未找到源数据库: {src_db}")
 
    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
    backup_dir = Path(f"/path/to/backups/pre-upgrade-{stamp}")
    backup_dir.mkdir(parents=True, exist_ok=False)
    dst_db = backup_dir / "db.sqlite"
 
-   # 以只读 URI（通过 Path.resolve().as_uri() 正确百分号编码 %20、空格、?、# 等字符）打开源库，
-   # 通过 SQLite backup API 复制包含 WAL 已提交页的一致性快照，绝不写源库
+   # 源库保持 mode=ro（绝不使用 immutable=1），通过 Path.resolve().as_uri() 正确百分号编码
+   # %20、空格、?、# 等字符，由 SQLite backup API 复制包含活跃 WAL 已提交页的一致性快照。
    src = sqlite3.connect(src_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
    try:
        dst = sqlite3.connect(str(dst_db))
@@ -101,30 +107,40 @@
    finally:
        src.close()
 
-   # 核验快照完整性与外键约束
-   check = sqlite3.connect(dst_db.resolve().as_uri() + "?mode=ro", uri=True)
+   for sidecar in SIDECARS:
+       _require(not (backup_dir / sidecar).exists(), f"备份目录意外产生伴生文件: {sidecar}")
+
+   # 仅对已关闭连接且确认无伴生文件的独立快照使用 mode=ro&immutable=1，
+   # 避免只读打开 WAL 模式快照时重新生成 db.sqlite-wal / db.sqlite-shm。
+   check = sqlite3.connect(dst_db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
    try:
-       assert check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-       assert check.execute("PRAGMA foreign_key_check").fetchall() == []
+       _require(check.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "备份库 integrity_check 失败")
+       _require(check.execute("PRAGMA foreign_key_check").fetchall() == [], "备份库存在外键约束错误")
        version = [row[0] for row in check.execute("SELECT version_num FROM alembic_version").fetchall()]
+       _require(bool(version) and all(isinstance(v, str) and v for v in version), f"alembic_version 异常: {version}")
    finally:
        check.close()
 
-   # 同步备份配套目录资产（上传原件、导出文件等），并直接与源文件 SHA-256 逐一比对
+   for sidecar in SIDECARS:
+       _require(not (backup_dir / sidecar).exists(), f"只读校验后备份目录意外产生伴生文件: {sidecar}")
+
+   # 同步备份配套目录资产（上传原件、导出文件等），拒绝符号链接并直接与源文件 SHA-256 逐一比对
    files: dict[str, str] = {"db.sqlite": _sha256(dst_db)}
    for name in ("raw", "homework_exports"):
        asset_src = src_dir / name
        if asset_src.is_dir():
+           _require(not asset_src.is_symlink(), f"拒绝符号链接资产目录: {asset_src}")
            asset_dst = backup_dir / name
-           shutil.copytree(asset_src, asset_dst)
-           for src_file in sorted(p for p in asset_src.rglob("*") if p.is_file()):
+           shutil.copytree(asset_src, asset_dst, symlinks=True)
+           for src_file in sorted(p for p in asset_src.rglob("*") if p.is_file() or p.is_symlink()):
                rel_in_asset = src_file.relative_to(asset_src)
                dst_file = asset_dst / rel_in_asset
-               assert dst_file.is_file(), f"缺少备份资产: {dst_file}"
+               _require(not src_file.is_symlink() and not dst_file.is_symlink(), f"拒绝符号链接资产: {dst_file}")
+               _require(dst_file.is_file(), f"缺少备份资产: {dst_file}")
                src_hash = _sha256(src_file)
                dst_hash = _sha256(dst_file)
-               assert dst_hash == src_hash, f"资产复制校验不一致: {dst_file}"
-               files[(Path(name) / rel_in_asset).as_posix()] = dst_hash
+               _require(dst_hash == src_hash, f"资产复制校验不一致: {dst_file}")
+               files[(PurePosixPath(name) / PurePosixPath(*rel_in_asset.parts)).as_posix()] = dst_hash
 
    manifest = {
        "version": version,
@@ -136,7 +152,7 @@
 
    print(f"BACKUP_OK dir={backup_dir} version={version} files={len(manifest['files'])}")
    ```
-   > 若源库处于活跃 WAL 模式且 `mode=ro` 打开提示缺少 `-shm` 读写权限，须先在**停写确认无进程连接**后将整个源目录（含 `db.sqlite`、`db.sqlite-wal`、`db.sqlite-shm`）完整复制到临时工作目录再执行上述只读快照脚本；不要直接忽略 `-wal` 只拷主文件。
+   > 源库处于 WAL 模式时，仅对已关闭的独立备份快照使用 `mode=ro&immutable=1`；源库本身始终使用 `mode=ro`，绝不能对源库加 `immutable=1`（否则会跳过活跃 WAL 中的已提交数据）。若源库目录权限不允许 `mode=ro` 创建 `-shm`，须先在**停写确认无进程连接**后将整个源目录（含 `db.sqlite`、`db.sqlite-wal`、`db.sqlite-shm`）完整复制到临时工作目录再执行上述备份脚本；不要忽略 `-wal` 只拷主文件。
 3. **保存当前版本标识与核心表行数**：记录升级前 `SELECT version_num FROM alembic_version;` 及各核心表行数，留作升级后对账。
 
 > **合成数据演练（仅限隔离测试库，严禁对正式库运行）**：仓库内的 `scripts/migration/rehearse_backup_restore.py` 用于 P7/D01 合成演练，其流程（脚本第 430、461 行）会**主动插入和删除成绩记录**以模拟上线后增量，只能指向独立 `.test-data/` 合成副本，**严禁对正式数据库运行**。
@@ -162,13 +178,18 @@
 1. **停写并关闭后端进程**，确认没有任何进程持有 `db.sqlite`。
 2. **在全新暂存目录还原并完整核验备份**（此时**不要触碰或删除**现有生产目录及其 `-wal`/`-shm`）：
    - 将一致性备份中的 `manifest.json`、`db.sqlite` 及配套目录资产（如 `raw/`、`homework_exports/`）复制到全新的 `/path/to/data-restored-staging`，确保暂存目录中不存在任何旧的 `-wal`/`-shm`/`-journal` 伴生文件。
-   - 执行下方核验脚本，逐一核对 `manifest.json` 记录的全部 SHA-256 摘要（缺失、篡改或多出未登记文件都会失败），再以只读 URI 打开暂存库核验 `PRAGMA integrity_check`、`PRAGMA foreign_key_check` 与 `alembic_version`：
+   - 执行下方核验脚本，逐一核对 `manifest.json` 记录的全部 SHA-256 摘要（缺失、篡改、路径越界、符号链接或多出未登记文件都会抛出异常），再以 `mode=ro&immutable=1` 打开已关闭且无伴生文件的暂存快照核验 `PRAGMA integrity_check`、`PRAGMA foreign_key_check` 与 `alembic_version`（全部校验在 `python -O` / `PYTHONOPTIMIZE=1` 下同样强制生效）：
    ```python
    import hashlib
    import json
    import shutil
    import sqlite3
-   from pathlib import Path
+   from pathlib import Path, PurePosixPath
+
+
+   def _require(cond: bool, msg: str) -> None:
+       if not cond:
+           raise RuntimeError(msg)
 
 
    def _sha256(path: Path) -> str:
@@ -179,27 +200,53 @@
        return h.hexdigest()
 
 
+   SIDECARS = ("db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal")
+
    backup_dir = Path("/path/to/backups/pre-upgrade-YYYYMMDD-HHMMSS")
    staging_dir = Path("/path/to/data-restored-staging")
    staging_dir.mkdir(parents=True, exist_ok=False)
 
-   shutil.copytree(backup_dir, staging_dir, dirs_exist_ok=True)
+   shutil.copytree(backup_dir, staging_dir, symlinks=True, dirs_exist_ok=True)
+   staging_root = staging_dir.resolve()
 
-   # 拒绝任何遗留的 SQLite WAL/SHM/JOURNAL 伴生文件
-   for sidecar in ("db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal"):
-       assert not (staging_dir / sidecar).exists(), f"暂存目录存在遗留伴生文件: {sidecar}"
+   # 拒绝任何符号链接与遗留的 SQLite WAL/SHM/JOURNAL 伴生文件
+   for entry in staging_dir.rglob("*"):
+       _require(not entry.is_symlink(), f"暂存目录包含不允许的符号链接: {entry}")
+   for sidecar in SIDECARS:
+       _require(not (staging_dir / sidecar).exists(), f"暂存目录存在遗留伴生文件: {sidecar}")
 
    manifest_path = staging_dir / "manifest.json"
-   assert manifest_path.is_file(), f"缺少备份清单: {manifest_path}"
+   _require(manifest_path.is_file(), f"缺少备份清单: {manifest_path}")
    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-   expected_files: dict[str, str] = manifest["files"]
-   assert "db.sqlite" in expected_files, "清单缺少 db.sqlite"
+   _require(isinstance(manifest, dict), "备份清单格式必须为对象")
+
+   expected_version = manifest.get("version")
+   _require(
+       isinstance(expected_version, list)
+       and bool(expected_version)
+       and all(isinstance(v, str) and v for v in expected_version),
+       f"清单 version 字段无效: {expected_version}",
+   )
+
+   expected_files = manifest.get("files")
+   _require(isinstance(expected_files, dict), "清单 files 字段必须为对象")
+   _require("db.sqlite" in expected_files, "清单缺少 db.sqlite")
+   _require("manifest.json" not in expected_files, "清单 files 不得包含 manifest.json 自身")
 
    for rel, expected_hash in expected_files.items():
-       target = staging_dir / rel
-       assert target.is_file(), f"暂存目录缺少清单文件: {rel}"
+       _require(isinstance(rel, str) and bool(rel), f"清单文件路径无效: {rel!r}")
+       _require(isinstance(expected_hash, str) and bool(expected_hash), f"清单摘要无效: {rel}")
+       pure = PurePosixPath(rel)
+       _require(
+           not pure.is_absolute() and ".." not in pure.parts and "\\" not in rel,
+           f"清单包含越界或非法路径: {rel}",
+       )
+       target = staging_dir.joinpath(*pure.parts)
+       _require(not target.is_symlink(), f"清单目标不得为符号链接: {rel}")
+       _require(target.resolve().is_relative_to(staging_root), f"清单目标超出暂存目录: {rel}")
+       _require(target.is_file(), f"暂存目录缺少清单文件: {rel}")
        actual_hash = _sha256(target)
-       assert actual_hash == expected_hash, f"SHA-256 校验失败: {rel}"
+       _require(actual_hash == expected_hash, f"SHA-256 校验失败: {rel}")
 
    actual_rels = {
        p.relative_to(staging_dir).as_posix()
@@ -207,17 +254,21 @@
        if p.is_file()
    }
    unexpected = sorted(actual_rels - set(expected_files.keys()) - {"manifest.json"})
-   assert not unexpected, f"暂存目录存在未登记文件: {unexpected}"
+   _require(not unexpected, f"暂存目录存在未登记文件: {unexpected}")
 
    staged_db = staging_dir / "db.sqlite"
-   check = sqlite3.connect(staged_db.resolve().as_uri() + "?mode=ro", uri=True)
+   # 已确认无任何伴生文件且无并发写入，使用 mode=ro&immutable=1 避免 WAL 模式生成新的伴生文件
+   check = sqlite3.connect(staged_db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
    try:
-       assert check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-       assert check.execute("PRAGMA foreign_key_check").fetchall() == []
+       _require(check.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "暂存库 integrity_check 失败")
+       _require(check.execute("PRAGMA foreign_key_check").fetchall() == [], "暂存库存在外键约束错误")
        version = [row[0] for row in check.execute("SELECT version_num FROM alembic_version").fetchall()]
-       assert version == manifest["version"], f"版本不匹配: {version} != {manifest['version']}"
+       _require(version == expected_version, f"版本不匹配: {version} != {expected_version}")
    finally:
        check.close()
+
+   for sidecar in SIDECARS:
+       _require(not (staging_dir / sidecar).exists(), f"只读校验后暂存目录意外产生伴生文件: {sidecar}")
 
    print(f"RESTORE_VERIFY_OK dir={staging_dir} version={version} files={len(expected_files)}")
    ```

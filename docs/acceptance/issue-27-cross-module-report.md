@@ -77,7 +77,7 @@
 | 活跃 WAL 一致性备份恢复 | `sqlite3.Connection.backup` → 全新目录 | 含升级后新写入 `ws_goal_line:1, ws_ai_model_connection:1, ws_knowledge_point:1, ws_homework_kp_link:1` | **100% 保留** | `ok` / `[]` | 通过 |
 | 降级回退限制演练 | `0033 → downgrade 0022 → upgrade 0033` | 核心旧表同上 | 核心旧表保留；**`0023–0033` 新表在 `0022` 下被移除** | `ok` / `[]` | 通过（确认新数据回退需先留存升级后备份与增量清单） |
 | 早期历史库连续升级 | `0003 → 0033` | `homework_assignment:1`（`早期作业种类`） | `homework_assignment:1`（`content=NULL`） | `ok` / `[]` | 通过 |
-| 手册备份/恢复脚本实测 | `a b` (`0022`) 与 `a%20b` (`0033`) 同级并存 | 含字面 `%20` 路径及配套 `raw/sample.txt` | 精确命中 `0033` 与 `a%20b` 资产，`manifest.json` 落盘且与源 SHA-256 一致；资产/DB 篡改 1 字节或遗留 `db.sqlite-wal` 均报错退出 | `ok` / `[]` | 通过（`test_guide_backup_and_restore_scripts_handle_percent20_and_tamper`） |
+| 手册备份/恢复脚本实测 | `a b` (`0022`) 与 WAL 模式 `a%20b` (`0033`) 同级并存 + 活跃未 checkpoint WAL | 含字面 `%20` 路径、WAL 源库及配套 `raw/sample.txt` | 精确命中 `0033` 与 `a%20b` 资产；源库保留 `mode=ro` 捕获活跃 WAL 已提交页；独立快照使用 `mode=ro&immutable=1` 不产生 `-wal`/`-shm` 伴生文件；`manifest.json` 落盘并与源 SHA-256 一致；两段脚本 AST 零 `assert`；在 `python -O` / `PYTHONOPTIMIZE=1` 下完成全部正测及 8 项负测（未登记文件、资产/DB 篡改 1 字节、缺失文件、遗留 `db.sqlite-wal`、版本不匹配、外键违规、路径越界均报错退出） | `ok` / `[]` | 通过（`test_guide_backup_and_restore_scripts_handle_percent20_and_tamper`） |
 
 ---
 
