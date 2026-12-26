@@ -164,9 +164,8 @@ _TABLE_EVAL_SUB_HEADER_RE = re.compile(
 _TABLE_EXPLICIT_SCORE_HEADER_RE = re.compile(
     r"^\s*(?:"
     + _SUBJECT_NAMES_PATTERN
-    + r"\s*(?:成绩|分数|得分|实得|实得分|原始分|原分|等级分|赋分|卷面分|总分|均分|考分|排名|名次|小测|测验|期中|期末|月考|[（(]?\s*分\s*[)）]?)"
-    + r"|成绩|考试成绩|期中成绩|期末成绩|月考成绩|测验成绩|单科成绩|学科成绩"
-    + r"|分数|得分|总分|实得|实得分|原始分|原分|等级分|赋分|卷面分|均分|平均分|考分|扣分|失分|得分率|百分位"
+    + r"\s*(?:成绩|分数|得分|实得|实得分|原始分|原分|等级分|赋分|卷面分|总分|均分|考分|排名|名次|小测|测验|期中|期末|月考|[（(]?\s*\d*\s*分\s*[)）]?)"
+    + r"|(?:成绩|考试成绩|期中成绩|期末成绩|月考成绩|测验成绩|单科成绩|学科成绩|分数|得分|总分|实得|实得分|原始分|原分|等级分|赋分|卷面分|均分|平均分|考分|扣分|失分|得分率|百分位)(?:\s*[（(]\s*\d*\s*分\s*[)）])?"
     + r"|排名|名次|班排|年排|班级排名|年级排名|学籍排名|校排"
     + r"|期中|期末|月考|小测|测验"
     + r")\s*$"
@@ -176,17 +175,74 @@ _TABLE_SAFE_NON_SCORE_HEADER_RE = re.compile(
     r"|序号|编号|组号|班级|班别|年级|日期|时间|时长|满分|分值|配分|题分)\s*$"
 )
 _INLINE_NAME_LABEL_RE = re.compile(
-    r"((?:学生姓名|姓名)\s*[:：]\s*)([^\s,，、;；。!！?？)）\]】\t|｜]{2,8})"
+    r"((?:学生姓名|姓名) *[:：] *)([^\s,，、;；。!！?？)）\]】\t|｜]{2,8})"
 )
 _INLINE_ID_LABEL_RE = re.compile(
-    r"((?:学号|考号|准考证号)\s*[:：]\s*)([A-Za-z0-9_-]{2,})"
+    r"((?:学号|考号|准考证号) *[:：] *)([A-Za-z0-9_-]{2,})"
 )
 _TABLE_CELL_SCORE_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,2})?\s*分?\s*$")
+_TABLE_CELL_PAREN_NUM_RE = re.compile(r"^\s*[（(]?\s*\d{1,3}(?:\.\d{1,2})?\s*[)）]?\s*$")
+_CELL_TEST_BARE_NUM_RE = re.compile(
+    r"(?:小测|周测|月考|期中|期末|测验|摸底|联考|统考|测试|本次|这次|上次|本次测验|总评)\s*[:：为是]?\s*"
+    + _BARE_SCORE_NUM_PATTERN
+)
+_CELL_SAFE_NUM_PREFIX_RE = re.compile(
+    r"(?:第|P|p\.?|必修|选修|选必|满分?|分值|配分|本题|此题|该题|本小题|每题|每小题|每空|每问|总计|计|占|共)\s*$"
+)
+_CELL_BARE_NUM_TOKEN_RE = re.compile(
+    r"(?<!\d)(\d{1,3}(?:\.\d{1,2})?)(?!\d)"
+)
+_CELL_NON_SCORE_SUFFIX_RE = re.compile(
+    r"^\s*(?:" + _NON_SCORE_NUM_SUFFIX_PATTERN + r"|分(?!钟))"
+)
+_SUBJECT_NAME_EXACT_RE = re.compile(r"^" + _SUBJECT_NAMES_PATTERN + r"$")
+_NON_PROPAGATE_WORDS = {"备注", "说明", "缺席", "请假", "无", "暂无", "空", "男", "女"}
 _TABLE_MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 _TABLE_MULTI_SPACE_RE = re.compile(r" {2,}")
 _TABLE_PIPE_SPLIT_RE = re.compile(r"[|｜]")
 _TABLE_COMMA_SPLIT_RE = re.compile(r"[,，]")
 _REDACTED_PLACEHOLDERS = {"[已脱敏]", "[编号已脱敏]"}
+
+
+def _normalize_table_header(cell: str) -> str:
+    return cell.strip().rstrip(":：").strip()
+
+
+def _is_propagatable_unlisted_name(val: str) -> bool:
+    v = val.strip()
+    if not (2 <= len(v) <= 6):
+        return False
+    if v in _REDACTED_PLACEHOLDERS or v in _NON_PROPAGATE_WORDS:
+        return False
+    if v.isdigit():
+        return False
+    if _SUBJECT_NAME_EXACT_RE.match(v):
+        return False
+    return True
+
+
+def _has_unexplained_bare_number_in_cell(cell: str) -> bool:
+    """检查身份行中的非安全自由文本单元格是否含可疑裸分数（纯数/测试语境裸分/多处无语境裸分）。"""
+    stripped = cell.strip()
+    if not stripped or stripped in _REDACTED_PLACEHOLDERS:
+        return False
+    if _TABLE_CELL_PAREN_NUM_RE.match(stripped):
+        return True
+    if _CELL_TEST_BARE_NUM_RE.search(stripped):
+        return True
+
+    unexplained_count = 0
+    for m in _CELL_BARE_NUM_TOKEN_RE.finditer(stripped):
+        prefix = stripped[: m.start()][-12:]
+        suffix = stripped[m.end() :]
+        if _CELL_SAFE_NUM_PREFIX_RE.search(prefix):
+            continue
+        if _CELL_NON_SCORE_SUFFIX_RE.match(suffix):
+            continue
+        unexplained_count += 1
+        if unexplained_count >= 2:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -202,7 +258,7 @@ class _TableBlock:
 @dataclass(frozen=True)
 class _TableAnalysis:
     prohibited_categories: list[tuple[str, str]]
-    safe_line_indices: set[int]
+    residual_text: str
 
 # 仅含书名/练习册/页码/题号占位、不含实质学科知识点或题干内容的正则判定
 _PAGE_REF_PATTERN = re.compile(
@@ -439,15 +495,18 @@ def _format_table_row(
     return "  ".join(cells)
 
 
-def _redact_inline_identity_labels(text: str) -> tuple[str, int]:
+def _redact_inline_identity_labels(text: str) -> tuple[str, int, set[str]]:
     """脱敏表格外显式标签（如「姓名：外班甲」「学号：202601」），跳过已脱敏占位符。"""
     count = 0
+    discovered_names: set[str] = set()
 
     def _repl_name(m: re.Match[str]) -> str:
         nonlocal count
         val = m.group(2).strip()
         if val in _REDACTED_PLACEHOLDERS:
             return m.group(0)
+        if _is_propagatable_unlisted_name(val):
+            discovered_names.add(val)
         count += 1
         return f"{m.group(1)}[已脱敏]"
 
@@ -461,27 +520,29 @@ def _redact_inline_identity_labels(text: str) -> tuple[str, int]:
 
     cleaned = _INLINE_NAME_LABEL_RE.sub(_repl_name, text)
     cleaned = _INLINE_ID_LABEL_RE.sub(_repl_id, cleaned)
-    return cleaned, count
+    return cleaned, count, discovered_names
 
 
-def _redact_table_identity_columns(text: str) -> tuple[str, int]:
+def _redact_table_identity_columns(text: str) -> tuple[str, int, set[str]]:
     """对明确标为姓名/学号等身份列的表格数据行进行统一遮盖（不依赖花名册）。
 
     列数错位或无数据行的畸形身份表不做部分遮盖，留给 _analyze_tables 本地阻断。
     """
     blocks = _extract_table_blocks(text)
     if not blocks:
-        return text, 0
+        return text, 0, set()
     lines = text.splitlines()
     redacted_count = 0
     modified = False
+    discovered_names: set[str] = set()
 
     for block in blocks:
         header, data_rows = _split_header_and_data(block.rows)
         if not header or not data_rows:
             continue
+        norm_header = [_normalize_table_header(c) for c in header]
         identity_cols = {
-            i for i, c in enumerate(header) if _TABLE_IDENTITY_HEADER_RE.match(c)
+            i for i, c in enumerate(norm_header) if _TABLE_IDENTITY_HEADER_RE.match(c)
         }
         if not identity_cols:
             continue
@@ -495,9 +556,11 @@ def _redact_table_identity_columns(text: str) -> tuple[str, int]:
                 val = new_row[ci].strip()
                 if not val or val in _REDACTED_PLACEHOLDERS:
                     continue
-                if _TABLE_ID_COL_HEADER_RE.match(header[ci]):
+                if _TABLE_ID_COL_HEADER_RE.match(norm_header[ci]):
                     new_row[ci] = "[编号已脱敏]"
                 else:
+                    if _is_propagatable_unlisted_name(val):
+                        discovered_names.add(val)
                     new_row[ci] = "[已脱敏]"
                 row_changed = True
                 redacted_count += 1
@@ -513,15 +576,15 @@ def _redact_table_identity_columns(text: str) -> tuple[str, int]:
                 modified = True
 
     if not modified:
-        return text, 0
-    return "\n".join(lines), redacted_count
+        return text, 0, discovered_names
+    return "\n".join(lines), redacted_count, discovered_names
 
 
 def sanitize_homework_text(
     text: Optional[str],
     forbidden_names: set[str] | list[str] | tuple[str, ...] = (),
 ) -> tuple[str, list[str]]:
-    """脱敏作业内容或补充材料：花名册姓名、7 位以上长数字、行内身份标签及表格身份列。"""
+    """脱敏作业内容或补充材料：花名册姓名、7 位以上长数字、行内身份标签、表格身份列及表内重复出现的名册外姓名。"""
     raw = (text or "").strip()
     if not raw:
         return "", []
@@ -550,16 +613,28 @@ def sanitize_homework_text(
             "已自动脱敏长数字编号（疑似学号/联系方式；若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
         )
 
-    cleaned, inline_count = _redact_inline_identity_labels(cleaned)
+    cleaned, inline_count, inline_names = _redact_inline_identity_labels(cleaned)
     if inline_count:
         warnings.append(
             f"已自动脱敏 {inline_count} 处显式身份标签（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
         )
 
-    cleaned, table_redacted_count = _redact_table_identity_columns(cleaned)
+    cleaned, table_redacted_count, table_names = _redact_table_identity_columns(cleaned)
     if table_redacted_count:
         warnings.append(
             f"已自动脱敏表格身份列中的 {table_redacted_count} 处内容（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
+        )
+
+    # 传播身份列/行内标签中发现的名册外姓名，防止在备注等列重复出现导致泄露
+    propagated_names = sorted(inline_names | table_names, key=len, reverse=True)
+    propagated_count = 0
+    for name in propagated_names:
+        if name in cleaned:
+            cleaned = cleaned.replace(name, "[已脱敏]")
+            propagated_count += 1
+    if propagated_count:
+        warnings.append(
+            f"已同步脱敏同字段内重复出现的 {propagated_count} 处疑似学生姓名"
         )
 
     return cleaned, warnings
@@ -581,10 +656,9 @@ def _has_student_bare_score(text: str) -> bool:
 
 
 def _analyze_tables(text: str) -> _TableAnalysis:
-    """逐块按列识别表头与数据语义，安全表格的豁免严格限定在该块自身行号内。"""
+    """逐块按列识别表头与数据语义，安全豁免严格限定在安全表头下的纯数值单元格本身。"""
     prohibited: list[tuple[str, str]] = []
     seen_cats: set[str] = set()
-    safe_line_indices: set[int] = set()
 
     def _add_hit(category: str, label: str) -> None:
         if category not in seen_cats:
@@ -592,22 +666,29 @@ def _analyze_tables(text: str) -> _TableAnalysis:
             seen_cats.add(category)
 
     lines = text.splitlines()
+    residual_lines = list(lines)
     for block in _extract_table_blocks(text):
         header, data_rows = _split_header_and_data(block.rows)
+        norm_header = [_normalize_table_header(c) for c in header]
         identity_header_cols = {
-            i for i, c in enumerate(header) if _TABLE_IDENTITY_HEADER_RE.match(c)
+            i for i, c in enumerate(norm_header) if _TABLE_IDENTITY_HEADER_RE.match(c)
+        }
+        explicit_score_header_cols = {
+            i for i, c in enumerate(norm_header) if _TABLE_EXPLICIT_SCORE_HEADER_RE.match(c)
         }
         score_header_cols = {
-            i for i, c in enumerate(header) if _TABLE_SCORE_HEADER_RE.match(c)
+            i
+            for i, c in enumerate(norm_header)
+            if _TABLE_SCORE_HEADER_RE.match(c) or _TABLE_EXPLICIT_SCORE_HEADER_RE.match(c)
         }
         eval_header_cols = {
-            i for i, c in enumerate(header) if _TABLE_EVAL_HEADER_RE.match(c)
+            i for i, c in enumerate(norm_header) if _TABLE_EVAL_HEADER_RE.match(c)
         }
         sub_header_cols = {
-            i for i, c in enumerate(header) if _TABLE_SUB_HEADER_RE.match(c)
+            i for i, c in enumerate(norm_header) if _TABLE_SUB_HEADER_RE.match(c)
         }
         safe_header_cols = {
-            i for i, c in enumerate(header) if _TABLE_SAFE_NON_SCORE_HEADER_RE.match(c)
+            i for i, c in enumerate(norm_header) if _TABLE_SAFE_NON_SCORE_HEADER_RE.match(c)
         }
         identity_rows = [
             r for r in data_rows if any(("[已脱敏]" in c or "[编号已脱敏]" in c) for c in r)
@@ -632,11 +713,20 @@ def _analyze_tables(text: str) -> _TableAnalysis:
             _add_hit("identity_table", "疑似包含格式不规范或无法可靠脱敏的学生身份表格")
             block_blocked = True
 
-        # 阻断条件 1：显式身份列 + 显式成绩/学科列 + 数值数据（即使姓名不在花名册内）
-        if identity_header_cols and score_header_cols:
+        # 阻断条件 1：显式成绩列 / 多科数值列 / 显式身份列+学科列 出现数值数据（即使无姓名列或不在花名册内）
+        if score_header_cols and (
+            explicit_score_header_cols
+            or len(score_header_cols) >= 2
+            or identity_header_cols
+        ):
+            target_score_cols = (
+                explicit_score_header_cols
+                if (explicit_score_header_cols and not identity_header_cols and len(score_header_cols) < 2)
+                else score_header_cols
+            )
             for r in data_rows:
                 if any(
-                    ci in score_header_cols and _TABLE_CELL_SCORE_RE.match(c)
+                    ci in target_score_cols and _TABLE_CELL_SCORE_RE.match(c)
                     for ci, c in enumerate(r)
                 ):
                     _add_hit("score_record", "疑似包含学生成绩、分数、排名或得分率")
@@ -657,41 +747,59 @@ def _analyze_tables(text: str) -> _TableAnalysis:
                     block_blocked = True
                     break
 
-        # 阻断条件 3：含脱敏身份的数据行 + 非安全数值列（单科表/学科成绩表/无表头/用途不明两列表）
+        # 阻断条件 3：含脱敏身份的数据行 + 非安全数值列或备注列含可疑裸分
         for r in identity_rows:
             for ci, c in enumerate(r):
                 if ci in identity_header_cols:
                     continue
                 if "[已脱敏]" in c or "[编号已脱敏]" in c:
                     continue
-                if _TABLE_CELL_SCORE_RE.match(c) and (
-                    ci in score_header_cols or ci not in safe_header_cols
-                ):
+                if ci in score_header_cols and _TABLE_CELL_SCORE_RE.match(c):
+                    _add_hit("score_record", "疑似包含学生成绩、分数、排名或得分率")
+                    block_blocked = True
+                    break
+                if ci not in safe_header_cols and _TABLE_CELL_SCORE_RE.match(c):
+                    _add_hit("score_record", "疑似包含学生成绩、分数、排名或得分率")
+                    block_blocked = True
+                    break
+                if not _TABLE_CELL_SCORE_RE.match(c) and _has_unexplained_bare_number_in_cell(c):
                     _add_hit("score_record", "疑似包含学生成绩、分数、排名或得分率")
                     block_blocked = True
                     break
 
-        # 逐块安全行标记：仅将该块自身行号加入豁免集合，绝不影响其余文本或其他表块
-        if (
-            not block_blocked
-            and header
-            and not score_header_cols
-            and not eval_header_cols
-            and not sub_header_cols
-            and data_rows
-        ):
-            numeric_cols = {
-                ci
-                for r in data_rows
-                for ci, c in enumerate(r)
-                if ci not in identity_header_cols and _TABLE_CELL_SCORE_RE.match(c)
-            }
-            if numeric_cols and numeric_cols.issubset(safe_header_cols):
-                safe_line_indices.update(block.all_line_indices)
+        # 单元格级安全数值替换：仅将安全表头下、且列数与表头一致的纯数值单元格在检测副本中替换为 [安全数值]，
+        # 同一行中的备注等自由文本列、错位行及其他单元格原封不动保留给后续敏感内容检测。
+        if not block_blocked and header and data_rows:
+            disallowed_cols = (
+                identity_header_cols
+                | score_header_cols
+                | eval_header_cols
+                | sub_header_cols
+            )
+            allowed_safe_cols = safe_header_cols - disallowed_cols
+            if allowed_safe_cols:
+                for offset, row in enumerate(data_rows):
+                    if len(row) != len(header):
+                        continue
+                    masked_row = list(row)
+                    changed = False
+                    for ci in allowed_safe_cols:
+                        if _TABLE_CELL_SCORE_RE.match(masked_row[ci]):
+                            masked_row[ci] = "[安全数值]"
+                            changed = True
+                    if changed:
+                        r_idx = 1 + offset
+                        line_idx = block.row_line_indices[r_idx]
+                        residual_lines[line_idx] = _format_table_row(
+                            block.kind,
+                            masked_row,
+                            leading=block.pipe_leading[r_idx],
+                            trailing=block.pipe_trailing[r_idx],
+                        )
 
     return _TableAnalysis(
         prohibited_categories=prohibited,
-        safe_line_indices=safe_line_indices,
+        residual_text="\n".join(residual_lines),
     )
 
 
@@ -717,11 +825,7 @@ def detect_prohibited_student_records(
             hits.append({"category": category, "label": label})
             seen_cats.add(category)
 
-    residual_text = "\n".join(
-        ln
-        for idx, ln in enumerate(raw.splitlines())
-        if idx not in table_info.safe_line_indices
-    )
+    residual_text = table_info.residual_text
 
     if "score_record" not in seen_cats and _MULTI_SUBJECT_BARE_SCORE_RE.search(residual_text):
         hits.append(
@@ -754,8 +858,9 @@ def _has_unredacted_identity_table(text: str) -> bool:
     lines = text.splitlines()
     for block in _extract_table_blocks(text):
         header, data_rows = _split_header_and_data(block.rows)
+        norm_header = [_normalize_table_header(c) for c in header]
         identity_header_cols = {
-            i for i, c in enumerate(header) if _TABLE_IDENTITY_HEADER_RE.match(c)
+            i for i, c in enumerate(norm_header) if _TABLE_IDENTITY_HEADER_RE.match(c)
         }
         if not identity_header_cols:
             continue
