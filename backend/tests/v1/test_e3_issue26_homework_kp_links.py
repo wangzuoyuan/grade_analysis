@@ -1982,3 +1982,206 @@ def test_review_b23fad4_two_column_score_tables_and_page_table_control(
     assert len(calls) == 1
     assert "页码" in calls[0]
     assert "物理\\t82\\t6" in calls[0] or "物理\t82\t6" in calls[0]
+
+
+def test_review_686e1aa_safe_table_isolation_and_unlisted_identity_column(
+    client, db_session, monkeypatch
+):
+    """PR #50 复审 686e1aa：
+    - P1 #1：安全页码表仅豁免其自身行，绝不豁免同一字段中的其他成绩文本或其他表块（正文与补充材料均阻断且 0 次调用）；
+    - P1 #2：明确标为姓名/学号等身份列的表格（含名册外姓名与短学号）统一自动遮盖并保留页码；
+      畸形错位、单行转置、评价列、用途不明数值列以及身份列页码表后附多科成绩均本地阻断且 0 次调用。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    # P1 #1 + P1 #2 阻断反例（正文与补充材料两条路径都测）
+    blocked_cases = [
+        ("safe_plus_multi_blank", "学科\t页码\n物理\t42\n\n物理82，数学95", ("82", "95")),
+        ("safe_plus_score_adj", "学科\t页码\n物理\t42\n姓名\t成绩\n合成生01\t82", ("82", "合成生01")),
+        ("safe_plus_score_blank", "学科\t页码\n物理\t42\n\n姓名\t成绩\n外班甲\t82", ("82", "外班甲")),
+        ("safe_plus_multi_noblank", "学科\t页码\n物理\t42\n两车碰撞练习 物理82，数学95", ("82", "95")),
+        ("malformed_cols", "姓名\t页码\n外班甲\t42\t88", ("外班甲", "88")),
+        ("single_row_transposed", "姓名\t外班甲", ("外班甲",)),
+        ("eval_col", "姓名\t评价\n外班甲\t优秀", ("外班甲", "优秀")),
+        ("sub_col", "姓名\t提交状态\n外班甲\t未提交", ("外班甲", "未提交")),
+        ("unknown_col_unlisted", "姓名\t本次数值\n外班甲\t82", ("外班甲", "82")),
+        ("id_page_plus_multi", "姓名\t页码\n外班甲\t42\n\n物理82，数学95", ("外班甲", "82", "95")),
+        ("id_page_with_paren_score", "姓名\t页码\n外班甲\t第42页（82分）", ("外班甲", "82分")),
+        ("safe_plus_inline_name_bare_score", "学科\t页码\n物理\t42\n姓名：外班甲 82", ("外班甲", "82")),
+        ("ragged_trailing_row", "姓名\t页码\n外班甲\t42\n外班乙", ("外班甲", "外班乙")),
+        ("safe_plus_inline_id_score", "学科\t页码\n物理\t42\n学号：202601 82分", ("202601", "82分")),
+    ]
+    blocked_hws = [
+        _add_hw(
+            db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+            content=text, assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+            expected_ids=pids, token=f"t-r686e1aa-bad-{key}",
+        )
+        for key, text, _forb in blocked_cases
+    ]
+
+    # P1 #2 可靠脱敏放行正例：名册外姓名与短学号被自动遮盖，页码保留
+    redacted_ok_cases = [
+        ("tsv_name_page", "姓名\t页码\n外班甲\t42", ("外班甲",)),
+        ("pipe_name_page", "| 姓名 | 页码 |\n| --- | --- |\n| 外班甲 | 42 |", ("外班甲",)),
+        ("csv_name_page", "姓名,页码\n外班甲,42", ("外班甲",)),
+        ("tsv_id_name_page", "学号\t姓名\t页码\n202601\t外班甲\t42", ("外班甲", "202601")),
+    ]
+    ok_hws = [
+        _add_hw(
+            db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+            content=text, assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+            expected_ids=pids, token=f"t-r686e1aa-ok-{key}",
+        )
+        for key, text, _forb in redacted_ok_cases
+    ]
+    hw_anchor = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习", assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-r686e1aa-anchor",
+    )
+
+    calls = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        calls.append(user_prompt)
+        return json.dumps({"results": []}, ensure_ascii=False)
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    # 1. 所有阻断反例：正文路径
+    for (key, text, forbidden_tokens), hw_bad in zip(blocked_cases, blocked_hws):
+        prev_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert prev_r.status_code == 200, prev_r.text
+        pb = prev_r.json()
+        assert pb["blocked"] is True, f"正文应阻断 ({key}): {text!r}"
+        ser = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+        for tok in forbidden_tokens:
+            assert tok not in ser, f"正文预览泄露 ({key}): {tok}"
+
+        sugg_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert sugg_r.status_code == 422, f"正文应返回 422 ({key}): {sugg_r.text}"
+        assert sugg_r.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 2. 所有阻断反例：补充材料路径
+    for key, text, forbidden_tokens in blocked_cases:
+        prev_m = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={
+                "assignment_ids": [hw_anchor.id],
+                "materials_by_assignment": {str(hw_anchor.id): text},
+            },
+        )
+        assert prev_m.status_code == 200, prev_m.text
+        pbm = prev_m.json()
+        assert pbm["blocked"] is True, f"材料应阻断 ({key}): {text!r}"
+        assert pbm["outbound_payload"]["batches"][0]["material_text"] is None
+
+        sugg_m = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={
+                "assignment_ids": [hw_anchor.id],
+                "materials_by_assignment": {str(hw_anchor.id): text},
+            },
+        )
+        assert sugg_m.status_code == 422, f"材料应返回 422 ({key}): {sugg_m.text}"
+        assert sugg_m.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 3. 身份列脱敏放行正例：正文路径 & 补充材料路径
+    expected_calls = 0
+    for (key, text, forbidden_tokens), hw_ok in zip(redacted_ok_cases, ok_hws):
+        # 正文
+        prev_ok = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={"assignment_ids": [hw_ok.id]},
+        )
+        assert prev_ok.status_code == 200, prev_ok.text
+        po = prev_ok.json()
+        assert po["blocked"] is False, f"正文应放行脱敏身份列页码表 ({key}): {po}"
+        assert any("脱敏" in w for w in po["deid_warnings"])
+        ser_ok = json.dumps(po["outbound_payload"], ensure_ascii=False)
+        for tok in forbidden_tokens:
+            assert tok not in ser_ok, f"正文预览泄露身份 ({key}): {tok}"
+        assert "页码" in ser_ok and "42" in ser_ok
+
+        sugg_ok = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={"assignment_ids": [hw_ok.id]},
+        )
+        assert sugg_ok.status_code == 200, sugg_ok.text
+        expected_calls += 1
+        assert len(calls) == expected_calls
+        for tok in forbidden_tokens:
+            assert tok not in calls[-1], f"正文 prompt 泄露身份 ({key}): {tok}"
+        assert "页码" in calls[-1] and "42" in calls[-1]
+
+        # 补充材料
+        prev_mok = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={
+                "assignment_ids": [hw_anchor.id],
+                "materials_by_assignment": {str(hw_anchor.id): text},
+            },
+        )
+        assert prev_mok.status_code == 200, prev_mok.text
+        pom = prev_mok.json()
+        assert pom["blocked"] is False, f"材料应放行脱敏身份列页码表 ({key}): {pom}"
+        assert any("脱敏" in w for w in pom["deid_warnings"])
+        ser_mok = json.dumps(pom["outbound_payload"], ensure_ascii=False)
+        for tok in forbidden_tokens:
+            assert tok not in ser_mok, f"材料预览泄露身份 ({key}): {tok}"
+        assert "页码" in ser_mok and "42" in ser_mok
+
+        sugg_mok = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={
+                "assignment_ids": [hw_anchor.id],
+                "materials_by_assignment": {str(hw_anchor.id): text},
+            },
+        )
+        assert sugg_mok.status_code == 200, sugg_mok.text
+        expected_calls += 1
+        assert len(calls) == expected_calls
+        for tok in forbidden_tokens:
+            assert tok not in calls[-1], f"材料 prompt 泄露身份 ({key}): {tok}"
+        assert "页码" in calls[-1] and "42" in calls[-1]
+
+    # 4. 兜底防护单元测试：直接绕过单字段脱敏传入未遮盖身份列表格，也必须被阻断
+    leak_preview = ai.build_ai_suggestion_preview(
+        paper_version_id=1,
+        subject="物理",
+        batches_input=[
+            {
+                "assignment_id": 10,
+                "content": "两车碰撞练习",
+                "assigned_date": "2026-10-15",
+                "due_date": "2026-10-18",
+                "material_text": "",
+                "linked_paper_hint": None,
+            }
+        ],
+        candidate_catalog=[
+            {
+                "kp_id": 1,
+                "kp_code": "PHY-01",
+                "canonical_name": "姓名\t页码\n外班甲\t42",
+                "domain": "力学",
+                "aliases": [],
+                "question_labels": [],
+            }
+        ],
+        catalog_scope="paper_confirmed",
+        forbidden_names=set(),
+    )
+    assert leak_preview["blocked"] is True
+    assert any(b["field"] == "outbound_payload" for b in leak_preview["blocked_batches"])
