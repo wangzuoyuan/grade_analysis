@@ -95,6 +95,45 @@ _IDENTITY_SUBMISSION_RE = re.compile(
     r"未完成|已完成|未做|已做|已订正|未订正|已交(?![代流换替易通叉错])"
 )
 
+_SUBJECT_NAMES_PATTERN = (
+    r"(?:语文|数学|英语|外语|物理|化学|生物|历史|地理|政治|道德与法治|道法|"
+    r"信息科技|信息技术|通用技术|科学|理综|文综|体育|美术|音乐)"
+)
+_NON_SCORE_NUM_SUFFIX_PATTERN = (
+    r"(?:页|题|小题|小问|问|空|班|级|组|号|座|年|月|日|天|周|节|讲|章|课|单元|"
+    r"册|卷|套|份|张|篇|道|本|次|期|人|名|分钟|秒|小时|时|%|％|/|"
+    r"[-—~～至到]\s*\d+\s*(?:页|题|小题|小问|问|空)?|"
+    r"(?:[、,]\s*\d+)+\s*(?:页|题|小题|小问|问|空))"
+)
+_BARE_SCORE_NUM_PATTERN = (
+    r"\d{1,3}(?:\.\d{1,2})?"
+    r"(?!\s*" + _NON_SCORE_NUM_SUFFIX_PATTERN + r")"
+    r"(?=$|[\s,，、;；:：|｜)）\]】!！?？。])"
+)
+_SUBJECT_BARE_SCORE_ITEM_PATTERN = (
+    _SUBJECT_NAMES_PATTERN + r"\s*[:：为是=\t|｜]?\s*" + _BARE_SCORE_NUM_PATTERN
+)
+_SUBJECT_BARE_SCORE_RE = re.compile(_SUBJECT_BARE_SCORE_ITEM_PATTERN)
+_MULTI_SUBJECT_BARE_SCORE_RE = re.compile(
+    _SUBJECT_BARE_SCORE_ITEM_PATTERN
+    + r"(?:\s*[,，、;；|｜\t\n]+\s*|\s+)"
+    + _SUBJECT_BARE_SCORE_ITEM_PATTERN
+)
+_IDENTITY_MULTI_NUM_ROW_RE = re.compile(
+    r"(?:\[已脱敏\]|\[编号已脱敏\])"
+    r"(?:\s*[:：\-—=\t|｜,，]\s*|\s+)"
+    + _BARE_SCORE_NUM_PATTERN
+    + r"(?:\s*[,，、;；|｜\t]+\s*|\s+)"
+    + _BARE_SCORE_NUM_PATTERN
+)
+_IDENTITY_ADJACENT_OMITTED_UNIT_SCORE_RE = re.compile(
+    r"(?:\[已脱敏\]|\[编号已脱敏\])\s*(?:[:：\-—=]\s*|[（(]\s*)"
+    + _BARE_SCORE_NUM_PATTERN
+)
+_TABLE_DELIM_RE = re.compile(r"[\t|｜]")
+_TABLE_CELL_SCORE_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,2})?\s*$")
+_TABLE_SUBJECT_HEADER_RE = re.compile(r"^\s*" + _SUBJECT_NAMES_PATTERN + r"\s*$")
+
 # 仅含书名/练习册/页码/题号占位、不含实质学科知识点或题干内容的正则判定
 _PAGE_REF_PATTERN = re.compile(
     r"^[\s《》「」\"'、，,。；;（）()\[\]\-—~～至到和与]*"
@@ -199,11 +238,15 @@ def sanitize_homework_text(
             cleaned = cleaned.replace(name, "[已脱敏]")
             redacted_name_count += 1
     if redacted_name_count:
-        warnings.append(f"已自动脱敏 {redacted_name_count} 处疑似学生姓名")
+        warnings.append(
+            f"已自动脱敏 {redacted_name_count} 处疑似学生姓名（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
+        )
 
     if _LONG_DIGIT_RE.search(cleaned):
         cleaned = _LONG_DIGIT_RE.sub("[编号已脱敏]", cleaned)
-        warnings.append("已自动脱敏长数字编号（疑似学号/联系方式）")
+        warnings.append(
+            "已自动脱敏长数字编号（疑似学号/联系方式；若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
+        )
 
     return cleaned, warnings
 
@@ -223,6 +266,30 @@ def _has_student_bare_score(text: str) -> bool:
     return False
 
 
+def _has_table_score_row(text: str) -> bool:
+    """识别表格粘贴场景（制表符/竖线分隔）中的脱敏身份 + 数值成绩行。"""
+    lines = text.splitlines()
+    has_subject_header = False
+    for line in lines:
+        if not _TABLE_DELIM_RE.search(line):
+            continue
+        cells = [c.strip() for c in _TABLE_DELIM_RE.split(line)]
+        if any(_TABLE_SUBJECT_HEADER_RE.match(c) for c in cells):
+            has_subject_header = True
+            break
+
+    for line in lines:
+        if not _TABLE_DELIM_RE.search(line):
+            continue
+        if "[已脱敏]" not in line and "[编号已脱敏]" not in line:
+            continue
+        cells = [c.strip() for c in _TABLE_DELIM_RE.split(line)]
+        score_cell_count = sum(1 for c in cells if _TABLE_CELL_SCORE_RE.match(c))
+        if score_cell_count >= 2 or (has_subject_header and score_cell_count >= 1):
+            return True
+    return False
+
+
 def detect_prohibited_student_records(
     text: Optional[str],
     *,
@@ -239,9 +306,21 @@ def detect_prohibited_student_records(
             hits.append({"category": category, "label": label})
             seen_cats.add(category)
 
+    if "score_record" not in seen_cats and _MULTI_SUBJECT_BARE_SCORE_RE.search(raw):
+        hits.append(
+            {"category": "score_record", "label": "疑似包含学生成绩、分数、排名或得分率"}
+        )
+        seen_cats.add("score_record")
+
     has_identity = has_redacted_identity or ("[已脱敏]" in raw) or ("[编号已脱敏]" in raw)
     if has_identity:
-        if "score_record" not in seen_cats and _has_student_bare_score(raw):
+        if "score_record" not in seen_cats and (
+            _has_student_bare_score(raw)
+            or _SUBJECT_BARE_SCORE_RE.search(raw)
+            or _IDENTITY_MULTI_NUM_ROW_RE.search(raw)
+            or _IDENTITY_ADJACENT_OMITTED_UNIT_SCORE_RE.search(raw)
+            or _has_table_score_row(raw)
+        ):
             hits.append(
                 {"category": "score_record", "label": "疑似包含学生成绩、分数、排名或得分率"}
             )

@@ -1703,3 +1703,147 @@ def test_review_302c00a_parenthesized_score_and_identity_with_full_score_stem(
     assert "合成生01" not in calls[0]
     assert "合成生02" not in calls[0]
     assert "本题满分6分" in calls[0]
+
+
+def test_review_62863ec_omitted_unit_multi_subject_and_table_scores(
+    client, db_session, monkeypatch
+):
+    """PR #50 复审 62863ec：
+    - P1：省略“分”字的多科/单科与表格粘贴成绩（逗号、空格、制表符、竖线表格）在正文和补充材料均阻断且 0 次模型调用；
+    - 脱敏提示明确提醒教师人工核对删改；
+    - 正例对照：「物理第82页」「数学第95页」「物理82页」「第2题（8分）」「物理必修2」与身份脱敏共存时不误拦。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    bad_texts = [
+        ("comma", "两车碰撞练习 合成生01：物理82，数学95"),
+        ("space", "两车碰撞练习 合成生01：物理 82 数学 95"),
+        ("tsv", "两车碰撞练习\n物理\t数学\n合成生01\t82\t95"),
+        ("pipe", "两车碰撞练习\n| 姓名 | 班级 | 物理 | 数学 |\n| 合成生01 | 高二1班 | 82 | 95 |"),
+        ("single", "两车碰撞练习 合成生01：物理82"),
+    ]
+    bad_hws = [
+        _add_hw(
+            db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+            content=text, assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+            expected_ids=pids, token=f"t-r62863-{key}",
+        )
+        for key, text in bad_texts
+    ]
+    hw_clean = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01：物理第82页，数学第95页，第2题（8分），物理必修2",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-r62863-clean",
+    )
+
+    calls = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        calls.append(user_prompt)
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "assignment_id": hw_clean.id,
+                        "matches": [
+                            {
+                                "kp_id": env["kp_momentum"],
+                                "kp_code": "PHY-MOM-01",
+                                "evidence_excerpt": "两车碰撞练习",
+                                "matched_questions": ["1"],
+                                "reason": "碰撞情境对应动量守恒定律",
+                            }
+                        ],
+                        "no_match_reason": None,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    # 1. P1 反例（正文）
+    for (key, _text), hw_bad in zip(bad_texts, bad_hws):
+        prev_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert prev_r.status_code == 200, prev_r.text
+        pb = prev_r.json()
+        assert pb["blocked"] is True, f"正文应阻断 ({key}): {_text}"
+        ser = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+        assert "合成生01" not in ser
+        assert "82" not in ser
+        assert "95" not in ser
+
+        sugg_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert sugg_r.status_code == 422, sugg_r.text
+        assert sugg_r.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 2. P1 反例（补充材料）
+    for key, text in bad_texts:
+        prev_mat = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={
+                "assignment_ids": [hw_clean.id],
+                "materials_by_assignment": {str(hw_clean.id): text},
+            },
+        )
+        assert prev_mat.status_code == 200, prev_mat.text
+        pb_m = prev_mat.json()
+        assert pb_m["blocked"] is True, f"材料应阻断 ({key}): {text}"
+        mat_payload = pb_m["outbound_payload"]["batches"][0]["material_text"]
+        assert mat_payload is None
+
+        sugg_mat = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={
+                "assignment_ids": [hw_clean.id],
+                "materials_by_assignment": {str(hw_clean.id): text},
+            },
+        )
+        assert sugg_mat.status_code == 422, sugg_mat.text
+        assert sugg_mat.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 3. 正常题干正例对照（身份脱敏 + 页码/题分/教材册别共存，不误拦）
+    clean_mat = "合成生02：物理82页，数学95页，本题满分6分，限时10分钟"
+    prev_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): clean_mat},
+        },
+    )
+    assert prev_ok.status_code == 200, prev_ok.text
+    po = prev_ok.json()
+    assert po["blocked"] is False
+    assert any("人工核对删改" in w for w in po["deid_warnings"])
+    ser_ok = json.dumps(po["outbound_payload"], ensure_ascii=False)
+    assert "合成生01" not in ser_ok
+    assert "合成生02" not in ser_ok
+    assert "物理第82页" in ser_ok
+    assert "第2题（8分）" in ser_ok
+
+    sugg_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): clean_mat},
+        },
+    )
+    assert sugg_ok.status_code == 200, sugg_ok.text
+    assert sugg_ok.json()["model_called"] is True
+    assert len(calls) == 1
+    assert "合成生01" not in calls[0]
+    assert "合成生02" not in calls[0]
+    assert "物理第82页" in calls[0]
+    assert "第2题（8分）" in calls[0]
