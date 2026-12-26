@@ -98,3 +98,9 @@ v2 依评审意见 Q04–Q08 修订；v1 其余条款继续有效。
   lost_columns 统计、undo 审计分类、备份恢复演练结果、**现场实测待办清单**（真实双库/NAS/端口/停写）。
 - P7 置 review 的条件：合成演练全绿 + 报告如实区分"已演练/待现场"；不宣称历史数据合并完成
   （规划红线：P7 前不能称为历史数据合并完成——真实切换完成前始终保持此表述）。
+
+## 7. F1（#27）补充：链头 `0033` 升级、WAL 备份恢复与回退限制
+
+- 迁移链当前单一 `head` 为 `0033`（`backend/app/db/schema.py` 的 `ALEMBIC_HEAD = "0033"`）。
+- `backend/tests/v1/test_f1_issue27_migration_recovery.py` 自动化验证 `0003 → 0033` 与 `0022 → 0033` 升级、旧数据行数与 `homework_type` 兼容性、重复 `upgrade head` 幂等、活跃 WAL 下 SQLite `Connection.backup` 一致性备份恢复，以及降级回 `0022` 后新功能表移除而核心旧表保留的回退限制。
+- 操作步骤与限制说明见 [教师操作指南与旧库升级恢复手册](../guides/teacher-workflow-and-upgrade.md)。
