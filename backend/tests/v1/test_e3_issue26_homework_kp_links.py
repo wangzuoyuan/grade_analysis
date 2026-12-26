@@ -1847,3 +1847,138 @@ def test_review_62863ec_omitted_unit_multi_subject_and_table_scores(
     assert "合成生02" not in calls[0]
     assert "物理第82页" in calls[0]
     assert "第2题（8分）" in calls[0]
+
+
+def test_review_b23fad4_two_column_score_tables_and_page_table_control(
+    client, db_session, monkeypatch
+):
+    """PR #50 复审 b23fad4：
+    - P1：从成绩表复制「姓名 + 成绩」两列、带学科的成绩列表、无表头/用途不明两列表以及显式姓名+成绩表头（即使不在花名册）
+      在正文和补充材料均阻断，预览不含原始记录，ai-suggest 返回 422 且 0 次模型调用；
+    - 正例对照：页码表（如「学科\\t页码\\t分值」「练习册\\t页码」）正常放行且保留表内容。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    bad_cases = [
+        ("tsv_score", "姓名\t成绩\n合成生01\t82\n合成生02\t95"),
+        ("csv_score", "姓名,得分\n合成生01,82\n合成生02,95"),
+        ("subj_score_tsv", "两车碰撞练习\n姓名\t物理成绩\n合成生01\t82\n合成生02\t95"),
+        ("subj_score_md", "| 序号 | 姓名 | 物理得分 |\n| --- | --- | --- |\n| 1 | 合成生01 | 82 |"),
+        ("no_header", "合成生01\t82\n合成生02\t95"),
+        ("unknown_header", "姓名\t本次数值\n合成生01\t82\n合成生02\t95"),
+        ("unlisted_names", "姓名\t成绩\n外班甲\t82\n外班乙\t95"),
+    ]
+    bad_hws = [
+        _add_hw(
+            db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+            content=text, assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+            expected_ids=pids, token=f"t-rb23fad4-{key}",
+        )
+        for key, text in bad_cases
+    ]
+    hw_page_table = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习\n学科\t页码\t分值\n物理\t82\t6\n数学\t95\t8",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-rb23fad4-page-table",
+    )
+
+    calls = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        calls.append(user_prompt)
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "assignment_id": hw_page_table.id,
+                        "matches": [
+                            {
+                                "kp_id": env["kp_momentum"],
+                                "kp_code": "PHY-MOM-01",
+                                "evidence_excerpt": "两车碰撞练习",
+                                "matched_questions": ["1"],
+                                "reason": "碰撞情境对应动量守恒定律",
+                            }
+                        ],
+                        "no_match_reason": None,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    # 1. 正文路径：7 类表格均在预览与推荐两端阻断，0 次模型调用
+    for (key, _text), hw_bad in zip(bad_cases, bad_hws):
+        prev_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert prev_r.status_code == 200, prev_r.text
+        pb = prev_r.json()
+        assert pb["blocked"] is True, f"正文应阻断 ({key}): {_text}"
+        ser = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+        for forbidden in ("82", "95", "合成生01", "合成生02", "外班甲"):
+            assert forbidden not in ser, f"正文预览泄露 ({key}): {forbidden}"
+
+        sugg_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert sugg_r.status_code == 422, sugg_r.text
+        assert sugg_r.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 2. 补充材料路径：7 类表格均阻断，预览 material_text 为 None，0 次模型调用
+    for key, text in bad_cases:
+        prev_mat = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={
+                "assignment_ids": [hw_page_table.id],
+                "materials_by_assignment": {str(hw_page_table.id): text},
+            },
+        )
+        assert prev_mat.status_code == 200, prev_mat.text
+        pb_m = prev_mat.json()
+        assert pb_m["blocked"] is True, f"材料应阻断 ({key}): {text}"
+        assert pb_m["outbound_payload"]["batches"][0]["material_text"] is None
+
+        sugg_mat = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={
+                "assignment_ids": [hw_page_table.id],
+                "materials_by_assignment": {str(hw_page_table.id): text},
+            },
+        )
+        assert sugg_mat.status_code == 422, sugg_mat.text
+        assert sugg_mat.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 3. 页码表正例对照：不误拦，保留表内容，仅调用 1 次模型
+    page_mat = "练习册\t页码\n物理必修2\t82"
+    prev_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={
+            "assignment_ids": [hw_page_table.id],
+            "materials_by_assignment": {str(hw_page_table.id): page_mat},
+        },
+    )
+    assert prev_ok.status_code == 200, prev_ok.text
+    assert prev_ok.json()["blocked"] is False
+
+    sugg_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={
+            "assignment_ids": [hw_page_table.id],
+            "materials_by_assignment": {str(hw_page_table.id): page_mat},
+        },
+    )
+    assert sugg_ok.status_code == 200, sugg_ok.text
+    assert sugg_ok.json()["model_called"] is True
+    assert len(calls) == 1
+    assert "页码" in calls[0]
+    assert "物理\\t82\\t6" in calls[0] or "物理\t82\t6" in calls[0]

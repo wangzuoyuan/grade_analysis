@@ -130,9 +130,28 @@ _IDENTITY_ADJACENT_OMITTED_UNIT_SCORE_RE = re.compile(
     r"(?:\[已脱敏\]|\[编号已脱敏\])\s*(?:[:：\-—=]\s*|[（(]\s*)"
     + _BARE_SCORE_NUM_PATTERN
 )
-_TABLE_DELIM_RE = re.compile(r"[\t|｜]")
-_TABLE_CELL_SCORE_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,2})?\s*$")
-_TABLE_SUBJECT_HEADER_RE = re.compile(r"^\s*" + _SUBJECT_NAMES_PATTERN + r"\s*$")
+_TABLE_SCORE_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    + _SUBJECT_NAMES_PATTERN
+    + r"(?:\s*(?:成绩|分数|得分|实得|实得分|原始分|原分|等级分|赋分|卷面分|总分|均分|考分|排名|名次|小测|测验|期中|期末|月考|[（(]?\s*分\s*[)）]?))?"
+    + r"|成绩|考试成绩|期中成绩|期末成绩|月考成绩|测验成绩|单科成绩|学科成绩"
+    + r"|分数|得分|总分|实得|实得分|原始分|原分|等级分|赋分|卷面分|均分|平均分|考分|扣分|失分|得分率|百分位"
+    + r"|排名|名次|班排|年排|班级排名|年级排名|学籍排名|校排"
+    + r"|期中|期末|月考|小测|测验"
+    + r")\s*$"
+)
+_TABLE_IDENTITY_HEADER_RE = re.compile(
+    r"^\s*(?:姓名|学生|学生姓名|名字|同学|学号|考号|准考证号|考生|人员)\s*$"
+)
+_TABLE_SAFE_NON_SCORE_HEADER_RE = re.compile(
+    r"^\s*(?:页码|页数|起止页|页次|题号|题目|题数|题量|小题|小问|章节|课次|课时|单元"
+    r"|序号|编号|组号|座号|座位号|学号|考号|班级|班别|年级|日期|时间|时长|满分|分值|配分|题分)\s*$"
+)
+_TABLE_CELL_SCORE_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,2})?\s*分?\s*$")
+_TABLE_MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_TABLE_MULTI_SPACE_RE = re.compile(r" {2,}")
+_TABLE_PIPE_SPLIT_RE = re.compile(r"[|｜]")
+_TABLE_COMMA_SPLIT_RE = re.compile(r"[,，]")
 
 # 仅含书名/练习册/页码/题号占位、不含实质学科知识点或题干内容的正则判定
 _PAGE_REF_PATTERN = re.compile(
@@ -266,28 +285,126 @@ def _has_student_bare_score(text: str) -> bool:
     return False
 
 
-def _has_table_score_row(text: str) -> bool:
-    """识别表格粘贴场景（制表符/竖线分隔）中的脱敏身份 + 数值成绩行。"""
-    lines = text.splitlines()
-    has_subject_header = False
-    for line in lines:
-        if not _TABLE_DELIM_RE.search(line):
-            continue
-        cells = [c.strip() for c in _TABLE_DELIM_RE.split(line)]
-        if any(_TABLE_SUBJECT_HEADER_RE.match(c) for c in cells):
-            has_subject_header = True
-            break
+def _extract_table_candidates(text: str) -> list[list[list[str]]]:
+    """从自由文本中按常见表格分隔符（制表符、竖线、逗号、连续空格）提取多列表格行。"""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    tables: list[list[list[str]]] = []
 
-    for line in lines:
-        if not _TABLE_DELIM_RE.search(line):
+    # 1. 制表符 \t
+    tsv_rows = [
+        [c.strip() for c in ln.split("\t")]
+        for ln in lines
+        if "\t" in ln
+    ]
+    tsv_rows = [r for r in tsv_rows if len(r) >= 2]
+    if tsv_rows:
+        tables.append(tsv_rows)
+
+    # 2. 竖线 | / ｜（剥离首尾空单元格并跳过 Markdown 分隔行）
+    pipe_rows: list[list[str]] = []
+    for ln in lines:
+        if not _TABLE_PIPE_SPLIT_RE.search(ln):
             continue
-        if "[已脱敏]" not in line and "[编号已脱敏]" not in line:
+        cells = [c.strip() for c in _TABLE_PIPE_SPLIT_RE.split(ln)]
+        if cells and cells[0] == "":
+            cells = cells[1:]
+        if cells and cells[-1] == "":
+            cells = cells[:-1]
+        if len(cells) < 2:
             continue
-        cells = [c.strip() for c in _TABLE_DELIM_RE.split(line)]
-        score_cell_count = sum(1 for c in cells if _TABLE_CELL_SCORE_RE.match(c))
-        if score_cell_count >= 2 or (has_subject_header and score_cell_count >= 1):
-            return True
-    return False
+        if all(_TABLE_MD_SEP_CELL_RE.match(c) for c in cells if c):
+            continue
+        pipe_rows.append(cells)
+    if pipe_rows:
+        tables.append(pipe_rows)
+
+    # 3. 逗号 , / ，（仅当至少 2 行含逗号且每行 >= 2 列，避免误伤单行中文句子）
+    comma_rows = [
+        [c.strip() for c in _TABLE_COMMA_SPLIT_RE.split(ln)]
+        for ln in lines
+        if _TABLE_COMMA_SPLIT_RE.search(ln)
+    ]
+    comma_rows = [r for r in comma_rows if len(r) >= 2]
+    if len(comma_rows) >= 2:
+        tables.append(comma_rows)
+
+    # 4. 连续空格 {2,}（至少 2 行 >= 2 列，或单行含脱敏身份且 >= 2 列）
+    space_rows = [
+        [c.strip() for c in _TABLE_MULTI_SPACE_RE.split(ln.strip()) if c.strip()]
+        for ln in lines
+        if _TABLE_MULTI_SPACE_RE.search(ln.strip())
+    ]
+    space_rows = [r for r in space_rows if len(r) >= 2]
+    if len(space_rows) >= 2 or (
+        len(space_rows) == 1
+        and any(("[已脱敏]" in c or "[编号已脱敏]" in c) for c in space_rows[0])
+    ):
+        tables.append(space_rows)
+
+    return tables
+
+
+def _analyze_tables(text: str) -> tuple[bool, bool]:
+    """按列识别表格表头与数据语义，返回 (has_prohibited_score_table, has_safe_non_score_table)。"""
+    has_prohibited = False
+    has_safe = False
+
+    for rows in _extract_table_candidates(text):
+        first = rows[0]
+        first_has_identity_token = any(("[已脱敏]" in c or "[编号已脱敏]" in c) for c in first)
+        first_has_score_val = any(_TABLE_CELL_SCORE_RE.match(c) for c in first)
+        if not first_has_identity_token and not first_has_score_val:
+            header = first
+            data_rows = rows[1:]
+        else:
+            header = []
+            data_rows = rows
+
+        has_identity_header = any(_TABLE_IDENTITY_HEADER_RE.match(c) for c in header)
+        score_header_cols = {
+            i for i, c in enumerate(header) if _TABLE_SCORE_HEADER_RE.match(c)
+        }
+        safe_header_cols = {
+            i for i, c in enumerate(header) if _TABLE_SAFE_NON_SCORE_HEADER_RE.match(c)
+        }
+        identity_rows = [
+            r for r in data_rows if any(("[已脱敏]" in c or "[编号已脱敏]" in c) for c in r)
+        ]
+
+        # 阻断条件 1：显式身份列 + 显式成绩/学科列 + 数值数据（即使姓名不在花名册内）
+        if has_identity_header and score_header_cols:
+            for r in data_rows:
+                if any(
+                    ci in score_header_cols and _TABLE_CELL_SCORE_RE.match(c)
+                    for ci, c in enumerate(r)
+                ):
+                    has_prohibited = True
+                    break
+            if has_prohibited:
+                return True, False
+
+        # 阻断条件 2：含脱敏身份的数据行 + 非安全数值列（单科表/学科成绩表/无表头/用途不明两列表）
+        for r in identity_rows:
+            for ci, c in enumerate(r):
+                if "[已脱敏]" in c or "[编号已脱敏]" in c:
+                    continue
+                if _TABLE_CELL_SCORE_RE.match(c) and (
+                    ci in score_header_cols or ci not in safe_header_cols
+                ):
+                    return True, False
+
+        # 安全非成绩表：有表头、无成绩/学科列，且所有含数值单元格的列均在安全白名单列内
+        if header and not score_header_cols and data_rows:
+            numeric_cols = {
+                ci
+                for r in data_rows
+                for ci, c in enumerate(r)
+                if _TABLE_CELL_SCORE_RE.match(c)
+            }
+            if numeric_cols and numeric_cols.issubset(safe_header_cols):
+                has_safe = True
+
+    return has_prohibited, has_safe
 
 
 def detect_prohibited_student_records(
@@ -306,7 +423,18 @@ def detect_prohibited_student_records(
             hits.append({"category": category, "label": label})
             seen_cats.add(category)
 
-    if "score_record" not in seen_cats and _MULTI_SUBJECT_BARE_SCORE_RE.search(raw):
+    has_table_score, is_safe_table = _analyze_tables(raw)
+    if "score_record" not in seen_cats and has_table_score:
+        hits.append(
+            {"category": "score_record", "label": "疑似包含学生成绩、分数、排名或得分率"}
+        )
+        seen_cats.add("score_record")
+
+    if (
+        "score_record" not in seen_cats
+        and not is_safe_table
+        and _MULTI_SUBJECT_BARE_SCORE_RE.search(raw)
+    ):
         hits.append(
             {"category": "score_record", "label": "疑似包含学生成绩、分数、排名或得分率"}
         )
@@ -319,7 +447,6 @@ def detect_prohibited_student_records(
             or _SUBJECT_BARE_SCORE_RE.search(raw)
             or _IDENTITY_MULTI_NUM_ROW_RE.search(raw)
             or _IDENTITY_ADJACENT_OMITTED_UNIT_SCORE_RE.search(raw)
-            or _has_table_score_row(raw)
         ):
             hits.append(
                 {"category": "score_record", "label": "疑似包含学生成绩、分数、排名或得分率"}
