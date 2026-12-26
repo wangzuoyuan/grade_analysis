@@ -669,26 +669,28 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
     assert set(rows_h.keys()) == {s.jia_h_id, s.yi_h_id, s.bing_h_id}
     assert s.outsider_h_id not in rows_h  # H9 不泄露
 
-    # 月考2（通过 event:<id> 精确区分同名异日）：林乙真实 0.0 分保留，不得变成 null/缺考
+    # 月考2（通过 event:<id> 精确区分同名异日，严禁回退到其他考试）：林乙真实 0.0 分保留，不得变成 null/缺考
     r_stu_t2 = client.get(
         f"/api/v1/teaching/analysis/exams/event:{s.ev2_id}/students",
         params={"academic_year_id": s.ay_curr_id, "teaching_class_id": s.t6_id},
     )
-    if r_stu_t2.status_code == 404:
-        r_stu_t2 = client.get(
-            "/api/v1/teaching/analysis/exams/期中/students",
-            params={"academic_year_id": s.ay_curr_id, "teaching_class_id": s.t6_id},
-        )
     assert r_stu_t2.status_code == 200, r_stu_t2.text
     rows_t2 = {row["person_id"]: row for row in r_stu_t2.json()["students"]}
     assert set(rows_t2.keys()) == {s.jia_t_id, s.yi_t_id, s.bing_t_id}
     assert s.collide_t8_id not in rows_t2  # T8 同名碰撞不泄露
-    if "event:" in r_stu_t2.request.url.path:
-        assert rows_t2[s.yi_t_id]["score"] == 0.0
-        assert rows_t2[s.yi_t_id].get("is_absent") in (False, None)
-    else:
-        assert rows_t2[s.yi_t_id]["score"] == 82.0
-        assert rows_t2[s.bing_t_id]["score"] is None
+    assert rows_t2[s.yi_t_id]["score"] == 0.0
+    assert rows_t2[s.yi_t_id].get("is_absent") in (False, None)
+
+    # 期中（event:<ev3_id>）：林丙缺考保持 None（不得被残留值污染为有效分数）
+    r_stu_t3 = client.get(
+        f"/api/v1/teaching/analysis/exams/event:{s.ev3_id}/students",
+        params={"academic_year_id": s.ay_curr_id, "teaching_class_id": s.t6_id},
+    )
+    assert r_stu_t3.status_code == 200, r_stu_t3.text
+    rows_t3 = {row["person_id"]: row for row in r_stu_t3.json()["students"]}
+    assert set(rows_t3.keys()) == {s.jia_t_id, s.yi_t_id, s.bing_t_id}
+    assert rows_t3[s.yi_t_id]["score"] == 82.0
+    assert rows_t3[s.bing_t_id]["score"] is None
 
     # 2) 空班与越界访问：返回诚实空态或 4xx，不回退全年级
     r_empty = client.get(
@@ -744,14 +746,23 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
             db, snap_t, "get_student_notes", {"person_id": s.jia_t_id}, teacher_id=1
         )
         assert "班主任私密谈话内容" not in json.dumps(res_t_notes, ensure_ascii=False)
+        # get_exam_students 是班主任专属工具，教学域必须显式拒绝
         res_t_stu = execute_session_tool(
             db, snap_t, "get_exam_students", {"exam_name": ev2_key}, teacher_id=1
         )
-        if "students" in res_t_stu:
-            ids_t = {r.get("person_id") for r in res_t_stu["students"]}
-            assert s.collide_t8_id not in ids_t
+        assert res_t_stu.get("error") == "tool_not_in_scope", res_t_stu
+        # 改用教学域可用的 get_scores_table 查询同一场考试（月考2），核对 T6 完整集合、真实 0 分与排除 T8
+        res_t_scores = execute_session_tool(
+            db, snap_t, "get_scores_table", {"exam_name": f"event:{s.ev2_id}"}, teacher_id=1
+        )
+        assert "error" not in res_t_scores, res_t_scores
+        t_score_rows = res_t_scores.get("rows") or []
+        t_score_by_id = {r["person_id"]: r for r in t_score_rows}
+        assert set(t_score_by_id.keys()) == {s.jia_t_id, s.yi_t_id, s.bing_t_id}, res_t_scores
+        assert s.collide_t8_id not in t_score_by_id
+        assert t_score_by_id[s.yi_t_id]["score"] == 0.0
 
-    # 5) 只读 MCP（单域教学 + 双域排除笔记）：严守隔离与零写入
+    # 5) 只读 MCP（区分「数据域授权」与「按教学班筛选」）：严守单域与零写入
     from app.db.models import engine
 
     policy_t = DataAccessPolicy(
@@ -759,12 +770,26 @@ def test_five_surface_consistency_and_isolation(client, isolated_module_schema):
         allowed_domains=("teaching",),
         exclude_notes=True,
     )
+    # 5a) 域级查询（不限 class_id）：仅含 teaching 域物理记录，但包含 T8 碰撞学生（MCP 默认按域授权，不继承网页班级范围）
     mcp_t_scores = get_scores_dataset(policy_t, subjects=["物理"], limit=100)
     assert "error" not in mcp_t_scores, mcp_t_scores
     score_rows = mcp_t_scores.get("rows") or mcp_t_scores.get("scores") or []
     assert score_rows
     assert all(r["data_domain"] == "teaching" for r in score_rows)
     assert all(r.get("subject") == "物理" for r in score_rows)
+    assert s.collide_t8_id in {r["person_id"] for r in score_rows}
+    assert s.outsider_h_id not in {r["person_id"] for r in score_rows}
+
+    # 5b) 显式限定教学班 class_id=T6：只返回 T6 集合并排除 T8
+    mcp_t6_scores = get_scores_dataset(
+        policy_t, subjects=["物理"], class_id=s.t6_id, limit=100
+    )
+    assert "error" not in mcp_t6_scores, mcp_t6_scores
+    t6_rows = mcp_t6_scores.get("rows") or mcp_t6_scores.get("scores") or []
+    t6_pids = {r["person_id"] for r in t6_rows}
+    assert t6_pids == {s.jia_t_id, s.yi_t_id, s.bing_t_id}, t6_rows
+    assert s.collide_t8_id not in t6_pids
+
     sql_res = execute_readonly_sql(policy_t, "SELECT * FROM score_fact")
     assert "error" in sql_res, sql_res
     notes_res = get_notes_and_interventions_dataset(policy_t)

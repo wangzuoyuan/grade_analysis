@@ -59,21 +59,63 @@
 
 ## 三、旧库升级、重复升级、一致性备份恢复与回退限制
 
-### 1. 升级前准备（必做）
-1. **停止写入**：暂停 Web 入口与后台写入任务，不要在并发写入期间直接拷贝 `db.sqlite`。
-2. **使用 SQLite 一致性备份**：在独立目录生成备份（覆盖 WAL 中已提交事务）：
-   ```bash
-   python scripts/migration/rehearse_backup_restore.py --help
-   ```
-   或直接调用 Python `sqlite3.Connection.backup`：
+### 1. 升级前准备（必做：正式库一致性备份）
+1. **停止写入**：暂停 Web 入口、反向代理写入与后台任务，关闭所有后端数据库连接；不要在并发写入期间直接拷贝 `db.sqlite`。
+2. **以只读方式对源库执行一致性备份并核验快照与配套资产**（将下方路径替换为你的实际目录；**绝不修改源目录**）：
    ```python
+   import hashlib
+   import shutil
    import sqlite3
-   src = sqlite3.connect("/path/to/data/db.sqlite")
-   dst = sqlite3.connect("/path/to/backups/pre-upgrade.sqlite")
-   src.backup(dst)
-   dst.close(); src.close()
+   from datetime import datetime
+   from pathlib import Path
+
+   src_dir = Path("/path/to/data")
+   src_db = src_dir / "db.sqlite"
+   if not src_db.is_file():
+       raise FileNotFoundError(f"未找到源数据库: {src_db}")
+
+   stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+   backup_dir = Path(f"/path/to/backups/pre-upgrade-{stamp}")
+   backup_dir.mkdir(parents=True, exist_ok=False)
+   dst_db = backup_dir / "db.sqlite"
+
+   # 以只读 URI 打开已存在的源库（不写源库），通过 SQLite backup API 复制包含 WAL 已提交页的一致性快照
+   src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=30)
+   try:
+       dst = sqlite3.connect(str(dst_db))
+       try:
+           src.backup(dst)
+       finally:
+           dst.close()
+   finally:
+       src.close()
+
+   # 核验快照完整性与外键约束
+   check = sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True)
+   try:
+       assert check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+       assert check.execute("PRAGMA foreign_key_check").fetchall() == []
+       version = check.execute("SELECT version_num FROM alembic_version").fetchall()
+   finally:
+       check.close()
+
+   # 同步备份配套目录资产（上传原件、导出文件等，存在即复制）
+   manifest = {"version": version, "files": {}}
+   for name in ("raw", "homework_exports"):
+       asset_src = src_dir / name
+       if asset_src.is_dir():
+           shutil.copytree(asset_src, backup_dir / name)
+
+   for f in sorted(p for p in backup_dir.rglob("*") if p.is_file()):
+       rel = str(f.relative_to(backup_dir))
+       manifest["files"][rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+
+   print(f"BACKUP_OK dir={backup_dir} version={version} files={len(manifest['files'])}")
    ```
-3. **保存当前版本标识**：记录升级前 `SELECT version_num FROM alembic_version;` 及各核心表行数。
+   > 若源库处于活跃 WAL 模式且 `mode=ro` 打开提示缺少 `-shm` 读写权限，须先在**停写确认无进程连接**后将整个源目录（含 `db.sqlite`、`db.sqlite-wal`、`db.sqlite-shm`）完整复制到临时工作目录再执行上述只读快照脚本；不要直接忽略 `-wal` 只拷主文件。
+3. **保存当前版本标识与核心表行数**：记录升级前 `SELECT version_num FROM alembic_version;` 及各核心表行数，留作升级后对账。
+
+> **合成数据演练（仅限隔离测试库，严禁对正式库运行）**：仓库内的 `scripts/migration/rehearse_backup_restore.py` 用于 P7/D01 合成演练，其流程（脚本第 430、461 行）会**主动插入和删除成绩记录**以模拟上线后增量，只能指向独立 `.test-data/` 合成副本，**严禁对正式数据库运行**。
 
 ### 2. 执行升级与幂等核验
 应用启动时 `ensure_app_schema()` 会自动先读 `alembic_version`，再按迁移链升级至 `head`（`0033`）：
@@ -92,11 +134,13 @@
   - `PRAGMA foreign_key_check;` → 空结果集
   - 核心表行数（`academic_year`、`score_fact`、`homework_assignment`、`homework_submission`、`ws_student_note` 等）与升级前 100% 一致；旧版 `homework_type` 批次原样保留，`content` 为 `NULL`。
 
-### 3. 恢复步骤
-1. 停写并关闭后端进程。
-2. 移除旧库侧的伴生文件（`db.sqlite-wal`、`db.sqlite-shm`、`db.sqlite-journal`），**切勿**将旧 WAL 与新恢复的 `db.sqlite` 混用。
-3. 从一致性备份恢复 `db.sqlite`（及配套上传/导出目录资产），核验 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`。
-4. 启动应用并抽样查询成绩、作业与档案。
+### 3. 恢复步骤（先验备、后切换、全程保留原库与 WAL）
+1. **停写并关闭后端进程**，确认没有任何进程持有 `db.sqlite`。
+2. **在全新暂存目录还原并完整核验备份**（此时**不要触碰或删除**现有生产目录及其 `-wal`/`-shm`）：
+   - 将一致性备份中的 `db.sqlite` 及配套目录资产（如 `raw/`、`homework_exports/`）复制到全新的 `/path/to/data-restored-staging`；确保该暂存目录中不存在任何旧的 `-wal`/`-shm`/`-journal` 伴生文件。
+   - 在暂存目录核对 SHA-256 摘要、`PRAGMA integrity_check` → `ok`、`PRAGMA foreign_key_check` → 空结果集、`alembic_version` 及各核心表行数。
+3. **保留原库并原子切换**：将当前原数据目录（连同 `db.sqlite` 与 `-wal`/`-shm`/`-journal` 完整保留）重命名为带时间戳的归档目录（如 `/path/to/data-pre-restore-YYYYMMDD-HHMMSS`），再将已核验通过的暂存目录切换为正式目录。**切勿在确认备份可用与切换验收通过前删除原库或唯一可恢复的 WAL 文件。**
+4. **启动应用并抽样验收**：核对成绩、作业与档案读取正常；确认无误后继续留存归档目录直至观察期结束。
 
 ### 4. 回退限制（请务必知悉）
 - **升级后无新增业务数据时**：可执行 `alembic downgrade <目标版本>`（例如 `0022`）并确认外键检查为空、核心表数据完整。

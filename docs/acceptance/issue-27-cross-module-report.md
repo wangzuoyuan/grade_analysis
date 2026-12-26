@@ -20,7 +20,7 @@
 | 前端生产构建 | `npm run build`（于 `frontend/`） | **31/31 static pages succeeded** |
 | 部署器验证（Python） | `.venv/bin/python -m unittest discover -s deploy/tests -p 'test_*.py' -v` | **28/28 OK** |
 | 部署器验证（Node） | `node --test deploy/tests/backend-gate.test.cjs` | **2/2 passed** |
-| 浏览器端到端验收（Playwright） | `scripts/seed_f1_acceptance_demo.py` + `scripts/verify_f1_acceptance.cjs` | **10/10 checks passed, 0 console/API errors**（1 条已知非阻塞 `/favicon.ico` 404） |
+| 浏览器端到端验收（Playwright） | `scripts/seed_f1_acceptance_demo.py` + `scripts/verify_f1_acceptance.cjs` | **11/11 checks passed, 0 console/API errors**（强制断言后端 `ok: true`、零 AI 连接、每页真实业务文本、键盘切换、投屏脱敏、打印非空及 `390px` 零溢出；1 条已知非阻塞 `/favicon.ico` 404） |
 
 ### 9 项后端 `SKIPPED` 原因记录
 均为历史单库基线测试，在空/隔离合成库下按设计跳过，不构成缺陷：
@@ -44,7 +44,10 @@
 - **缺考、零分与残留值屏蔽**：真实 `0.0` 分保留；缺考行故意写入残留 `grade_percentile=0.01`，在统计、学生明细（界面明确显示「已屏蔽残留指标 2 条 / 1 条」）中均正确屏蔽。
 - **改分重算**：修改 `ScoreFact` 后，API 即时返回最新分值。
 - **旧版作业兼容**：旧版 `homework_type`-only 批次与 C1 `content` 批次在 API、MCP 与前端列表中共存展示，互不丢失。
-- **五面核对**：v1 REST API、CSV 导出、学生/诊断报告、应用内只读对话工具、只读 MCP（`allowed_domains=("teaching",)`, `exclude_notes=True`）均符合权限与口径约束（教学侧不出现班主任私密谈话、总分或语文；单域 MCP 拒绝自由 SQL 与档案工具）。
+- **五面核对（严格区分 MCP 数据域授权与应用班级权限）**：
+  - **v1 REST API、CSV 导出与学生/诊断报告**：教学侧不出现班主任私密谈话、总分或语文；`event:<ev2_id>`（无回退）严格返回 `T6` 集合与 `林乙` 真实 `0.0` 分，`event:<ev3_id>` 保持 `林丙` 缺考 `None`。
+  - **应用内只读对话工具**：教学域调用班主任专属 `get_exam_students` 被显式拒绝（`error="tool_not_in_scope"`）；改用教学域可用的 `get_scores_table` 查询 `event:<ev2_id>` 返回 `T6` 完整学生集合与真实 `0.0` 分，并排除 `T8` 碰撞学生。
+  - **只读 MCP（`allowed_domains=("teaching",)`, `exclude_notes=True`）**：域级未传 `class_id` 的查询仅含 `teaching` 域物理记录（屏蔽 `homeroom` 域及 `语文`/`数学`），**但仍包含同域其他教学班（如 `T8` 碰撞学生）——单域 MCP 为数据域级授权，不替代网页端 `T6` 班级权限隔离**；显式传入 `class_id=T6` 后，仅返回 `T6` 学生并排除 `T8`。单域 MCP 同步拒绝自由 SQL 与档案工具。
 
 ### 2. 教师路径 1（`test_teacher_journey_1_comparison_attention_review_feedback`）
 - 无目标线时正常展示自然变化；启用可选目标线（如 `percent_rank = 40.0`）后跨线分析激活。
@@ -85,16 +88,17 @@
 |---|---|---|
 | 桌面 `1440×900` | 全主流程页面截图与接口检查 | 通过（0 JS/API 错误） |
 | 窄屏 `390×844` | `documentElement.scrollWidth <= window.innerWidth` | **通过**（`innerWidth: 390, scrollWidth: 390`） |
-| 触控 / 可用性 | 移动端菜单按钮、分页签与表内滚动 | 通过 |
-| 键盘导航 | `/homeroom/research` tablist `focus → ArrowRight → Home` | 通过 |
-| 投屏隐私 | `/homeroom/profile` 提供「投屏」与「报告与打印」入口 | 通过（见截图 `03`） |
-| 打印预览 `@media print` | `/homeroom/students/1/report` 模拟打印媒体 | **通过**（侧栏/顶栏/按钮隐藏，家长预览正文清晰；见截图 `03b`） |
+| 触控（真机手指手势） | 无头 Chromium 未覆盖真实触控手势 | **待真机人工验证**（本单仅验证 `390×844` 窄屏排版与零溢出） |
+| 键盘导航 | `/homeroom/research` tablist `focus → ArrowRight → Home` | **通过**（断言 `aria-selected="true"` 且切入「已建档跟进复查」真实展示 `演示甲` 跟进记录） |
+| 投屏隐私 | `/homeroom/profile` 点击「投屏」→ 验证 `学生档案 · 投屏` 与 `投屏成绩表` 可见且不含私密谈话 → 点击「退出投屏」 | **通过**（见截图 `03c`） |
+| 打印预览 `@media print` | `/homeroom/students/1/report` 模拟打印媒体 | **通过**（断言正文非空且含标题/学生姓名、不含私密谈话、侧栏/顶栏隐藏；见截图 `03b`） |
 
 ### 脱敏截图清单（`docs/pr-assets/issue-27/`）
 - `01-homeroom-scores-matrix-goal.png`：班主任成绩分析（缺考显示「—」、显示「已屏蔽残留指标 2 条」）
-- `02-homeroom-attention-review-feedback.png`：关注回看 4 页签（问题学生回看 / 已建档跟进复查 / 预警有效性 / 作业相关分析）
+- `02-homeroom-attention-review-feedback.png`：关注回看 4 页签（问题学生回看 / 已建档跟进复查 / 预警有效性 / 作业相关分析）及真实操作结果
 - `03-student-profile-desktop.png`：学生档案（最近三场口径明确、`报告与打印`/`投屏` 入口、1 条到期跟进）
 - `03b-student-report-print-preview.png`：家长预览打印模式（`@media print`）
+- `03c-student-profile-projection.png`：投屏隐私模式（已隐藏班主任私密谈话）
 - `04-teaching-item-analysis-no-ai.png`：教学成绩分析（无 AI、显示「已屏蔽残留指标 1 条」、小题分析与知识点追踪入口）
 - `04b-teaching-kp-tracking.png`：跨考试知识点矩阵（区分实考得分、尚未标注与本场未考查）
 - `05-teaching-paper-parse-dual-channel.png`：双通道试卷解析页（外部 AI 免密钥 vs 系统内解析）
