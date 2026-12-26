@@ -175,10 +175,10 @@ _TABLE_SAFE_NON_SCORE_HEADER_RE = re.compile(
     r"|序号|编号|组号|班级|班别|年级|日期|时间|时长|满分|分值|配分|题分)\s*$"
 )
 _INLINE_NAME_LABEL_RE = re.compile(
-    r"((?:学生姓名|姓名) *[:：] *)([^\s,，、;；。!！?？)）\]】\t|｜]{2,8})"
+    r"((?:学生姓名|姓名) *[:：] *)(?!\[(?:已脱敏|编号已脱敏)\])([^\s,，、;；。!！?？)）\[\]【】\t|｜]{2,16})"
 )
 _INLINE_ID_LABEL_RE = re.compile(
-    r"((?:学号|考号|准考证号) *[:：] *)([A-Za-z0-9_-]{2,})"
+    r"((?:学号|考号|准考证号) *[:：] *)(?!\[(?:已脱敏|编号已脱敏)\])([A-Za-z0-9_-]{2,})"
 )
 _TABLE_CELL_SCORE_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,2})?\s*分?\s*$")
 _TABLE_CELL_PAREN_NUM_RE = re.compile(r"^\s*[（(]?\s*\d{1,3}(?:\.\d{1,2})?\s*[)）]?\s*$")
@@ -204,21 +204,59 @@ _TABLE_COMMA_SPLIT_RE = re.compile(r"[,，]")
 _REDACTED_PLACEHOLDERS = {"[已脱敏]", "[编号已脱敏]"}
 
 
+_PAGE_OR_Q_CODE_RE = re.compile(r"^[pPqQ]\d{1,4}$")
+_ALNUM_ID_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_-]{3,24}$")
+
+
 def _normalize_table_header(cell: str) -> str:
     return cell.strip().rstrip(":：").strip()
 
 
+def _is_table_header_keyword(val: str) -> bool:
+    norm = _normalize_table_header(val)
+    return bool(
+        _TABLE_IDENTITY_HEADER_RE.match(norm)
+        or _TABLE_SAFE_NON_SCORE_HEADER_RE.match(norm)
+        or _TABLE_SCORE_HEADER_RE.match(norm)
+        or _TABLE_EXPLICIT_SCORE_HEADER_RE.match(norm)
+        or _TABLE_EVAL_SUB_HEADER_RE.match(norm)
+    )
+
+
 def _is_propagatable_unlisted_name(val: str) -> bool:
     v = val.strip()
-    if not (2 <= len(v) <= 6):
+    if not (2 <= len(v) <= 16):
         return False
     if v in _REDACTED_PLACEHOLDERS or v in _NON_PROPAGATE_WORDS:
+        return False
+    if "[" in v or "]" in v or "已脱敏" in v:
         return False
     if v.isdigit():
         return False
     if _SUBJECT_NAME_EXACT_RE.match(v):
         return False
+    if _is_table_header_keyword(v):
+        return False
     return True
+
+
+def _is_propagatable_unlisted_id(val: str) -> bool:
+    v = val.strip()
+    if not v or v in _REDACTED_PLACEHOLDERS:
+        return False
+    if "[" in v or "]" in v or "已脱敏" in v:
+        return False
+    if _PAGE_OR_Q_CODE_RE.match(v):
+        return False
+    if v.isdigit() and len(v) >= 4:
+        return True
+    if _ALNUM_ID_RE.match(v):
+        return True
+    return False
+
+
+def _compile_id_pattern(ident: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(ident) + r"(?![A-Za-z0-9])")
 
 
 def _has_unexplained_bare_number_in_cell(cell: str) -> bool:
@@ -495,10 +533,97 @@ def _format_table_row(
     return "  ".join(cells)
 
 
-def _redact_inline_identity_labels(text: str) -> tuple[str, int, set[str]]:
+def _discover_explicit_identities(text: Optional[str]) -> tuple[set[str], set[str]]:
+    """从单段自由文本中提取全部显式声明的学生姓名与短编号（用于整次请求跨字段/跨批次汇总脱敏）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return set(), set()
+    names: set[str] = set()
+    ids: set[str] = set()
+
+    for m in _INLINE_NAME_LABEL_RE.finditer(raw):
+        val = m.group(2).strip()
+        if _is_propagatable_unlisted_name(val):
+            names.add(val)
+    for m in _INLINE_ID_LABEL_RE.finditer(raw):
+        val = m.group(2).strip()
+        if _is_propagatable_unlisted_id(val):
+            ids.add(val)
+
+    lines = raw.splitlines()
+    for block in _extract_table_blocks(raw):
+        header, data_rows = _split_header_and_data(block.rows)
+        if not header:
+            continue
+        norm_header = [_normalize_table_header(c) for c in header]
+        name_cols = {
+            i for i, c in enumerate(norm_header) if _TABLE_NAME_COL_HEADER_RE.match(c)
+        }
+        id_cols = {
+            i for i, c in enumerate(norm_header) if _TABLE_ID_COL_HEADER_RE.match(c)
+        }
+        if not name_cols and not id_cols:
+            continue
+
+        if data_rows:
+            # 正常纵向表（即使部分数据行列数错位，也提取仍存在的身份列单元格供全请求统一脱敏）
+            for r in data_rows:
+                for ci in name_cols:
+                    if ci < len(r):
+                        val = r[ci].strip()
+                        if _is_propagatable_unlisted_name(val):
+                            names.add(val)
+                for ci in id_cols:
+                    if ci < len(r):
+                        val = r[ci].strip()
+                        if _is_propagatable_unlisted_id(val):
+                            ids.add(val)
+            # 纵向转置键值对表（如「姓名\t外班甲\n成绩\t82」「页码\t42\n姓名\t外班甲」）
+            if len(norm_header) == 2 and all(len(r) == 2 for r in data_rows):
+                if 0 in name_cols and _is_propagatable_unlisted_name(header[1]):
+                    names.add(header[1].strip())
+                if 0 in id_cols and _is_propagatable_unlisted_id(header[1]):
+                    ids.add(header[1].strip())
+                for r in data_rows:
+                    key = _normalize_table_header(r[0])
+                    if _TABLE_NAME_COL_HEADER_RE.match(key) and _is_propagatable_unlisted_name(r[1]):
+                        names.add(r[1].strip())
+                    if _TABLE_ID_COL_HEADER_RE.match(key) and _is_propagatable_unlisted_id(r[1]):
+                        ids.add(r[1].strip())
+        elif len(norm_header) >= 2:
+            # 单行转置表（如「姓名\t外班甲」「学号\t202601」）
+            for ci in name_cols:
+                if ci + 1 < len(header):
+                    val = header[ci + 1].strip()
+                    if _is_propagatable_unlisted_name(val):
+                        names.add(val)
+            for ci in id_cols:
+                if ci + 1 < len(header):
+                    val = header[ci + 1].strip()
+                    if _is_propagatable_unlisted_id(val):
+                        ids.add(val)
+
+        # 紧跟身份表末尾的无分隔符残缺行（如「姓名\t页码\n外班甲\t42\n外班乙」）
+        if 0 in name_cols:
+            next_idx = block.all_line_indices[-1] + 1
+            if next_idx < len(lines):
+                tail = lines[next_idx].strip()
+                if (
+                    tail
+                    and tail not in _REDACTED_PLACEHOLDERS
+                    and _RAGGED_TRAILING_IDENTITY_LINE_RE.match(tail)
+                    and _is_propagatable_unlisted_name(tail)
+                ):
+                    names.add(tail)
+
+    return names, ids
+
+
+def _redact_inline_identity_labels(text: str) -> tuple[str, int, set[str], set[str]]:
     """脱敏表格外显式标签（如「姓名：外班甲」「学号：202601」），跳过已脱敏占位符。"""
     count = 0
     discovered_names: set[str] = set()
+    discovered_ids: set[str] = set()
 
     def _repl_name(m: re.Match[str]) -> str:
         nonlocal count
@@ -515,26 +640,29 @@ def _redact_inline_identity_labels(text: str) -> tuple[str, int, set[str]]:
         val = m.group(2).strip()
         if val in _REDACTED_PLACEHOLDERS:
             return m.group(0)
+        if _is_propagatable_unlisted_id(val):
+            discovered_ids.add(val)
         count += 1
         return f"{m.group(1)}[编号已脱敏]"
 
     cleaned = _INLINE_NAME_LABEL_RE.sub(_repl_name, text)
     cleaned = _INLINE_ID_LABEL_RE.sub(_repl_id, cleaned)
-    return cleaned, count, discovered_names
+    return cleaned, count, discovered_names, discovered_ids
 
 
-def _redact_table_identity_columns(text: str) -> tuple[str, int, set[str]]:
+def _redact_table_identity_columns(text: str) -> tuple[str, int, set[str], set[str]]:
     """对明确标为姓名/学号等身份列的表格数据行进行统一遮盖（不依赖花名册）。
 
     列数错位或无数据行的畸形身份表不做部分遮盖，留给 _analyze_tables 本地阻断。
     """
     blocks = _extract_table_blocks(text)
     if not blocks:
-        return text, 0, set()
+        return text, 0, set(), set()
     lines = text.splitlines()
     redacted_count = 0
     modified = False
     discovered_names: set[str] = set()
+    discovered_ids: set[str] = set()
 
     for block in blocks:
         header, data_rows = _split_header_and_data(block.rows)
@@ -557,6 +685,8 @@ def _redact_table_identity_columns(text: str) -> tuple[str, int, set[str]]:
                 if not val or val in _REDACTED_PLACEHOLDERS:
                     continue
                 if _TABLE_ID_COL_HEADER_RE.match(norm_header[ci]):
+                    if _is_propagatable_unlisted_id(val):
+                        discovered_ids.add(val)
                     new_row[ci] = "[编号已脱敏]"
                 else:
                     if _is_propagatable_unlisted_name(val):
@@ -576,22 +706,24 @@ def _redact_table_identity_columns(text: str) -> tuple[str, int, set[str]]:
                 modified = True
 
     if not modified:
-        return text, 0, discovered_names
-    return "\n".join(lines), redacted_count, discovered_names
+        return text, 0, discovered_names, discovered_ids
+    return "\n".join(lines), redacted_count, discovered_names, discovered_ids
 
 
 def sanitize_homework_text(
     text: Optional[str],
     forbidden_names: set[str] | list[str] | tuple[str, ...] = (),
+    *,
+    forbidden_ids: set[str] | list[str] | tuple[str, ...] = (),
 ) -> tuple[str, list[str]]:
-    """脱敏作业内容或补充材料：花名册姓名、7 位以上长数字、行内身份标签、表格身份列及表内重复出现的名册外姓名。"""
+    """脱敏作业内容或补充材料：花名册/汇总姓名、7 位以上长数字、短编号、行内身份标签及表格身份列。"""
     raw = (text or "").strip()
     if not raw:
         return "", []
     cleaned = raw
     warnings: list[str] = []
 
-    # 先替换较长姓名，避免短名截断长名
+    # 1. 替换较长姓名，避免短名截断长名
     names_sorted = sorted(
         {str(n).strip() for n in forbidden_names if n and len(str(n).strip()) >= 2},
         key=len,
@@ -607,34 +739,59 @@ def sanitize_homework_text(
             f"已自动脱敏 {redacted_name_count} 处疑似学生姓名（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
         )
 
+    # 2. 替换 7 位以上连续长数字
     if _LONG_DIGIT_RE.search(cleaned):
         cleaned = _LONG_DIGIT_RE.sub("[编号已脱敏]", cleaned)
         warnings.append(
             "已自动脱敏长数字编号（疑似学号/联系方式；若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
         )
 
-    cleaned, inline_count, inline_names = _redact_inline_identity_labels(cleaned)
+    # 3. 替换已知短编号（数据库别名与全请求汇总的学号列值，带字母数字边界）
+    ids_sorted = sorted(
+        {str(i).strip() for i in forbidden_ids if _is_propagatable_unlisted_id(str(i))},
+        key=len,
+        reverse=True,
+    )
+    redacted_id_count = 0
+    for ident in ids_sorted:
+        pat = _compile_id_pattern(ident)
+        if pat.search(cleaned):
+            cleaned = pat.sub("[编号已脱敏]", cleaned)
+            redacted_id_count += 1
+    if redacted_id_count:
+        warnings.append(
+            f"已自动脱敏 {redacted_id_count} 处疑似学号/编号（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
+        )
+
+    # 4. 遮盖行内显式身份标签与表格身份列
+    cleaned, inline_count, inline_names, inline_ids = _redact_inline_identity_labels(cleaned)
     if inline_count:
         warnings.append(
             f"已自动脱敏 {inline_count} 处显式身份标签（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
         )
 
-    cleaned, table_redacted_count, table_names = _redact_table_identity_columns(cleaned)
+    cleaned, table_redacted_count, table_names, table_ids = _redact_table_identity_columns(cleaned)
     if table_redacted_count:
         warnings.append(
             f"已自动脱敏表格身份列中的 {table_redacted_count} 处内容（若仍含难以自动判断的学生记录，请人工核对删改后再发起推荐）"
         )
 
-    # 传播身份列/行内标签中发现的名册外姓名，防止在备注等列重复出现导致泄露
+    # 5. 字段内传播（兼容直接单字段调用 sanitize_homework_text）
     propagated_names = sorted(inline_names | table_names, key=len, reverse=True)
+    propagated_ids = sorted(inline_ids | table_ids, key=len, reverse=True)
     propagated_count = 0
     for name in propagated_names:
         if name in cleaned:
             cleaned = cleaned.replace(name, "[已脱敏]")
             propagated_count += 1
+    for ident in propagated_ids:
+        pat = _compile_id_pattern(ident)
+        if pat.search(cleaned):
+            cleaned = pat.sub("[编号已脱敏]", cleaned)
+            propagated_count += 1
     if propagated_count:
         warnings.append(
-            f"已同步脱敏同字段内重复出现的 {propagated_count} 处疑似学生姓名"
+            f"已同步脱敏同字段内重复出现的 {propagated_count} 处疑似学生身份信息"
         )
 
     return cleaned, warnings
@@ -803,10 +960,41 @@ def _analyze_tables(text: str) -> _TableAnalysis:
     )
 
 
+def _has_structural_identity_table_error(text: Optional[str]) -> bool:
+    """在脱敏前检查原文是否存在无法可靠解析的畸形身份表（单行转置、列数错位、残缺尾行）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    lines = raw.splitlines()
+    for block in _extract_table_blocks(raw):
+        header, data_rows = _split_header_and_data(block.rows)
+        norm_header = [_normalize_table_header(c) for c in header]
+        identity_header_cols = {
+            i for i, c in enumerate(norm_header) if _TABLE_IDENTITY_HEADER_RE.match(c)
+        }
+        if not identity_header_cols:
+            continue
+        next_idx = block.all_line_indices[-1] + 1
+        has_ragged_trailing_line = bool(
+            next_idx < len(lines)
+            and lines[next_idx].strip()
+            and lines[next_idx].strip() not in _REDACTED_PLACEHOLDERS
+            and _RAGGED_TRAILING_IDENTITY_LINE_RE.match(lines[next_idx])
+        )
+        if (
+            not data_rows
+            or any(len(r) != len(header) for r in data_rows)
+            or has_ragged_trailing_line
+        ):
+            return True
+    return False
+
+
 def detect_prohibited_student_records(
     text: Optional[str],
     *,
     has_redacted_identity: bool = False,
+    raw_text: Optional[str] = None,
 ) -> list[dict[str, str]]:
     """检测自由文本中疑似混入的成绩、收交明细或教师评价（不返回原文片段）。"""
     raw = (text or "").strip()
@@ -824,6 +1012,20 @@ def detect_prohibited_student_records(
         if category not in seen_cats:
             hits.append({"category": category, "label": label})
             seen_cats.add(category)
+
+    # 脱敏前原文的结构性畸形身份表校验（防止脱敏后 [已脱敏] 干扰表头识别）
+    if (
+        raw_text is not None
+        and "identity_table" not in seen_cats
+        and _has_structural_identity_table_error(raw_text)
+    ):
+        hits.append(
+            {
+                "category": "identity_table",
+                "label": "疑似包含格式不规范或无法可靠脱敏的学生身份表格",
+            }
+        )
+        seen_cats.add("identity_table")
 
     residual_text = table_info.residual_text
 
@@ -888,13 +1090,23 @@ def _has_unredacted_identity_table(text: str) -> bool:
 def _find_outbound_identity_leaks(
     obj: Any,
     forbidden_names: set[str] | list[str] | tuple[str, ...] = (),
+    *,
+    forbidden_ids: set[str] | list[str] | tuple[str, ...] = (),
 ) -> list[str]:
-    """递归扫描最终出站载荷中的所有字符串值，兜底检测学生姓名、长数字编号或未脱敏身份列泄露。"""
+    """递归扫描最终出站载荷中的所有字符串值，兜底检测学生姓名、长数字编号、短编号或未脱敏身份列泄露。"""
     names_sorted = sorted(
         {str(n).strip() for n in forbidden_names if n and len(str(n).strip()) >= 2},
         key=len,
         reverse=True,
     )
+    id_patterns = [
+        _compile_id_pattern(str(i).strip())
+        for i in sorted(
+            {str(x).strip() for x in forbidden_ids if _is_propagatable_unlisted_id(str(x))},
+            key=len,
+            reverse=True,
+        )
+    ]
     leaks: list[str] = []
 
     def _walk(node: Any) -> None:
@@ -906,6 +1118,11 @@ def _find_outbound_identity_leaks(
                     break
             if _LONG_DIGIT_RE.search(node) and "long_digit_id" not in leaks:
                 leaks.append("long_digit_id")
+            if id_patterns and "student_id" not in leaks:
+                for pat in id_patterns:
+                    if pat.search(node):
+                        leaks.append("student_id")
+                        break
             if _has_unredacted_identity_table(node) and "table_identity" not in leaks:
                 leaks.append("table_identity")
         elif isinstance(node, dict):
@@ -954,16 +1171,39 @@ def build_ai_suggestion_preview(
     exam_name: str = "",
     paper_variant: str = "",
     forbidden_names: set[str] | list[str] = (),
+    forbidden_ids: set[str] | list[str] = (),
 ) -> dict[str, Any]:
-    """构建白名单脱敏预览载荷（零模型调用、零学生/成绩/收交明细/非必要试卷名称字段）。"""
+    """构建白名单脱敏预览载荷（两阶段全请求身份汇总脱敏，零模型调用）。"""
     sanitized_batches: list[dict[str, Any]] = []
     deid_warnings: list[str] = []
     blocked_batches: list[dict[str, Any]] = []
 
+    # 第一阶段：先汇总整次请求所有批次的正文与补充材料中显式声明的姓名与短学号
+    merged_forbidden_names: set[str] = {
+        str(n).strip() for n in forbidden_names if n and len(str(n).strip()) >= 2
+    }
+    merged_forbidden_ids: set[str] = {
+        str(i).strip() for i in forbidden_ids if _is_propagatable_unlisted_id(str(i))
+    }
+    for b in batches_input:
+        for field_key in ("content", "material_text"):
+            d_names, d_ids = _discover_explicit_identities(b.get(field_key))
+            merged_forbidden_names.update(d_names)
+            merged_forbidden_ids.update(d_ids)
+
+    # 第二阶段：使用合并后的名单统一脱敏全部批次正文与补充材料，再执行敏感记录阻断校验
     for b in batches_input:
         aid = int(b["assignment_id"])
-        content_clean, w1 = sanitize_homework_text(b.get("content"), forbidden_names)
-        material_clean, w2 = sanitize_homework_text(b.get("material_text"), forbidden_names)
+        content_clean, w1 = sanitize_homework_text(
+            b.get("content"),
+            merged_forbidden_names,
+            forbidden_ids=merged_forbidden_ids,
+        )
+        material_clean, w2 = sanitize_homework_text(
+            b.get("material_text"),
+            merged_forbidden_names,
+            forbidden_ids=merged_forbidden_ids,
+        )
         for w in w1 + w2:
             msg = f"批次 #{aid}：{w}"
             if msg not in deid_warnings:
@@ -971,10 +1211,14 @@ def build_ai_suggestion_preview(
 
         # 阻断自由文本中疑似包含的成绩、收交明细与教师评价（预览与实际调用共用）
         content_hits = detect_prohibited_student_records(
-            content_clean, has_redacted_identity=bool(w1)
+            content_clean,
+            has_redacted_identity=bool(w1),
+            raw_text=b.get("content"),
         )
         material_hits = detect_prohibited_student_records(
-            material_clean, has_redacted_identity=bool(w2)
+            material_clean,
+            has_redacted_identity=bool(w2),
+            raw_text=b.get("material_text"),
         )
         batch_blocked = False
         if content_hits:
@@ -1056,13 +1300,18 @@ def build_ai_suggestion_preview(
         "candidate_kps": safe_catalog,
         "batches": sanitized_batches,
     }
-    if _find_outbound_identity_leaks(outbound_payload, forbidden_names):
+    # 第三阶段：使用合并后的名单与短编号集合扫描最终出站载荷
+    if _find_outbound_identity_leaks(
+        outbound_payload,
+        merged_forbidden_names,
+        forbidden_ids=merged_forbidden_ids,
+    ):
         blocked_batches.append(
             {
                 "assignment_id": 0,
                 "field": "outbound_payload",
                 "categories": ["identity_leak"],
-                "message": "出站载荷仍检测到疑似学生姓名或长数字编号，已阻断出站。",
+                "message": "出站载荷仍检测到疑似学生姓名或学号编号，已阻断出站。",
             }
         )
     digest = hashlib.sha256(

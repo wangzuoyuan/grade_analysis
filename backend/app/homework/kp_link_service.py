@@ -45,6 +45,7 @@ from app.db.workspace_models import (
     WsPaperItemKpLink,
     WsPaperScoringItem,
     WsPaperVersion,
+    WsStudentAlias,
     WsStudentIdentity,
 )
 from app.homework import correction as corr_svc
@@ -1071,14 +1072,14 @@ def reuse_paper_hints_for_batch(
     return {"assignment_id": a.id, "saved_links": saved}
 
 
-def _collect_forbidden_student_names(
+def _collect_forbidden_student_identities(
     db: Session,
     applicable_class_ids: Sequence[int],
     *,
     batches: Sequence[HomeworkAssignment] = (),
     hw_ctx: Optional[WorkspaceContext] = None,
-) -> set[str]:
-    """收集需要本地脱敏的学生姓名集合（含教学适用班 + 共享来源行政班全部学生）。"""
+) -> tuple[set[str], set[str]]:
+    """收集需要本地脱敏的学生姓名与短学号别名集合（含适用班、共享行政班及选中批次历史应交成员）。"""
     identity_ids: set[int] = set()
     if applicable_class_ids:
         identity_ids.update(
@@ -1105,16 +1106,45 @@ def _collect_forbidden_student_names(
             .all()
         )
 
+    # 覆盖选中批次历史应交成员（如已转出/退班学生）
+    for a in batches:
+        for raw_id in hw._parse_expected_ids(a.expected_members_json):
+            try:
+                identity_ids.add(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+
     if not identity_ids:
-        return set()
-    names = [
+        return set(), set()
+    id_list = list(identity_ids)
+    names = {
         r[0]
         for r in db.query(WsStudentIdentity.display_name)
-        .filter(WsStudentIdentity.id.in_(list(identity_ids)))
+        .filter(WsStudentIdentity.id.in_(id_list))
         .all()
         if r[0]
-    ]
-    return set(names)
+    }
+    aliases = {
+        str(r[0]).strip()
+        for r in db.query(WsStudentAlias.alias_value)
+        .filter(WsStudentAlias.identity_id.in_(id_list))
+        .all()
+        if r[0] and ai._is_propagatable_unlisted_id(str(r[0]))
+    }
+    return names, aliases
+
+
+def _collect_forbidden_student_names(
+    db: Session,
+    applicable_class_ids: Sequence[int],
+    *,
+    batches: Sequence[HomeworkAssignment] = (),
+    hw_ctx: Optional[WorkspaceContext] = None,
+) -> set[str]:
+    names, _aliases = _collect_forbidden_student_identities(
+        db, applicable_class_ids, batches=batches, hw_ctx=hw_ctx
+    )
+    return names
 
 
 def _prepare_ai_context(
@@ -1185,7 +1215,7 @@ def _prepare_ai_context(
         catalog_scope = "paper_confirmed"
 
     reuse_hints = _build_paper_reuse_hints(db, batches, pv.id, all_kps, canon_map)
-    forbidden_names = _collect_forbidden_student_names(
+    forbidden_names, forbidden_ids = _collect_forbidden_student_identities(
         db, applicable_class_ids, batches=batches, hw_ctx=hw_ctx
     )
 
@@ -1209,6 +1239,7 @@ def _prepare_ai_context(
         candidate_catalog=catalog_items,
         catalog_scope=catalog_scope,
         forbidden_names=forbidden_names,
+        forbidden_ids=forbidden_ids,
     )
 
     requested_batches = {

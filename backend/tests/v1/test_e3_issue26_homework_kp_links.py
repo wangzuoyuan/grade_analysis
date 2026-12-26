@@ -2353,3 +2353,232 @@ def test_review_e644d0e_cell_level_safe_column_monotonicity(
                 assert tok not in calls[-1], f"{mode} prompt 泄露 ({key}): {tok}"
             for tok in must_keep:
                 assert tok in calls[-1], f"{mode} prompt 丢失 ({key}): {tok}"
+
+
+def test_review_e3e6920_request_wide_identity_propagation_and_short_ids(
+    client, db_session, monkeypatch
+):
+    """PR #50 复审 e3e6920：
+    - 同批次跨字段双向脱敏（正文表格→补充材料，及对调）；
+    - 跨批次且交换批次顺序（[A, B] 与 [B, A]）；
+    - 跨字段/跨批次发现名册外姓名后联动触发成绩阻断（422、0 次模型调用）；
+    - 畸形被阻断批次中发现的姓名仍同步遮盖同请求其他批次预览；
+    - 短学号跨字段/跨批次传播与 WsStudentAlias 数据库短学号脱敏及阻断。"""
+    from app.db.workspace_models import WsStudentAlias
+
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    # 为合成生01添加 6 位短学号别名（低于原 7 位长数字正则阈值）
+    db_session.add(
+        WsStudentAlias(
+            identity_id=pids[0],
+            alias_value="202609",
+            data_domain="teaching",
+            alias_scope="none",
+        )
+    )
+    db_session.commit()
+
+    hw_table = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习\n姓名\t页码\n外班甲\t42",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-re3e-table",
+    )
+    hw_plain = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="外班甲做碰撞题",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-re3e-plain",
+    )
+    hw_score_unlisted = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="外班甲：物理82",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-re3e-score-unlisted",
+    )
+    hw_malformed = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="姓名\t页码\n外班甲\t42\t88",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-re3e-malformed",
+    )
+    hw_id_table = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习\n学号\t页码\n202601\t42",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-re3e-id-table",
+    )
+    hw_id_plain = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="202601做碰撞题",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-re3e-id-plain",
+    )
+    hw_alias_score = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 202609：物理82",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-re3e-alias-score",
+    )
+    hw_alias_ok = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 202609 需复习",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-re3e-alias-ok",
+    )
+
+    calls = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        calls.append(user_prompt)
+        return json.dumps({"results": []}, ensure_ascii=False)
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    # 1. 同批次双向跨字段脱敏（正文表格→材料、材料表格→正文）
+    cross_field_ok = [
+        (
+            "content_to_material",
+            {
+                "assignment_ids": [hw_table.id],
+                "materials_by_assignment": {str(hw_table.id): "外班甲做碰撞题"},
+            },
+            ("外班甲",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        (
+            "material_to_content",
+            {
+                "assignment_ids": [hw_plain.id],
+                "materials_by_assignment": {str(hw_plain.id): "两车碰撞练习\n姓名\t页码\n外班甲\t42"},
+            },
+            ("外班甲",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        # 2. 跨批次且交换顺序 [A, B] 与 [B, A]
+        (
+            "cross_batch_AB",
+            {"assignment_ids": [hw_table.id, hw_plain.id]},
+            ("外班甲",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        (
+            "cross_batch_BA",
+            {"assignment_ids": [hw_plain.id, hw_table.id]},
+            ("外班甲",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        # 3. 短学号跨字段/跨批次（正文→材料、材料→正文、数据库别名）
+        (
+            "short_id_content_to_mat",
+            {
+                "assignment_ids": [hw_id_table.id],
+                "materials_by_assignment": {str(hw_id_table.id): "202601做碰撞题"},
+            },
+            ("202601",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        (
+            "short_id_mat_to_content",
+            {
+                "assignment_ids": [hw_id_plain.id],
+                "materials_by_assignment": {str(hw_id_plain.id): "两车碰撞练习\n学号\t页码\n202601\t42"},
+            },
+            ("202601",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        (
+            "short_id_cross_batch_BA",
+            {"assignment_ids": [hw_id_plain.id, hw_id_table.id]},
+            ("202601",),
+            ("页码", "42", "做碰撞题"),
+        ),
+        (
+            "db_alias_redacted_ok",
+            {"assignment_ids": [hw_alias_ok.id]},
+            ("202609",),
+            ("两车碰撞练习", "需复习"),
+        ),
+    ]
+    expected_calls = 0
+    for key, payload, forbidden_tokens, must_keep in cross_field_ok:
+        prev_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json=payload,
+        )
+        assert prev_r.status_code == 200, prev_r.text
+        pr = prev_r.json()
+        assert pr["blocked"] is False, f"应放行 ({key}): {pr}"
+        ser = json.dumps(pr["outbound_payload"], ensure_ascii=False)
+        for tok in forbidden_tokens:
+            assert tok not in ser, f"预览泄露 ({key}): {tok} in {ser}"
+        for tok in must_keep:
+            assert tok in ser, f"预览丢失 ({key}): {tok}"
+
+        sugg_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json=payload,
+        )
+        assert sugg_r.status_code == 200, f"应返回 200 ({key}): {sugg_r.text}"
+        expected_calls += 1
+        assert len(calls) == expected_calls
+        for tok in forbidden_tokens:
+            assert tok not in calls[-1], f"prompt 泄露 ({key}): {tok}"
+        for tok in must_keep:
+            assert tok in calls[-1], f"prompt 丢失 ({key}): {tok}"
+
+    # 4. 跨字段/跨批次发现姓名或数据库短学号后联动阻断成绩（422、不新增模型调用）
+    calls_before_blocked = len(calls)
+    blocked_cross_cases = [
+        (
+            "cross_field_score_block",
+            {
+                "assignment_ids": [hw_table.id],
+                "materials_by_assignment": {str(hw_table.id): "外班甲：物理82"},
+            },
+            ("外班甲", "82"),
+        ),
+        (
+            "cross_batch_score_block_BA",
+            {"assignment_ids": [hw_score_unlisted.id, hw_table.id]},
+            ("外班甲", "82"),
+        ),
+        (
+            "malformed_masks_other_batch_AB",
+            {"assignment_ids": [hw_malformed.id, hw_plain.id]},
+            ("外班甲", "88"),
+        ),
+        (
+            "malformed_masks_other_batch_BA",
+            {"assignment_ids": [hw_plain.id, hw_malformed.id]},
+            ("外班甲", "88"),
+        ),
+        (
+            "db_alias_blocks_score",
+            {"assignment_ids": [hw_alias_score.id]},
+            ("202609", "82"),
+        ),
+    ]
+    for key, payload, forbidden_tokens in blocked_cross_cases:
+        prev_b = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json=payload,
+        )
+        assert prev_b.status_code == 200, prev_b.text
+        pb = prev_b.json()
+        assert pb["blocked"] is True, f"应阻断 ({key}): {pb}"
+        ser_b = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+        for tok in forbidden_tokens:
+            assert tok not in ser_b, f"阻断预览泄露 ({key}): {tok} in {ser_b}"
+
+        sugg_b = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json=payload,
+        )
+        assert sugg_b.status_code == 422, f"应返回 422 ({key}): {sugg_b.text}"
+        assert sugg_b.json()["error"] == "prohibited_outbound_content"
+    assert len(calls) == calls_before_blocked
