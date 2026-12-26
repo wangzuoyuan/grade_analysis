@@ -1543,3 +1543,163 @@ def test_review_6511109566_outbound_identity_leak_guard():
     )
     assert preview["blocked"] is True
     assert any(b["field"] == "outbound_payload" for b in preview["blocked_batches"])
+
+
+def test_review_302c00a_parenthesized_score_and_identity_with_full_score_stem(
+    client, db_session, monkeypatch
+):
+    """PR #50 复审 302c00a：
+    - P1：姓名后括号内的个人成绩（如「合成生01（82分）」/「合成生01(82分)」）在正文和补充材料均阻断且 0 次模型调用；
+    - P2：身份脱敏与明确题干满分语境共存（如「合成生01：本题满分6分，第2题（8分）」）不误拦；
+    - 混合边界：同时出现题干满分与裸分（如「合成生01：本题满分6分，82分」）仍阻断。"""
+    env = _seed_env(db_session)
+    _bind_homework_link_model(db_session)
+    pids = [s.id for s in env["students_p1"]]
+    qs = f"academic_year_id={env['ay'].id}&teaching_class_id={env['tc_phys_1'].id}&subject=物理"
+
+    hw_paren_cn = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01（82分）",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r302c-paren-cn",
+    )
+    hw_paren_en = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01(82分)",
+        assigned=date(2026, 10, 15), due=date(2026, 10, 18),
+        expected_ids=pids, token="t-r302c-paren-en",
+    )
+    hw_clean = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01：本题满分6分，第2题（8分），限时10分钟",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-r302c-clean-id",
+    )
+    hw_mixed = _add_hw(
+        db_session, ay_id=env["ay"].id, class_id=env["tc_phys_1"].id, subject="物理",
+        content="两车碰撞练习 合成生01：本题满分6分，82分",
+        assigned=date(2026, 10, 16), due=date(2026, 10, 19),
+        expected_ids=pids, token="t-r302c-mixed",
+    )
+
+    calls = []
+
+    def _fake_model(config, system_prompt, user_prompt, timeout=60.0):
+        calls.append(user_prompt)
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "assignment_id": hw_clean.id,
+                        "matches": [
+                            {
+                                "kp_id": env["kp_momentum"],
+                                "kp_code": "PHY-MOM-01",
+                                "evidence_excerpt": "两车碰撞练习",
+                                "matched_questions": ["1"],
+                                "reason": "碰撞情境对应动量守恒定律",
+                            }
+                        ],
+                        "no_match_reason": None,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(ai, "_invoke_homework_link_model", _fake_model)
+
+    # 1. P1 反例：正文中/英文括号个人成绩均阻断且 0 次模型调用
+    for hw_bad in (hw_paren_cn, hw_paren_en):
+        prev_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert prev_r.status_code == 200, prev_r.text
+        pb = prev_r.json()
+        assert pb["blocked"] is True, f"应阻断批次: {hw_bad.content}"
+        ser = json.dumps(pb["outbound_payload"], ensure_ascii=False)
+        assert "82分" not in ser
+        assert "合成生01" not in ser
+
+        sugg_r = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={"assignment_ids": [hw_bad.id]},
+        )
+        assert sugg_r.status_code == 422, sugg_r.text
+        assert sugg_r.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 2. P1 反例：补充材料中/英文括号个人成绩均阻断且 0 次模型调用
+    for bad_mat in ("两车碰撞练习 合成生01（82分）", "两车碰撞练习 合成生01(82分)"):
+        prev_mat = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+            json={
+                "assignment_ids": [hw_clean.id],
+                "materials_by_assignment": {str(hw_clean.id): bad_mat},
+            },
+        )
+        assert prev_mat.status_code == 200, prev_mat.text
+        pb_m = prev_mat.json()
+        assert pb_m["blocked"] is True
+        ser_m = json.dumps(pb_m["outbound_payload"], ensure_ascii=False)
+        assert "82分" not in ser_m
+        assert "合成生01" not in ser_m
+
+        sugg_mat = client.post(
+            f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+            json={
+                "assignment_ids": [hw_clean.id],
+                "materials_by_assignment": {str(hw_clean.id): bad_mat},
+            },
+        )
+        assert sugg_mat.status_code == 422, sugg_mat.text
+        assert sugg_mat.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 3. 混合边界反例：题干满分与裸分共存仍阻断且 0 次模型调用
+    prev_mix = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={"assignment_ids": [hw_mixed.id]},
+    )
+    assert prev_mix.status_code == 200, prev_mix.text
+    assert prev_mix.json()["blocked"] is True
+    assert "82分" not in json.dumps(prev_mix.json()["outbound_payload"], ensure_ascii=False)
+    sugg_mix = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={"assignment_ids": [hw_mixed.id]},
+    )
+    assert sugg_mix.status_code == 422, sugg_mix.text
+    assert sugg_mix.json()["error"] == "prohibited_outbound_content"
+    assert calls == []
+
+    # 4. P2 正例：身份脱敏与明确题干满分/括号题分共存（真正进入裸分检测分支）不误拦
+    clean_mat = "合成生02：第1小问满分4分，每空2分，（1）（3分），共6分"
+    prev_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-preview?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): clean_mat},
+        },
+    )
+    assert prev_ok.status_code == 200, prev_ok.text
+    assert prev_ok.json()["blocked"] is False
+    ser_ok = json.dumps(prev_ok.json()["outbound_payload"], ensure_ascii=False)
+    assert "合成生01" not in ser_ok
+    assert "合成生02" not in ser_ok
+    assert "本题满分6分" in ser_ok
+    assert "第2题（8分）" in ser_ok
+
+    sugg_ok = client.post(
+        f"/api/v1/teaching/homework-links/papers/{env['pv_cur'].id}/ai-suggest?{qs}",
+        json={
+            "assignment_ids": [hw_clean.id],
+            "materials_by_assignment": {str(hw_clean.id): clean_mat},
+        },
+    )
+    assert sugg_ok.status_code == 200, sugg_ok.text
+    assert sugg_ok.json()["model_called"] is True
+    assert len(calls) == 1
+    assert "合成生01" not in calls[0]
+    assert "合成生02" not in calls[0]
+    assert "本题满分6分" in calls[0]

@@ -77,8 +77,19 @@ _PROHIBITED_RECORD_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 )
 
 _BARE_SCORE_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?\s*分(?!钟)")
-_STEM_SCORE_PREFIX_RE = re.compile(
-    r"(?:满|共|总计|计|占|每题|每小题|每空|本小题|本题|此题|分值(?:为|是)?)\s*$|[（(]\s*$"
+_IDENTITY_ADJACENT_SCORE_RE = re.compile(
+    r"(?:\[已脱敏\]|\[编号已脱敏\])\s*(?:[:：\-—=]\s*|[（(]\s*)?\d+(?:\.\d+)?\s*分(?!钟)"
+)
+_STEM_SCORE_DIRECT_PREFIX_RE = re.compile(
+    r"(?:满分?|分值|配分|本题|此题|该题|本小题|每题|每小题|每空|每问|总计|计|占|共)\s*[:：为是]?\s*$"
+)
+_STEM_PAREN_SCORE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:第\s*[0-9一二三四五六七八九十百]+(?:\s*[-—~～至到、,]\s*[0-9一二三四五六七八九十百]+)?\s*(?:大?题|小题|小问|问|空))"
+    r"|(?:本题|此题|该题|本小题|每题|每小题|每空|每问|选择题|填空题|计算题|实验题|解答题|综合题|简答题|论述题|作图题|压轴题|附加题|例题|思考题|变式题)"
+    r"|(?:[（(]\s*\d+\s*[)）])"
+    r"|(?:(?:^|[\s，,。；;：:、])\d+\s*[.、])"
+    r")\s*[（(]\s*$"
 )
 _IDENTITY_SUBMISSION_RE = re.compile(
     r"未完成|已完成|未做|已做|已订正|未订正|已交(?![代流换替易通叉错])"
@@ -198,11 +209,17 @@ def sanitize_homework_text(
 
 
 def _has_student_bare_score(text: str) -> bool:
-    """识别非题干分值上下文下的裸分数表达（如「82分」），跳过「满分6分」「（8分）」等题干分值。"""
+    """识别非题干分值上下文下的裸分数表达（如「82分」「[已脱敏]（82分）」），
+    仅在明确满分/题干分值或明确题目上下文后的括号分值时豁免。"""
+    if _IDENTITY_ADJACENT_SCORE_RE.search(text):
+        return True
     for m in _BARE_SCORE_TOKEN_RE.finditer(text):
-        prefix = text[: m.start()][-12:]
-        if not _STEM_SCORE_PREFIX_RE.search(prefix):
-            return True
+        prefix = text[: m.start()][-24:]
+        if _STEM_SCORE_DIRECT_PREFIX_RE.search(prefix):
+            continue
+        if _STEM_PAREN_SCORE_PREFIX_RE.search(prefix):
+            continue
+        return True
     return False
 
 
