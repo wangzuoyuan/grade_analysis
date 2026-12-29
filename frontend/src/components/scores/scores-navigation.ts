@@ -296,44 +296,80 @@ export function compareExamChronology(
   return 0
 }
 
+export type PairedExamOrderUncertainty = 'same_day' | 'missing_date' | null
+
 /**
- * 为「两次考试对比」生成默认的前/后考试配对，保证前一次不晚于后一次：
- * - 将考试按日期降序排列（最新在前，无日期排在最后）；
- * - 若当前选中考试前面还有更早考试，则默认「前一次 = 上一场，后一次 = 当前场」；
- * - 若当前选中考试本身已是最早一场，则默认「前一次 = 当前场，后一次 = 紧邻的下一场」，避免倒序。
+ * 为「两次考试对比」生成默认的前/后考试配对，保证已知日期严格不倒序：
+ * - 当前基准场日期明确时，优先在「日期明确」的考试中寻找最邻近场次（先找最近更早场，
+ *   若无则找最近更晚场正向配对），不把无日期记录误当成更早一场；
+ * - 若所有有日期场次都与当前场同日，按传入顺序保留相邻两场（如 上午考 → 下午考），
+ *   由面板提供「互换两场」与顺序核对提示；
+ * - 仅当不存在其他有日期场次（或当前选中场本身缺日期）时，才回退与无日期场配对。
  */
 export function resolveDefaultPairedExams(
   exams: ReadonlyArray<PairedExamOption>,
   selectedExam: string | null,
 ): { examA: string | null; examB: string | null } {
   if (exams.length < 2) return { examA: null, examB: null }
-  const indexed = exams.map((exam, index) => ({ exam, index }))
-  indexed.sort((left, right) => {
-    const ld = normalizedIsoDate(left.exam.exam_date)
-    const rd = normalizedIsoDate(right.exam.exam_date)
-    if (ld && rd) {
-      if (ld !== rd) return rd.localeCompare(ld)
+  const indexed = exams.map((exam, index) => ({
+    exam,
+    index,
+    key: examStableKey(exam),
+    date: normalizedIsoDate(exam.exam_date),
+  }))
+
+  const dated = indexed
+    .filter((item): item is (typeof indexed)[number] & { date: string } => item.date != null)
+    .sort((left, right) => {
+      if (left.date !== right.date) return right.date.localeCompare(left.date)
       return left.index - right.index
+    })
+  const undated = indexed.filter((item) => item.date == null)
+
+  const selectedItem = selectedExam
+    ? indexed.find((item) => item.key === selectedExam) ?? null
+    : null
+  const anchor = selectedItem ?? dated[0] ?? undated[0]
+
+  if (anchor.date != null) {
+    const otherDated = dated.filter((item) => item.key !== anchor.key)
+    const strictlyEarlier = otherDated.filter((item) => item.date < anchor.date!)
+    if (strictlyEarlier.length > 0) {
+      const maxEarlierDate = strictlyEarlier[0].date
+      const sameMaxEarlier = strictlyEarlier.filter((item) => item.date === maxEarlierDate)
+      const nearestEarlier = sameMaxEarlier[sameMaxEarlier.length - 1]
+      return { examA: nearestEarlier.key, examB: anchor.key }
     }
-    if (ld && !rd) return -1
-    if (!ld && rd) return 1
-    return left.index - right.index
-  })
-  const ordered = indexed.map((item) => item.exam)
-  const foundIdx = selectedExam
-    ? ordered.findIndex((e) => examStableKey(e) === selectedExam)
-    : -1
-  const idx = foundIdx >= 0 ? foundIdx : 0
-  if (idx + 1 < ordered.length) {
-    return {
-      examA: examStableKey(ordered[idx + 1]),
-      examB: examStableKey(ordered[idx]),
+
+    const strictlyLater = otherDated.filter((item) => item.date > anchor.date!)
+    if (strictlyLater.length > 0) {
+      const minLaterDate = strictlyLater[strictlyLater.length - 1].date
+      const nearestLater = strictlyLater.find((item) => item.date === minLaterDate)!
+      return { examA: anchor.key, examB: nearestLater.key }
+    }
+
+    if (otherDated.length > 0) {
+      const earlierIdxPeers = otherDated.filter((item) => item.index < anchor.index)
+      const sameDayPeer =
+        earlierIdxPeers.length > 0
+          ? earlierIdxPeers[earlierIdxPeers.length - 1]
+          : otherDated[0]
+      return anchor.index <= sameDayPeer.index
+        ? { examA: anchor.key, examB: sameDayPeer.key }
+        : { examA: sameDayPeer.key, examB: anchor.key }
+    }
+
+    if (undated.length > 0) {
+      return { examA: undated[0].key, examB: anchor.key }
     }
   }
-  return {
-    examA: examStableKey(ordered[idx]),
-    examB: examStableKey(ordered[idx - 1]),
+
+  const peer = dated[0] ?? undated.find((item) => item.key !== anchor.key)
+  if (!peer) return { examA: null, examB: null }
+  if (peer.date == null && anchor.index <= peer.index) {
+    return { examA: anchor.key, examB: peer.key }
   }
+  return { examA: peer.key, examB: anchor.key }
 }
 
 /**
@@ -371,4 +407,41 @@ export function isReversePairedExamOrder(
   const objB = exams.find((e) => examStableKey(e) === examB)
   if (!objA || !objB) return false
   return compareExamChronology(objA, objB) === 1
+}
+
+/** 判断两场已选考试是否无法仅凭日期确定先后（同日或缺日期）。 */
+export function pairedExamOrderUncertainty(
+  exams: ReadonlyArray<PairedExamOption>,
+  examA: string | null,
+  examB: string | null,
+): PairedExamOrderUncertainty {
+  if (!examA || !examB || examA === examB) return null
+  const objA = exams.find((e) => examStableKey(e) === examA)
+  const objB = exams.find((e) => examStableKey(e) === examB)
+  if (!objA || !objB) return null
+  const cmp = compareExamChronology(objA, objB)
+  if (cmp === 0) return 'same_day'
+  if (cmp === null) return 'missing_date'
+  return null
+}
+
+/** 仅当两场考试同日或缺少日期、无法仅凭日期判定先后时允许一键互换。 */
+export function canSwapPairedExams(
+  exams: ReadonlyArray<PairedExamOption>,
+  examA: string | null,
+  examB: string | null,
+): boolean {
+  return pairedExamOrderUncertainty(exams, examA, examB) !== null
+}
+
+/** 原子互换前一次与后一次考试；若已知日期严格确定先后则拒绝倒置。 */
+export function swapPairedExams(
+  exams: ReadonlyArray<PairedExamOption>,
+  examA: string | null,
+  examB: string | null,
+): { examA: string | null; examB: string | null } {
+  if (!canSwapPairedExams(exams, examA, examB)) {
+    return { examA, examB }
+  }
+  return { examA: examB, examB: examA }
 }

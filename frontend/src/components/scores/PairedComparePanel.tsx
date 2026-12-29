@@ -21,6 +21,7 @@ import {
 } from '@/lib/api-v1'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Select,
@@ -35,10 +36,13 @@ import { cn } from '@/lib/utils'
 import { ExamSelect } from './ExamSelect'
 import { formatScore } from './shared'
 import {
+  canSwapPairedExams,
   examStableKey,
   filterPairedExamOptions,
   isReversePairedExamOrder,
+  pairedExamOrderUncertainty,
   resolveDefaultPairedExams,
+  swapPairedExams,
 } from './scores-navigation'
 import type { StudentSubjectGroup } from '@/lib/homeroom-score-sort'
 
@@ -133,20 +137,31 @@ export function PairedComparePanel({
     [exams, examA, examB],
   )
 
-  const missingExamDate = useMemo(() => {
-    const objA = examA ? exams.find((e) => examStableKey(e) === examA) : null
-    const objB = examB ? exams.find((e) => examStableKey(e) === examB) : null
-    return Boolean((objA && !objA.exam_date) || (objB && !objB.exam_date))
-  }, [exams, examA, examB])
+  const orderUncertainty = useMemo(
+    () => pairedExamOrderUncertainty(exams, examA, examB),
+    [exams, examA, examB],
+  )
+  const canSwap = useMemo(
+    () => canSwapPairedExams(exams, examA, examB),
+    [exams, examA, examB],
+  )
 
   function handleChangeExamA(nextA: string) {
-    if (nextA === examB || isReversePairedExamOrder(exams, nextA, examB)) return
-    setPair((curr) => ({ ...curr, examA: nextA }))
+    setPair((curr) => {
+      if (nextA === curr.examB || isReversePairedExamOrder(exams, nextA, curr.examB)) return curr
+      return { ...curr, examA: nextA }
+    })
   }
 
   function handleChangeExamB(nextB: string) {
-    if (nextB === examA || isReversePairedExamOrder(exams, examA, nextB)) return
-    setPair((curr) => ({ ...curr, examB: nextB }))
+    setPair((curr) => {
+      if (nextB === curr.examA || isReversePairedExamOrder(exams, curr.examA, nextB)) return curr
+      return { ...curr, examB: nextB }
+    })
+  }
+
+  function handleSwapExams() {
+    setPair((curr) => swapPairedExams(exams, curr.examA, curr.examB))
   }
 
   useEffect(() => {
@@ -222,6 +237,19 @@ export function PairedComparePanel({
               className="h-8 w-[210px] max-w-full text-xs"
             />
           </div>
+          {canSwap ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1 px-2.5 text-xs"
+              onClick={handleSwapExams}
+              title="两场考试无法仅凭日期判定先后，点击互换前一次与后一次"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5" />
+              互换两场
+            </Button>
+          ) : null}
           <div className="space-y-1">
             <label className="text-xs font-medium text-slate-500">后一次考试</label>
             <ExamSelect
@@ -248,9 +276,13 @@ export function PairedComparePanel({
             </Select>
           </div>
         </div>
-        {missingExamDate ? (
+        {orderUncertainty === 'same_day' ? (
           <p className="text-[11px] text-amber-700 print:hidden">
-            所选考试缺少日期信息，请确认「前一次 / 后一次」的时间先后顺序。
+            两场考试日期相同，系统无法自动判定先后；请核对「前一次 / 后一次」顺序，如方向相反可点击「互换两场」。
+          </p>
+        ) : orderUncertainty === 'missing_date' ? (
+          <p className="text-[11px] text-amber-700 print:hidden">
+            所选考试缺少日期信息，系统无法自动判定先后；请核对「前一次 / 后一次」顺序，如方向相反可点击「互换两场」。
           </p>
         ) : null}
       </CardHeader>

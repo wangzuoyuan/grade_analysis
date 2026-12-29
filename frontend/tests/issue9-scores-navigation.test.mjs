@@ -167,12 +167,78 @@ test('两次考试对比默认配对与下拉过滤防止倒序选择（P1 回�
   assert.equal(nav.isReversePairedExamOrder(exams, 'e3', 'e1'), true)
   assert.equal(nav.isReversePairedExamOrder(exams, 'e1', 'e3'), false)
   assert.equal(nav.isReversePairedExamOrder(exams, 'e_nodate', 'e1'), false)
-  // 同日考试允许选择不误判倒序
+  // 已知不同日期不允许互换（防止把正向配对倒置）
+  assert.equal(nav.pairedExamOrderUncertainty(exams, 'e2', 'e3'), null)
+  assert.equal(nav.canSwapPairedExams(exams, 'e2', 'e3'), false)
+  assert.deepEqual(nav.swapPairedExams(exams, 'e2', 'e3'), { examA: 'e2', examB: 'e3' })
+})
+
+test('两次考试对比：同日考试与缺日期考试的默认配对、可选项、顺序提示与一键互换（复审 P1/P2 回归）', () => {
+  // P1：只有两场同日考试，按「上午考、下午考」传入，顶栏选上午考或下午考均保持 上午考 → 下午考，并允许一键互换
   const sameDay = [
-    { exam_key: 's1', exam_name: '上午考', exam_date: '2025-11-15' },
-    { exam_key: 's2', exam_name: '下午考', exam_date: '2025-11-15' },
+    { exam_key: 'am', exam_name: '上午考', exam_date: '2025-11-15' },
+    { exam_key: 'pm', exam_name: '下午考', exam_date: '2025-11-15' },
   ]
-  assert.equal(nav.isReversePairedExamOrder(sameDay, 's2', 's1'), false)
+  const defaultAm = nav.resolveDefaultPairedExams(sameDay, 'am')
+  assert.deepEqual(defaultAm, { examA: 'am', examB: 'pm' })
+  assert.deepEqual(nav.resolveDefaultPairedExams(sameDay, 'pm'), { examA: 'am', examB: 'pm' })
+  assert.equal(nav.isReversePairedExamOrder(sameDay, 'pm', 'am'), false)
+  assert.equal(nav.pairedExamOrderUncertainty(sameDay, defaultAm.examA, defaultAm.examB), 'same_day')
+  assert.equal(nav.canSwapPairedExams(sameDay, defaultAm.examA, defaultAm.examB), true)
+
+  // 验证实际可选项（互不重复）及交换后同时更新 A、B 与可选项
+  const optsBefore = nav.filterPairedExamOptions(sameDay, defaultAm.examA, defaultAm.examB)
+  assert.deepEqual(optsBefore.examAOptions.map((e) => e.exam_key), ['am'])
+  assert.deepEqual(optsBefore.examBOptions.map((e) => e.exam_key), ['pm'])
+
+  const swapped = nav.swapPairedExams(sameDay, defaultAm.examA, defaultAm.examB)
+  assert.deepEqual(swapped, { examA: 'pm', examB: 'am' })
+  const optsAfter = nav.filterPairedExamOptions(sameDay, swapped.examA, swapped.examB)
+  assert.deepEqual(optsAfter.examAOptions.map((e) => e.exam_key), ['pm'])
+  assert.deepEqual(optsAfter.examBOptions.map((e) => e.exam_key), ['am'])
+  assert.deepEqual(nav.swapPairedExams(sameDay, swapped.examA, swapped.examB), { examA: 'am', examB: 'pm' })
+
+  // 仅两场且一场缺日期：可一键互换并标 missing_date
+  const oneDatedOneUndated = [
+    { exam_key: 'm1', exam_name: '月考', exam_date: '2025-12-10' },
+    { exam_key: 'makeup', exam_name: '补录', exam_date: null },
+  ]
+  const pairMissing = nav.resolveDefaultPairedExams(oneDatedOneUndated, 'm1')
+  assert.deepEqual(pairMissing, { examA: 'makeup', examB: 'm1' })
+  assert.equal(nav.pairedExamOrderUncertainty(oneDatedOneUndated, pairMissing.examA, pairMissing.examB), 'missing_date')
+  assert.equal(nav.canSwapPairedExams(oneDatedOneUndated, pairMissing.examA, pairMissing.examB), true)
+  assert.deepEqual(nav.swapPairedExams(oneDatedOneUndated, pairMissing.examA, pairMissing.examB), { examA: 'm1', examB: 'makeup' })
+
+  // P2：三场混合「期末(12-20)、月考(12-10)、补录(日期未知)」，顶栏选月考应配「月考 → 期末」，不优先拿无日期补录充当更早场
+  const mixedThree = [
+    { exam_key: 'final', exam_name: '期末', exam_date: '2025-12-20' },
+    { exam_key: 'monthly', exam_name: '月考', exam_date: '2025-12-10' },
+    { exam_key: 'makeup', exam_name: '补录', exam_date: null },
+  ]
+  const mixedPair = nav.resolveDefaultPairedExams(mixedThree, 'monthly')
+  assert.deepEqual(mixedPair, { examA: 'monthly', examB: 'final' })
+  assert.equal(nav.canSwapPairedExams(mixedThree, mixedPair.examA, mixedPair.examB), false)
+  // 缺日期的补录场仍保留在下拉中供教师手动选择
+  const mixedOpts = nav.filterPairedExamOptions(mixedThree, mixedPair.examA, mixedPair.examB)
+  assert.deepEqual(mixedOpts.examAOptions.map((e) => e.exam_key), ['monthly', 'makeup'])
+  assert.deepEqual(mixedOpts.examBOptions.map((e) => e.exam_key), ['final', 'makeup'])
+
+  // 四场混合：最早有日期场优先匹配最邻近的更晚有日期场（期中，而非期末或补录）
+  const mixedFour = [
+    { exam_key: 'final', exam_name: '期末', exam_date: '2025-12-20' },
+    { exam_key: 'midterm', exam_name: '期中', exam_date: '2025-11-15' },
+    { exam_key: 'monthly', exam_name: '月考', exam_date: '2025-10-10' },
+    { exam_key: 'makeup', exam_name: '补录', exam_date: null },
+  ]
+  assert.deepEqual(nav.resolveDefaultPairedExams(mixedFour, 'monthly'), { examA: 'monthly', examB: 'midterm' })
+
+  // 面板接线：接入一键互换按钮与同日/缺日期两类顺序提示
+  assert.match(pairedSrc, /swapPairedExams/)
+  assert.match(pairedSrc, /canSwapPairedExams/)
+  assert.match(pairedSrc, /pairedExamOrderUncertainty/)
+  assert.match(pairedSrc, /互换两场/)
+  assert.match(pairedSrc, /两场考试日期相同/)
+  assert.match(pairedSrc, /所选考试缺少日期信息/)
 })
 
 test('配对表点击姓名切换至目标考次并清除不适用的分段筛选（三场考试场景）', () => {

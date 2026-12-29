@@ -346,6 +346,68 @@ def test_paired_compare_rejects_reverse_chronological_order(client, issue9_seed,
     assert "晚于" in r.text or "时间先后" in r.text
 
 
+def test_paired_compare_same_day_exams_allow_swap_and_flip_direction(client, issue9_seed, v1_seed):
+    """复审 P1 回归：同日两场（上午 70、下午 85）允许双向选择，互换后变化方向由 -15 退步转为 +15 进步。"""
+    from app.db import workspace_models as wm
+    from app.db.models import SessionLocal
+
+    s = v1_seed
+    db = SessionLocal()
+    ex_am = "2025同日上午考"
+    ex_pm = "2025同日下午考"
+    for ex_name, sc in [(ex_am, 70.0), (ex_pm, 85.0)]:
+        db.add(
+            wm.ScoreFact(
+                data_domain="homeroom",
+                academic_year_id=s.ay_id,
+                exam_name=ex_name,
+                exam_date=date(2025, 11, 15),
+                class_ref_id=s.h6_id,
+                identity_id=s.jia_h_id,
+                subject="数学",
+                total_type=None,
+                score=sc,
+                source="issue9-same-day-swap-test",
+            )
+        )
+    db.commit()
+    db.close()
+
+    # 顺序 1：下午考(85) → 上午考(70) 视为退步 15 分
+    r_pm_to_am = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex_pm,
+            "exam_b": ex_am,
+            "metric": "subject:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r_pm_to_am.status_code == 200, r_pm_to_am.text
+    b1 = r_pm_to_am.json()
+    assert b1["median_delta"] == -15.0
+    assert b1["declined_count"] == 1 and b1["improved_count"] == 0
+    assert b1["students"][0]["direction"] == "declined"
+
+    # 互换后：上午考(70) → 下午考(85) 视为进步 15 分
+    r_am_to_pm = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": ex_am,
+            "exam_b": ex_pm,
+            "metric": "subject:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r_am_to_pm.status_code == 200, r_am_to_pm.text
+    b2 = r_am_to_pm.json()
+    assert b2["median_delta"] == 15.0
+    assert b2["improved_count"] == 1 and b2["declined_count"] == 0
+    assert b2["students"][0]["direction"] == "improved"
+
+
 def test_paired_compare_blocks_rank_column_switch(client, issue9_seed, v1_seed):
     """P1 回归：总分名次学籍排名 ↔ 年级排名换列时断线剔除；同列（含两场均回退）正常配对。"""
     from app.db import workspace_models as wm

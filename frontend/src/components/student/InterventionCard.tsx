@@ -221,9 +221,11 @@ function MetricResult({contrast}: {contrast: ReviewContrast}) {
 }
 
 function metricLabel(metric: string): string {
+  if (!metric) return '未设定复查目标'
   return METRIC_OPTIONS.find(m => m.value === metric)?.label ?? (
     metric.startsWith('total:') ? `${metric.slice(6)}总分名次` :
-    metric.startsWith('subject_grade:') ? `${metric.slice(14)}等级分` : `${metric.slice(8)}（年级前百分位）`)
+    metric.startsWith('subject_grade:') ? `${metric.slice(14)}等级分` :
+    metric.startsWith('subject:') ? `${metric.slice(8)}（年级前百分位）` : metric)
 }
 
 interface FormState {
