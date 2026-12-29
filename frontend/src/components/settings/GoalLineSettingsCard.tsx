@@ -12,6 +12,7 @@
  *   完全不受影响。
  */
 
+import { isBaseSubject } from '@/lib/comparable-series'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -243,10 +244,23 @@ export function GoalLineSettingsCard() {
     setEditing({ mode: 'edit', line })
   }
 
+  const targetSubject = mode === 'teaching' ? scope?.subject : form.subject.trim()
+  const allowGradeScore = !isBaseSubject(targetSubject) && form.grade !== '1'
+  const metric = !allowGradeScore && form.metric === 'grade_score' ? 'percent_rank' : form.metric
+
+  function changeScope(next: FormState) {
+    const subject = mode === 'teaching' ? scope?.subject : next.subject.trim()
+    if (metric === 'grade_score' && (isBaseSubject(subject) || next.grade === '1')) {
+      setForm({ ...next, metric: 'percent_rank', line_value: '', band_width: '0' })
+    } else {
+      setForm({ ...next, metric })
+    }
+  }
+
   function validateForm(): GoalLinePayload | string {
     const value = Number(form.line_value)
     if (!Number.isFinite(value) || value < 0) return '线值须为非负数字'
-    if (form.metric === 'percent_rank' && value > 100) return '前百分比线值须在 0–100 之间'
+    if (metric === 'percent_rank' && value > 100) return '前百分比线值须在 0–100 之间'
     const band = Number(form.band_width || '0')
     if (!Number.isFinite(band) || band < 0) return '临界带宽度须为非负数字'
     if (form.valid_from && form.valid_to && form.valid_from > form.valid_to) {
@@ -257,7 +271,7 @@ export function GoalLineSettingsCard() {
     // 教学域科目固定为当前任教学科；班主任域可选科目（空 = 主三门总分口径）
     const subject = mode === 'teaching' ? (scope?.subject ?? null) : (form.subject?.trim() || null)
     return {
-      metric: form.metric,
+      metric,
       line_value: value,
       band_width: band,
       source: form.source,
@@ -407,22 +421,22 @@ export function GoalLineSettingsCard() {
                 指标
                 <select
                   className="h-9 w-full rounded-md border border-slate-300 bg-white text-sm"
-                  value={form.metric}
+                  value={metric}
                   onChange={(e) => setForm({ ...form, metric: e.target.value as GoalMetric })}
                 >
-                  {METRIC_OPTIONS.map((o) => (
+                  {METRIC_OPTIONS.filter(o => allowGradeScore || o.value !== 'grade_score').map((o) => (
                     <option key={o.value} value={o.value}>{o.label}</option>
                   ))}
                 </select>
                 <span className="block text-[10px] text-slate-400">
-                  {metricMeta(form.metric).hint}
+                  {metricMeta(metric).hint}
                 </span>
               </label>
               {mode === 'homeroom' ? (
                 <label className="space-y-1 text-xs text-slate-600">
                   适用科目（空 = 主三门总分口径）
                   <Input className="h-9" value={form.subject} maxLength={32} placeholder="如：数学"
-                    onChange={(e) => setForm({ ...form, subject: e.target.value })} />
+                    onChange={(e) => changeScope({ ...form, subject: e.target.value })} />
                 </label>
               ) : null}
               <label className="space-y-1 text-xs text-slate-600">
@@ -458,7 +472,7 @@ export function GoalLineSettingsCard() {
                 <select
                   className="h-9 w-full rounded-md border border-slate-300 bg-white text-sm"
                   value={form.grade}
-                  onChange={(e) => setForm({ ...form, grade: e.target.value })}
+                  onChange={(e) => changeScope({ ...form, grade: e.target.value })}
                 >
                   <option value="">不限</option>
                   <option value="1">高一</option>

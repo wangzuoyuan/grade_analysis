@@ -26,7 +26,7 @@ function load(file) {
     if (id === '@/lib/workspace') return { workspaceHref: (url, mode) => `${url}?ws=${mode}` }
     if (id.startsWith('@/') || id.startsWith('.')) {
       const target = id.startsWith('@/') ? id.slice(2) : path.relative(root, path.resolve(path.dirname(resolved), id))
-      return load(target + (['lib/utils','lib/teaching-score-display','lib/class-compare','components/scores/band-colors'].includes(target) ? '.ts' : '.tsx'))
+      return load(target + (['lib/utils','lib/comparable-series','lib/teaching-score-display','lib/class-compare','components/scores/band-colors'].includes(target) ? '.ts' : '.tsx'))
     }
     return nativeRequire(id)
   })
@@ -218,4 +218,10 @@ test('成绩页去除分班计算与重复对比，对比页不再读取或显�
   assert.doesNotMatch(page,/classGroups|fetchTeachingClassCompare|ClassComparePanel/)
   const compare=readFileSync(path.join(root,'components/scores/TeachingPlatformCompare.tsx'),'utf8')
   assert.doesNotMatch(compare,/platformStudents|学生成绩明细|TeachingQualitySupplement/)
+})
+
+test('高二语数英明细按年级百分比展示，隐藏残留等级', () => {
+  const html = render(TeachingStudentDetails, {grade:2, isCore:true, rows:[student]})
+  assert.match(html, /年级百分比/)
+  assert.doesNotMatch(html, />等级分<|>等级</)
 })

@@ -17,7 +17,7 @@ from app.db.models import get_db
 from app.db.workspace_models import (AcademicYear, TeachingClass, TeachingClassMember,
     TeachingExamScope, TeachingComparisonRoster, TeachingClassQuality,
     ScoreFact, ImportBatch, WsStudentIdentity, WsStudentAlias)
-from app.ingest.teaching_platform import parse, GRADE_LABELS
+from app.ingest.teaching_platform import parse, GRADE_LABELS, uses_percentile
 
 router = APIRouter(prefix="/teaching/platform", tags=["teaching-platform"])
 SCORE_FIELDS = ("score", "grade_score", "xueji_rank", "grade_percentile")
@@ -217,7 +217,7 @@ def plan(db, s, mapping, ctx=None):
             continue
         if supplement and row.get("score") is not None and row["score"]!=existing.score:
             errors.append({"alias":alias,"field":"score","existing":existing.score,"incoming":row["score"],"message":"补录不能修改原始分"})
-        fields = ("xueji_rank","grade_percentile") if supplement and s["grade"]==1 else ("grade_score",) if supplement else SCORE_FIELDS
+        fields = ("xueji_rank","grade_percentile") if supplement and uses_percentile(s["grade"], s["subject"]) else ("grade_score",) if supplement else SCORE_FIELDS
         updates={k:row[k] for k in fields if row.get(k) is not None and (not existing or getattr(existing,k)!=row[k])}
         for k,v in updates.items():
             before=getattr(existing,k) if existing else None
@@ -714,7 +714,7 @@ def comparison(db,exam,ctx):
     # 1. 按 (class_kind, source, class_type, paper_type) 分开计算组内排名（同分同名次），
     # 实考 0 人班不参与排名；有效 0 分班（actual_count > 0 且均分 0）不被丢弃。
     for basis in ("raw", "grade"):
-        if basis=="grade" and exam.grade==1:
+        if basis=="grade" and uses_percentile(exam.grade, exam.subject):
             continue
         field="raw_avg" if basis=="raw" else "grade_avg"
         rank_buckets={}
@@ -760,7 +760,7 @@ def comparison(db,exam,ctx):
         kind_overall={"raw":None, "grade":None}
         kind_warnings=[]
         for basis in ("raw", "grade"):
-            if basis=="grade" and exam.grade==1:
+            if basis=="grade" and uses_percentile(exam.grade, exam.subject):
                 continue
             field="raw_avg" if basis=="raw" else "grade_avg"
             ref, w=ccs.compute_reference_mean(
@@ -793,7 +793,7 @@ def comparison(db,exam,ctx):
             sub=[c for c in kind_classes if c.get("class_type")==ctype]
             sub_overall={"raw":None, "grade":None}
             for basis in ("raw", "grade"):
-                if basis=="grade" and exam.grade==1:
+                if basis=="grade" and uses_percentile(exam.grade, exam.subject):
                     continue
                 field="raw_avg" if basis=="raw" else "grade_avg"
                 sub_ref, _=ccs.compute_reference_mean(
@@ -855,7 +855,7 @@ def comparison(db,exam,ctx):
 
     # 4. 每班均差：优先对齐本班所属班类的参考基准（同来源且参与统计的有效班）。
     for basis in ("raw", "grade"):
-        if basis=="grade" and exam.grade==1:
+        if basis=="grade" and uses_percentile(exam.grade, exam.subject):
             continue
         field="raw_avg" if basis=="raw" else "grade_avg"
         for c in classes:
@@ -882,7 +882,7 @@ def comparison(db,exam,ctx):
     all_paper_types=sorted({str(c["paper_type"]).strip() for c in classes if c.get("paper_type")})
     cutline_source=(
         "学校质量分析表分数段切线（原表）"
-        if exam.grade==1
+        if uses_percentile(exam.grade, exam.subject)
         else "学校质量分析表 11 档等级切线（A+ 至 E，原表）"
     )
     return {
@@ -893,7 +893,7 @@ def comparison(db,exam,ctx):
             "subject":exam.subject,
             "exam_date":str(exam.exam_date),
             "full_score":exam_full_score,
-            "grade_full_score":70.0 if exam.grade in (2, 3) else None,
+            "grade_full_score":None if uses_percentile(exam.grade, exam.subject) else 70.0,
             "paper_types":all_paper_types,
         },
         "metadata":{

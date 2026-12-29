@@ -252,3 +252,11 @@ test('A1 UI 接线契约：班主任/教学成绩页接入覆盖摘要、待核�
   assert.match(dashSrc, /other_grade_excluded_count/)
   assert.match(previewSrc, /矛盾字段提示/)
 })
+
+test('高二高三语数英导出保留百分比，排除残留的等级分', () => {
+  for (const grade of [2, 3]) for (const subject of ['语文','数学','英语']) {
+    const csv = scoreExportMod.buildTeachingStudentsCsv([{score:110, grade_score:67, grade_percentile:0.15}], subject, grade)
+    assert.match(csv, /年级前%/)
+    assert.doesNotMatch(csv, /等级|67/)
+  }
+})

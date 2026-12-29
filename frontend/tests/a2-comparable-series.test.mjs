@@ -670,3 +670,12 @@ test('复审补充 3：档案与打印报告纳入稳定 population_key（同班
   assert.equal(reportSame.rankSummary.delta.value, -5)
   assert.equal(reportSame.rankSummary.delta.text, '前进 5 名')
 })
+
+test('未知年级或跨年级时，语数英残留等级分不生成档案或看板选项', () => {
+  for (const subject of ['语文', '数学', '英语']) {
+    const opts = cmp.buildTeachingStudentMetricOptions([{score:110, gradeScore:67}], {subject})
+    assert.deepEqual(Array.from(opts, o => o.id), ['grade_percentile', 'raw_score'])
+    const dashboard = cmp.buildTeachingDashboardOptions([2, 3].map(grade => ({grade, subject, grade_score_avg:61})))
+    assert.equal(dashboard.options.some(o => o.unit === 'grade_score'), false)
+  }
+})

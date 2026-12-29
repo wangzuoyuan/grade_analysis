@@ -761,3 +761,11 @@ def test_analysis_grade1_and_unknown_grade_fields(env):
     e.db.commit()
     data=e.client.get(url,params={'academic_year_id':e.year,'teaching_class_id':e.tc}).json()
     assert data['grade'] is None
+
+
+@pytest.mark.parametrize("subject", ["语文", "数学", "英语"])
+def test_core_percentile_details(subject):
+    data = xlsx([["学号", "姓名", "分数", "学籍排名", "年级百分位"], ["123", "甲", 115, 30, 0.05]])
+    assert parse(data, "明细.xlsx", 2, subject)["rows"][0]["grade_percentile"] == 0.05
+    with pytest.raises(ValueError, match="年级百分位"):
+        parse(detail(), "明细.xlsx", 3, subject)

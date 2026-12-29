@@ -23,6 +23,10 @@ export function sortHomeroomStudents(
 
 const ELECTIVES = new Set(['物理', '化学', '生物', '政治', '历史', '地理'])
 
+export function supportsGradeScore(subject: string, grade: number | null | undefined, hasData = false) {
+  return ELECTIVES.has(subject) && (grade === 2 || grade === 3 || (grade == null && hasData))
+}
+
 /** 明细表一个学科组恒两个子列：选科=原始分/等级分，其余=分数/百分位。 */
 export interface StudentSubjectGroup {
   subject: string
@@ -40,10 +44,8 @@ export function studentSubjectGroups(
 ): StudentSubjectGroup[] {
   return Array.from(new Set(subjects.map(subject => subject.replace(/_(原始|等级)$/, ''))))
     .map(subject => {
-      const paired = grade !== 1 && ELECTIVES.has(subject) && (
-        grade === 2 || grade === 3 ||
-        students.some(student => student.grade_scores?.[subject] != null)
-      )
+      const paired = supportsGradeScore(subject, grade,
+        grade == null && students.some(student => student.grade_scores?.[subject] != null))
       return { subject, paired, showPercentile: !paired }
     })
 }

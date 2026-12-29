@@ -12,7 +12,7 @@ import type {
   ScoreCoverage,
   TeachingStudentRow,
 } from './api-v1'
-import { studentSubjectGroups } from './homeroom-score-sort'
+import { studentSubjectGroups, supportsGradeScore } from './homeroom-score-sort'
 import { displayStudentId } from './student-id'
 
 const RANK_CAPABLE_TOTALS = new Set<string>(['主三门', '3+3', '五门', '九门'])
@@ -163,7 +163,8 @@ export function buildTeachingStudentsCsv(
   subject: string,
   grade?: number | null,
 ): string {
-  const showGradeScore = grade === 2 || grade === 3 || students.some((s) => s.grade_score != null)
+  const showGradeScore = supportsGradeScore(subject, grade,
+    grade == null && students.some((s) => s.grade_score != null))
   const showXuejiRank = grade === 1 || students.some((s) => s.xueji_rank != null)
 
   const header: string[] = ['姓名', '教学班', `${subject}原始分`]

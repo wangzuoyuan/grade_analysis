@@ -8,6 +8,7 @@
  * （同分同名次），不可计算时缺省显示「—」；官方质量对比集中在班级对比页；迟到回包按资源分离的序号丢弃（F11：清单与数据互不作废）。
  */
 
+import { isBaseSubject } from '@/lib/comparable-series'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import Link from 'next/link'
@@ -337,7 +338,7 @@ function ScoreBandsPanel({
       )}
       <p className="text-[10px] leading-relaxed text-slate-400">
         段口左闭右开（90 入 [90,+∞)、89.5 入 [80,90)），累计自高分段向下；缺考（原始分为空）不计入任何段与计量；
-        标准差为总体标准差（σ）；等级分（A+~E）分布见「班级对比」页官方质量卡。本卡仅本班口径，不提供年级/官方列。
+        标准差为总体标准差（σ）；选考科目的等级分（A+~E）分布见「班级对比」页官方质量卡。本卡仅本班口径，不提供年级/官方列。
         段位配色采用 Viridis 色带（matplotlib 默认色图，色盲安全）。
       </p>
     </div>
@@ -632,13 +633,14 @@ export function TeachingScores() {
     }
   }
 
+  const isCore = isBaseSubject(stats?.subject ?? scopeSubject)
   const teachingPresets = useMemo(() => {
     const activeSubject = stats?.subject ?? scopeSubject
     const isElectiveGradeSubject =
       examGrade != null &&
       examGrade !== 1 &&
       activeSubject != null &&
-      !['语文', '数学', '英语'].includes(activeSubject)
+      !isCore
     if (isElectiveGradeSubject) {
       return rangePresetsForKind('subject_grade_score').map((p) => ({
         ...p,
@@ -649,7 +651,7 @@ export function TeachingScores() {
       ...p,
       kind: 'subject_percentile' as const,
     }))
-  }, [examGrade, stats?.subject, scopeSubject])
+  }, [examGrade, stats?.subject, scopeSubject, isCore])
 
   function exportStudentsCsv() {
     const rowsToExport = filteredStudents ?? students
@@ -776,7 +778,7 @@ export function TeachingScores() {
               loading={loadingExams}
             />
           </div>
-          {examGrade !== 1 ? (
+          {examGrade !== 1 && !isCore ? (
             <div className="space-y-1">
               <span className="block text-xs font-medium text-slate-500">分数口径</span>
               <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="原始分或等级分口径">
@@ -1076,8 +1078,9 @@ export function TeachingScores() {
                       <TeachingStudentDetails
                         rows={filteredStudents}
                         grade={examGrade}
+                        isCore={isCore}
                         focusedPersonId={focusedPersonId}
-                        scoreBasis={scoreBasis}
+                        scoreBasis={isCore ? 'raw' : scoreBasis}
                         onSelectStudent={(pid) => {
                           setFocusedPersonId(pid)
                           const historyKey = markScoresHistoryReturn()

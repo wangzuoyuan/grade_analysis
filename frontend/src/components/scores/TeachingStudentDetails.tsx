@@ -11,18 +11,20 @@ import { qualityNumber, qualityPercent } from '@/lib/teaching-score-display'
 export function TeachingStudentDetails({
   rows,
   grade,
+  isCore = false,
   focusedPersonId,
   onSelectStudent,
   scoreBasis = 'raw',
 }: {
   rows: TeachingStudentRow[]
   grade: number | null
+  isCore?: boolean
   focusedPersonId?: string | null
   onSelectStudent?: (personId: string) => void
   scoreBasis?: 'raw' | 'grade'
 }) {
-  const showPercentile = grade === 1 || grade == null
-  const showGrade = grade !== 1
+  const showPercentile = isCore || grade === 1 || grade == null
+  const showGrade = !isCore && grade !== 1
   return <Table wrapperClassName="overflow-visible" className="whitespace-nowrap" aria-label="学生成绩明细">
     <TableHeader><TableRow>
       {/* 冻结列表头 z 须高于滑动表头（同排 th 统一 z-20 时按 DOM 序绘制，排最前的冻结格会被后画的滑动格盖住） */}
