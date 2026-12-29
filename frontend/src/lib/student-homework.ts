@@ -42,16 +42,16 @@ export interface StudentHomeworkResponse {
 }
 export function personalReason(reason: string | null): string {
   const labels: Record<string, string> = {
-    insufficient_evaluations: '明确评价及覆盖率达标的考试不足4场',
-    insufficient_progress_pairs: '相邻进步配对不足4组，先看逐次变化',
-    insufficient_exams: '有效配对不足4场，可先看逐场和相邻变化', homework_unchanged: '作业指标没有变化，无法判断相关',
-    achievement_unchanged: '成绩指标没有变化，无法判断相关', mixed_grades: '跨年级不可混算，请选择一个年级',
+    insufficient_evaluations: '有作业评价且覆盖达标的考试不足4场',
+    insufficient_progress_pairs: '连续两次有效考试不足4组，先看逐次变化',
+    insufficient_exams: '可对比考试不足4场，先看逐场和相邻变化', homework_unchanged: '作业提交率没有变化，无法判断关联',
+    achievement_unchanged: '成绩没有变化，无法判断关联', mixed_grades: '跨年级不可混算，请选择一个年级',
     grade_missing: '班级或考试尚未注明年级', grade_conflict: '考试与班级年级不一致，需核对',
     score_missing: '缺考或未导入有效成绩', percentile_missing: '缺少年级百分位', grade_score_missing: '缺少等级分',
-    exact_date_missing: '考试日期不完整或存在冲突', same_day_exams: '同日多场，暂不重复计入观察',
-    insufficient_homework: '考前有效作业不足3份', denominator_unknown_over_half: '应交分母不明批次过半',
+    exact_date_missing: '考试日期不完整或存在冲突', same_day_exams: '同日多场考试，暂不重复计入',
+    insufficient_homework: '考前有效作业不足3份', denominator_unknown_over_half: '超过一半作业批次未记录应交名单',
   }
-  return reason ? labels[reason] ?? reason : '已配对'
+  return reason ? labels[reason] ?? reason : '已纳入'
 }
 export function personalAchievement(point: PersonalHomeworkPoint | null): string {
   if (point?.achievement == null) return '—'

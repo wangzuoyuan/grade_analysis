@@ -178,7 +178,7 @@ function MetricResult({contrast}: {contrast: ReviewContrast}) {
     return (
       <div className="mt-2 rounded-md bg-slate-50 p-2 text-xs text-slate-500">
         <p>
-          复查对照：<span className="font-medium text-warning-700">暂不可对照（pending）</span>
+          复查对比：<span className="font-medium text-warning-700">暂无法对比（等待新成绩）</span>
         </p>
         <p className="mt-1">{contrast.note}</p>
       </div>

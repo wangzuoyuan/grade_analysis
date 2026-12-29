@@ -733,7 +733,7 @@ def test_review_completion_and_lead_time(b6_env):
     assert completion["done_n"] == 1
     assert completion["dismissed_n"] == 1
     assert completion["completion_text"] == "1/2"
-    assert "不作为干预" in completion["note"] or "因果" in completion["note"]
+    assert "不代表措施已见效" in completion["note"] or "因果" in completion["note"]
 
     lead = stats["lead_time"]
     assert lead["samples_n"] >= 1

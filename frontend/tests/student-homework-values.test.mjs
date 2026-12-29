@@ -20,7 +20,7 @@ test('个人成绩格式不把缺考变0，保留真实0等级分和百分位', 
 test('缺失指标、未知分母和不变作业给出不同解释', () => {
   assert.match(personalReason('grade_score_missing'), /等级分/)
   assert.match(personalReason('percentile_missing'), /年级百分位/)
-  assert.match(personalReason('denominator_unknown_over_half'), /分母/)
+  assert.match(personalReason('denominator_unknown_over_half'), /应交名单/)
   assert.match(personalReason('homework_unchanged'), /没有变化/)
   assert.equal(personalReason('future_reason'), 'future_reason')
 })

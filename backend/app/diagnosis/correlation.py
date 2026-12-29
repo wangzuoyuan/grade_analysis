@@ -602,17 +602,17 @@ def _base_response(ctx: WorkspaceContext, exam_name: str, window_days: int, meta
 
 def _build_note(metric_label: str, window_days: int, band_available: bool) -> str:
     band_text = (
-        "分层按该场考试的学校段位（高分/临界/薄弱，AnalysisConfig 阈值）+ 全班整体"
+        "分组按该场考试的学校段位（高分/临界/薄弱）+ 全班整体"
         if band_available
-        else "教学域无总分行，学校段位分层不可用，仅输出全班整体"
+        else "教学工作台仅含单科成绩，不按总分段位分组，仅输出全班整体"
     )
     return (
-        f"指标含义：x = 考前 {window_days} 天窗口（不含考试当日与考后作业）内的"
-        f"作业提交率（0–1，缺交数/应交数；忘带/请假/出勤等例外登记不计入分子分母，"
-        f"分母未知或无有效批次的学生不入样本）；y = {metric_label}（分数，缺考不转 0）。"
-        f"方向：r/rho 为正表示提交率越高的学生该指标分数越高，为负表示越低；"
-        f"rho 为 Spearman 秩相关（并列值取平均秩），对非线性单调关系更稳健。"
-        f"{band_text}；n<8、零方差或分母未知占比>50% 的层不输出系数。"
+        f"指标说明：横轴为考前 {window_days} 天内（不含考试当日与考后作业）的"
+        f"作业提交率（请假、忘带、出勤等不计入缺交，无应交记录的学生不参与计算）；"
+        f"纵轴为 {metric_label}（缺考不按 0 分计）。"
+        f"数值为正表示交作业越勤、成绩越高，为负表示越低；"
+        f"参考相关度采用 Spearman 秩相关，受个别极端值影响更小。"
+        f"{band_text}；人数少于 8 人、取值无变化或超过一半缺少应交名单的组不计算系数。"
         f"{NOTE_CAUSAL}"
     )
 
@@ -756,7 +756,7 @@ def exam_homework_correlation(
         )
     elif excluded_batches:
         response["caveats"].append(
-            f"{excluded_batches} 个窗口内作业批次因应交快照为空（分母未知）被整批剔除，"
+            f"{excluded_batches} 个考前作业批次因当时未记录应交名单被排除，"
             "未计入任何人的提交率"
         )
 
@@ -798,13 +798,13 @@ def exam_homework_correlation(
     response["rho"] = all_layer["rho"]
     if all_layer["status"] != "ok":
         reason_text = {
-            REASON_N_TOO_SMALL: f"配对样本数 n={all_layer['n']} < {MIN_PAIRS_N}，全班层 r/rho 不可计算",
-            REASON_ZERO_VARIANCE: "提交率或成绩零方差，全班层 r/rho 不可计算",
-            REASON_DENOMINATOR_OVER_HALF: "分母未知（无有效作业批次）的学生过半，全班层 r/rho 不可计算",
-            REASON_BAND_UNAVAILABLE: "全班层不可计算",
-            "exam_date_missing": "考试日期缺失，不可计算",
-            "no_valid_exam_score": "无有效成绩，不可计算",
-        }.get(all_layer["reason"] or "", "全班层不可计算")
+            REASON_N_TOO_SMALL: f"可对比学生仅 {all_layer['n']} 人（不足 {MIN_PAIRS_N} 人），全班暂不计算相关度",
+            REASON_ZERO_VARIANCE: "提交率或成绩几乎无变化，全班暂不计算相关度",
+            REASON_DENOMINATOR_OVER_HALF: "超过一半学生缺少应交作业记录，全班暂不计算相关度",
+            REASON_BAND_UNAVAILABLE: "全班暂无法计算",
+            "exam_date_missing": "考试日期缺失，暂无法计算",
+            "no_valid_exam_score": "无有效成绩，暂无法计算",
+        }.get(all_layer["reason"] or "", "全班暂无法计算")
         response["caveats"].append(f"不可计算：{reason_text}")
     elif all_layer["r"] is not None:
         if all_layer["r"] > 0:

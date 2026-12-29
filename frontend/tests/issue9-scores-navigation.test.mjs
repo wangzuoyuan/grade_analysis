@@ -126,15 +126,15 @@ test('教学成绩页：固定上下文、分数段点击筛人、共享快筛�
   assert.match(teachingDetailsSrc, /focusedPersonId === pid/)
 })
 
-test('班级配对对比组件展示同人交集、剔除人数、小样本、分组中位变化与组内换位单列', () => {
-  assert.match(pairedSrc, /两场可比同人/)
-  assert.match(pairedSrc, /剔除 \{String\(data\.excluded_count\)\} 人/)
+test('两次考试对比组件展示参与对比人数、未计入人数、小样本、各段变化与班内名次变化', () => {
+  assert.match(pairedSrc, /参与对比人数/)
+  assert.match(pairedSrc, /未计入 \{String\(data\.excluded_count\)\} 人/)
   assert.match(pairedSrc, /column_mismatch_count/)
   assert.match(pairedSrc, /examAOptions/)
   assert.match(pairedSrc, /examBOptions/)
-  assert.match(pairedSrc, /分组中位变化/)
-  assert.match(pairedSrc, /组内换位单列/)
-  assert.match(pairedSrc, /不判无人改善/)
+  assert.match(pairedSrc, /按前一次成绩看各段变化/)
+  assert.match(pairedSrc, /班内名次变化/)
+  assert.match(pairedSrc, /不代表成绩没进步/)
   assert.match(pairedSrc, /onSelectStudent\(String\(s\.person_id\), examB\)/)
   assert.match(homeroomSrc, /resolvePairedStudentJump\(/)
   assert.match(homeroomSrc, /if \(restore\.exam != null && studentsLoadedExam !== restore\.exam\) return/)

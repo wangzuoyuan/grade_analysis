@@ -506,8 +506,8 @@ def _review_completion_stats(db: Session, ctx: WorkspaceContext) -> dict:
         "due_records_n": int(counts.get("due_n") or 0),
         "note": (
             "复查完成率=已结案跟踪目标/全部跟踪目标（与复查列表同一查询口径）；"
-            "dismissed 单列不计入完成；完成只说明教师已回看，绝不作为干预有效性"
-            "或因果效果。"
+            "已忽略项单独统计、不计入完成；完成只说明教师已回看，不代表措施已见效"
+            "或带来提分。"
         ),
     }
 
@@ -759,10 +759,10 @@ def alert_effectiveness(db: Session, ctx: WorkspaceContext, exam_key: Optional[s
         "lead_time": _lead_time_stats(db, ctx, all_rows),
         "historical_versions": historical_versions,
         "limitations": [
-            "本页只陈述事实与既定口径，不宣称任何干预因果效果；复查后好转、"
-            "作业与成绩的相关性都不构成因果解释。",
-            "已核查分母=有当前生效反馈的提醒实例；未核查不计入占比；"
-            "分母为零时如实显示「暂无」。",
-            "漏报率只按未提醒抽查样本计，样本量小只展示事实。",
+            "本页仅陈述客观数据统计，不代表某项措施直接带来提分；复查后好转、"
+            "作业与成绩的关联均不构成因果结论。",
+            "已核查占比仅统计已有有效反馈的提醒；未核查不计入占比；"
+            "无数据时如实显示「暂无」。",
+            "漏报率只按未提醒抽查样本计算，样本量较小时仅供参考。",
         ],
     }

@@ -136,7 +136,7 @@ export function PairedComparePanel({
     }
     if (examA === examB) {
       setData(null)
-      setError('基准场与目标场不能为同一场考试，请选择两场不同考次')
+      setError('前一次和后一次不能选同一场考试，请选择两场不同考试')
       return
     }
     const req = ++reqRef.current
@@ -160,10 +160,10 @@ export function PairedComparePanel({
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ArrowLeftRight className="h-4 w-4 text-brand-500" />
-            班级两场配对对比
+            两次考试对比
           </CardTitle>
           <CardDescription>
-            至少导入两场考试后，可按同人交集比较两场绝对变化、分组中位变化与组内换位。
+            至少导入两场考试后，可比较两场都考的学生成绩变化、各段变化与班内名次变化。
           </CardDescription>
         </CardHeader>
       </Card>
@@ -177,39 +177,39 @@ export function PairedComparePanel({
           <div>
             <CardTitle className="flex items-center gap-2 text-base">
               <ArrowLeftRight className="h-4 w-4 text-brand-500" />
-              班级两场配对对比（同人交集）
+              两次考试对比（仅比两场都考的学生）
             </CardTitle>
             <CardDescription className="mt-1">
-              仅使用两场均有效的同一学生计算，公开剔除人数与小样本限制；绝对提升与分组中位变化独立于组内换位。
+              只比较两场都有有效成绩的同一批学生，缺考或只考一场的不计入；实际进退步与班内名次变化分开看。
             </CardDescription>
           </div>
-          {data?.small_sample ? <Badge variant="warning">样本&lt;5（小样本）</Badge> : null}
+          {data?.small_sample ? <Badge variant="warning">不足 5 人（仅供参考）</Badge> : null}
         </div>
         <div className="flex flex-wrap items-end gap-3 print:hidden">
           <div className="space-y-1">
-            <label className="text-xs font-medium text-slate-500">基准场（前）</label>
+            <label className="text-xs font-medium text-slate-500">前一次考试</label>
             <ExamSelect
               exams={examAOptions}
               value={examA}
               onChange={setExamA}
-              ariaLabel="配对基准考试"
+              ariaLabel="前一次考试"
               className="h-8 w-[210px] max-w-full text-xs"
             />
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-medium text-slate-500">目标场（后）</label>
+            <label className="text-xs font-medium text-slate-500">后一次考试</label>
             <ExamSelect
               exams={examBOptions}
               value={examB}
               onChange={setExamB}
-              ariaLabel="配对目标考试"
+              ariaLabel="后一次考试"
               className="h-8 w-[210px] max-w-full text-xs"
             />
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-medium text-slate-500">对比口径</label>
+            <label className="text-xs font-medium text-slate-500">对比指标</label>
             <Select value={metric} onValueChange={setMetric}>
-              <SelectTrigger className="h-8 w-[190px] text-xs" aria-label="配对对比口径">
+              <SelectTrigger className="h-8 w-[190px] text-xs" aria-label="对比指标">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -228,7 +228,7 @@ export function PairedComparePanel({
         {error ? (
           <div className="flex items-center gap-2 text-sm text-amber-700">
             <AlertCircle className="h-4 w-4 shrink-0" />
-            <span>配对对比暂不可用：{error}</span>
+            <span>暂无法对比：{error}</span>
           </div>
         ) : data == null ? (
           <Skeleton className="h-32 w-full" />
@@ -240,66 +240,66 @@ export function PairedComparePanel({
               </div>
             ) : null}
 
-            {/* 摘要指标卡：同人配对数 / 剔除人数 / 整体中位变化 / 实际改善分布 */}
+            {/* 摘要指标卡：参与对比人数 / 全班中间水平变化 / 进退步人数 / 班内名次变动 */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                <p className="text-xs text-slate-500">两场可比同人</p>
+                <p className="text-xs text-slate-500">参与对比人数</p>
                 <p className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
                   {String(data.paired_count)} 人
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  剔除 {String(data.excluded_count)} 人（仅前 {String(data.only_a_count)} / 仅后 {String(data.only_b_count)} / 均缺 {String(data.both_missing_count)}
-                  {data.column_mismatch_count ? ` / 换列 ${String(data.column_mismatch_count)}` : ''}）
+                  未计入 {String(data.excluded_count)} 人（只考前一次 {String(data.only_a_count)} / 只考后一次 {String(data.only_b_count)} / 两场均缺 {String(data.both_missing_count)}
+                  {data.column_mismatch_count ? ` / 排名方式不同 ${String(data.column_mismatch_count)}` : ''}）
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                <p className="text-xs text-slate-500">整体中位变化</p>
+                <p className="text-xs text-slate-500">全班中间水平变化</p>
                 <p className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
                   {formatSignedDelta(data.median_delta, data.unit)}
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  中位 {formatScore(data.median_a)} → {formatScore(data.median_b)}
+                  中间值 {formatScore(data.median_a)} → {formatScore(data.median_b)}
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                <p className="text-xs text-slate-500">绝对变化分布</p>
+                <p className="text-xs text-slate-500">进退步人数</p>
                 <p className="mt-1 text-sm font-semibold tabular-nums text-slate-900">
-                  <span className="text-emerald-700">升 {String(data.improved_count)}</span>
+                  <span className="text-emerald-700">进步 {String(data.improved_count)}</span>
                   {' · '}
-                  <span className="text-slate-500">平 {String(data.unchanged_count)}</span>
+                  <span className="text-slate-500">持平 {String(data.unchanged_count)}</span>
                   {' · '}
-                  <span className="text-rose-700">降 {String(data.declined_count)}</span>
+                  <span className="text-rose-700">退步 {String(data.declined_count)}</span>
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-400">按实际{data.metric_label}变化判定</p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                <p className="text-xs text-slate-500">组内换位（单列）</p>
+                <p className="text-xs text-slate-500">班内名次有变动</p>
                 <p className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
                   {String(data.rank_swap_count)} 人
                 </p>
-                <p className="mt-0.5 text-[11px] text-slate-400">仅反映组内相对位次，不判无人改善</p>
+                <p className="mt-0.5 text-[11px] text-slate-400">只看班内排名升降，不代表成绩没进步</p>
               </div>
             </div>
 
             <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">{data.summary_note}</p>
 
-            {/* 分组中位变化 */}
+            {/* 按前一次成绩看各段变化 */}
             {data.groups.length > 0 ? (
               <div className="space-y-2">
                 <h4 className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                   <TrendingUp className="h-3.5 w-3.5 text-brand-500" />
-                  分组中位变化
+                  按前一次成绩看各段变化
                 </h4>
                 <div className="overflow-x-auto rounded-lg border border-slate-200">
                   <Table className="text-xs">
                     <TableHeader>
                       <TableRow className="bg-slate-50">
-                        <TableHead>分组</TableHead>
-                        <TableHead className="text-right">配对人数</TableHead>
-                        <TableHead className="text-right">基准中位</TableHead>
-                        <TableHead className="text-right">目标中位</TableHead>
-                        <TableHead className="text-right">中位变化</TableHead>
-                        <TableHead className="text-right">升 / 平 / 降</TableHead>
+                        <TableHead>前一次分段</TableHead>
+                        <TableHead className="text-right">人数</TableHead>
+                        <TableHead className="text-right">前一次（中间值）</TableHead>
+                        <TableHead className="text-right">后一次（中间值）</TableHead>
+                        <TableHead className="text-right">变化</TableHead>
+                        <TableHead className="text-right">进步 / 持平 / 退步</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -323,15 +323,15 @@ export function PairedComparePanel({
               </div>
             ) : null}
 
-            {/* 组内换位单列 */}
+            {/* 班内名次变化 */}
             <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/40 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-xs font-semibold text-slate-700">组内换位单列（相对位次）</h4>
+                <h4 className="text-xs font-semibold text-slate-700">班内名次变化</h4>
                 <span className="text-[11px] text-slate-500">{data.rank_swap_note}</span>
               </div>
               {data.rank_swaps.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  本次配对样本中无组内名次换位（例如全员同步提升或保持原相对顺序）；是否改善请以上方「整体中位变化」与「绝对变化分布」为准。
+                  这次班内排名顺序没有变化（例如全班同步进步）；实际进退步请看上方「全班中间水平变化」和「进退步人数」。
                 </p>
               ) : (
                 <div className="overflow-x-auto">
@@ -339,11 +339,11 @@ export function PairedComparePanel({
                     <TableHeader>
                       <TableRow>
                         <TableHead>学生</TableHead>
-                        <TableHead className="text-right">基准值</TableHead>
-                        <TableHead className="text-right">目标值</TableHead>
-                        <TableHead className="text-right">绝对变化</TableHead>
-                        <TableHead className="text-right">组内名次</TableHead>
-                        <TableHead className="text-right">组内换位</TableHead>
+                        <TableHead className="text-right">前一次</TableHead>
+                        <TableHead className="text-right">后一次</TableHead>
+                        <TableHead className="text-right">成绩变化</TableHead>
+                        <TableHead className="text-right">班内名次</TableHead>
+                        <TableHead className="text-right">名次升降</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>

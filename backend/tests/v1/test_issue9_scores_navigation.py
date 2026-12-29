@@ -321,7 +321,7 @@ def test_paired_compare_uniform_gain_not_judged_no_improvement(client, issue9_se
     assert body["rank_swap_count"] == 0
     assert body["rank_swaps"] == []
     assert "无人改善" not in body["summary_note"]
-    assert "实际提升 3 人" in body["summary_note"]
+    assert "进步 3 人" in body["summary_note"]
 
 
 def test_paired_compare_blocks_rank_column_switch(client, issue9_seed, v1_seed):
@@ -381,7 +381,7 @@ def test_paired_compare_blocks_rank_column_switch(client, issue9_seed, v1_seed):
     paired_pids = {st["person_id"] for st in body["students"]}
     assert s.jia_h_id not in paired_pids
     assert paired_pids == {s.yi_h_id, s.bing_h_id}
-    assert "换列" in body["summary_note"]
+    assert "排名方式不同" in body["summary_note"]
     by_pid = {st["person_id"]: st for st in body["students"]}
     assert by_pid[s.yi_h_id]["improvement_delta"] == 10.0
     assert by_pid[s.bing_h_id]["improvement_delta"] == 20.0

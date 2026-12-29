@@ -133,10 +133,10 @@ export function AlertEffectiveness({ mode, scopeQ }: { mode: WorkspaceMode; scop
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <StatCard testId="alert-coverage" label={`提醒覆盖（已核查/全部 · ${data.rules_version}）`} value={data.totals.coverage_text} hint="未核查不计入占比" />
-            <StatCard testId="alert-helpful" label="有帮助占比（有帮助/已核查）" value={data.totals.helpful_text} hint="分母为零时显示暂无" />
-            <StatCard testId="alert-review-completion" label="复查完成率（已结案目标/全部目标）" value={data.review_completion.completion_text} hint={`dismissed ${data.review_completion.dismissed_n} 单列 · 只说明已回看，不是干预效果`} />
-            <StatCard testId="alert-lead-time" label="导入至首次响应耗时（中位数）" value={data.lead_time.median_hours != null ? `${data.lead_time.median_hours} 小时` : '暂无'} hint={`首次反馈/建档 · 样本 ${data.lead_time.samples_n} · 补录排除 ${data.lead_time.excluded_negative_n} · 缺导入时刻 ${data.lead_time.missing_import_time_n}`} />
+            <StatCard testId="alert-coverage" label={`提醒核查率（已核查/全部 · ${data.rules_version}）`} value={data.totals.coverage_text} hint="未核查不计入占比" />
+            <StatCard testId="alert-helpful" label="有帮助占比（有帮助/已核查）" value={data.totals.helpful_text} hint="暂无核查记录时显示「暂无」" />
+            <StatCard testId="alert-review-completion" label="复查完成率（已结案目标/全部目标）" value={data.review_completion.completion_text} hint={`已忽略 ${data.review_completion.dismissed_n} 项（不计入完成率）· 仅说明已回看，不代表措施已见效`} />
+            <StatCard testId="alert-lead-time" label="导入到首次处理耗时（中间值）" value={data.lead_time.median_hours != null ? `${data.lead_time.median_hours} 小时` : '暂无'} hint={`首次反馈/建档 · 样本 ${data.lead_time.samples_n} · 补录排除 ${data.lead_time.excluded_negative_n} · 缺导入时刻 ${data.lead_time.missing_import_time_n}`} />
           </div>
 
           <div className="overflow-x-auto">
@@ -156,7 +156,7 @@ export function AlertEffectiveness({ mode, scopeQ }: { mode: WorkspaceMode; scop
                 {data.rules.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="px-2 py-6 text-center text-sm text-slate-400">
-                      当前窗口暂无系统提醒（分母为零显示暂无）
+                      当前范围内暂无系统提醒
                     </td>
                   </tr>
                 ) : (
@@ -241,13 +241,13 @@ export function AlertEffectiveness({ mode, scopeQ }: { mode: WorkspaceMode; scop
           ) : null}
 
           <div className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
-            <p className="text-xs font-medium text-slate-500">口径与局限</p>
+            <p className="text-xs font-medium text-slate-500">统计说明</p>
             <ul className="mt-1 space-y-1 text-[11px] leading-4 text-slate-500">
               {data.limitations.map((item, i) => (
                 <li key={i}>· {item}</li>
               ))}
             </ul>
-            <p className="mt-1 text-[11px] text-slate-400">口径版本 {data.calc_version} · 队列 {data.queue_calc_version} · 截至 {data.as_of}</p>
+            <p className="mt-1 text-[11px] text-slate-400">统计版本 {data.calc_version} · 截至 {data.as_of}</p>
           </div>
         </>
       ) : null}

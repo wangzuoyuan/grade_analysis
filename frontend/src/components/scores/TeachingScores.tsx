@@ -903,7 +903,7 @@ export function TeachingScores() {
                         <p className="mt-2 text-xs text-slate-600">{statsCoverageText}</p>
                       ) : null}
                       <p className="mt-2 text-[10px] text-slate-400">
-                        同分同名次（min-rank）；缺考不计入均分与名次分母；名次在当前范围成员内计算，学生明细合并展示，名次为当前所选班级范围内名次。
+                        同分并列排名（如 1、2、2、4）；缺考不计入平均分与排名人数；名次在当前所选班级范围内计算。
                       </p>
                     </>
                   )}
@@ -1107,7 +1107,7 @@ export function TeachingScores() {
       {/* C2/#15：统计关联分析移入教研详情页按需展开；日常成绩页保留逐场明细直达入口。 */}
       <Card>
         <CardContent className="flex flex-col gap-2 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-sm text-slate-600">作业与成绩的统计关联分析（个人逐场配对、班级分层对照）已移入「教研 · 作业相关分析」，避免把统计共变当成教学措施效果；本页保留每场考试的逐场明细。</p>
+          <p className="text-sm text-slate-600">作业与成绩的关联分析（个人逐次变化、班级按段对比）已移入「教研 · 作业相关分析」，相关现象仅供参考，不直接等同于教学效果；本页保留每场考试的逐场明细。</p>
           <Link
             href={`/teaching/research?tab=correlation${selectedExam ? `&exam=${encodeURIComponent(selectedExam)}` : ''}`}
             className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-3 py-1.5 text-sm font-medium text-sky-700 hover:bg-sky-100"
