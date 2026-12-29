@@ -4,6 +4,8 @@ import math
 import re
 from openpyxl import load_workbook
 
+from app.analysis.definitions import BASE_SUBJECTS
+
 GRADE_LABELS = dict(zip((70,67,64,61,58,55,52,49,46,43,40),
                        ("A+","A","B+","B","B-","C+","C","C-","D+","D","E")))
 SUMMARY_WORDS = ("小计", "合计", "总计")
@@ -41,6 +43,10 @@ def numeric(value, *, ratio=False, integer=False):
     return int(n) if integer else round(n, 10)
 
 
+def uses_percentile(grade: int, subject: str) -> bool:
+    return grade == 1 or subject in BASE_SUBJECTS
+
+
 def parse(data: bytes, filename: str, grade: int, subject: str):
     wb = load_workbook(BytesIO(data), data_only=True)
     if len(wb.worksheets) != 1:
@@ -62,7 +68,9 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
             raise ValueError("明细存在重复字段列，请保留一列对应字段")
         if "score" not in cols:
             raise ValueError("缺少分数/原始分数列（补录时可以留空）")
-        if (grade == 1 and any(h in headers for h in ("原始", "原始分", "原始分数"))) or (grade != 1 and "分数" in headers):
+        if uses_percentile(grade, subject) and "grade_score" in cols:
+            raise ValueError("高一及语数英请使用年级百分位明细模板")
+        if (grade == 1 and any(h in headers for h in ("原始", "原始分", "原始分数"))) or (not uses_percentile(grade, subject) and "分数" in headers):
             raise ValueError("明细格式与所选年级不一致")
         result["kind"] = "student_scores"
         for r in range(detail_header + 1, ws.max_row + 1):
@@ -108,8 +116,8 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
     subs = [text(merged_value(header_row+1,c)) for c in range(1,ws.max_column+1)]
     if not any(t == "人数" for t in tops) or "应考" not in subs or "实考" not in subs:
         raise ValueError("质量表缺少应考/实考表头")
-    is_g1 = "平均分" in tops and "原始" not in subs
-    if is_g1 != (grade==1):
+    score_ranges = "平均分" in tops and "原始" not in subs
+    if score_ranges != uses_percentile(grade, subject):
         raise ValueError("质量表格式与所选年级不一致")
     # 仅质量表按文件基本名判类；目录名不参与，文件名优先于可选的班级类型列。
     basename = re.sub(r"\s+", "", filename.replace("\\", "/").rsplit("/", 1)[-1])
@@ -143,21 +151,21 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
         elif top in ("标准差","总分","最高分","最低分","语文","数学","英语","三大门"):
             metric_cols[{"标准差":"stddev", "总分":"score_sum", "最高分":"max_score", "最低分":"min_score",
                          "语文":"chinese_avg", "数学":"math_avg", "英语":"english_avg", "三大门":"main_three_avg"}[top]]=c
-        if is_g1 and any(top.startswith(x) for x in ("优秀人数","良好人数","合格人数","低分人数")):
+        if score_ranges and any(top.startswith(x) for x in ("优秀人数","良好人数","合格人数","低分人数")):
             band_cols.setdefault(top,{})["ratio" if sub=="比率" else "count"] = c
-        elif not is_g1:
+        elif not score_ranges:
             if sub in GRADE_LABELS.values():
                 last_band = sub
                 band_cols.setdefault(sub,{})["count"] = c
             elif sub=="比率" and last_band:
                 band_cols[last_band]["ratio"] = c
-    if not is_g1 and set(band_cols) != set(GRADE_LABELS.values()):
+    if not score_ranges and set(band_cols) != set(GRADE_LABELS.values()):
         raise ValueError("质量表须完整包含 A+ 至 E 的 11 档表头")
-    band_order=sorted(band_cols,key=lambda b:next(i for i,p in enumerate(("优秀","良好","合格","低分")) if b.startswith(p))) if is_g1 else list(GRADE_LABELS.values())
-    # 高一若表头显式标注分数段上限（如「优秀人数（150-128）」或「优秀人数（100-85）」），
+    band_order=sorted(band_cols,key=lambda b:next(i for i,p in enumerate(("优秀","良好","合格","低分")) if b.startswith(p))) if score_ranges else list(GRADE_LABELS.values())
+    # 若表头显式标注分数段上限（如「优秀人数（150-128）」或「优秀人数（100-85）」），
     # 解析为候选满分；入库前校验所有实测均分/最高分均未超出该上限。
     band_header_full_score = None
-    if is_g1 and band_order:
+    if score_ranges and band_order:
         m = re.search(r"[（(]\s*(\d+(?:\.\d+)?)\s*[-–—~]\s*(\d+(?:\.\d+)?)\s*[）)]", band_order[0])
         if m:
             hi, lo = float(m.group(1)), float(m.group(2))
@@ -190,8 +198,8 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
             fs_val = numeric(ws.cell(r, full_score_col + shift).value)
             if fs_val is not None and fs_val > 0:
                 metrics["full_score"] = fs_val
-        metrics["stddev_basis"] = "raw" if is_g1 else "unspecified"
-        metrics["band_scheme"] = "score_range" if is_g1 else "grade11"
+        metrics["stddev_basis"] = "raw" if score_ranges else "unspecified"
+        metrics["band_scheme"] = "score_range" if score_ranges else "grade11"
         metrics["bands"] = [{"label":b, **{f:numeric(ws.cell(r,c+shift).value,ratio=f=="ratio",integer=f=="count" and not summary) for f,c in band_cols[b].items()}} for b in band_order]
         expected,actual=metrics.get("expected_count"),metrics.get("actual_count")
         if expected is not None and actual is not None and actual>expected:
@@ -213,7 +221,7 @@ def parse(data: bytes, filename: str, grade: int, subject: str):
         if key not in group_coverage:
             group_coverage.append(key)
         counts = [b.get("count") for b in metrics["bands"]]
-        if not is_g1 and actual is not None and all(n is not None for n in counts) and sum(counts)!=actual:
+        if not score_ranges and actual is not None and all(n is not None for n in counts) and sum(counts)!=actual:
             result["warnings"].append(f"第 {r} 行：等级人数合计与实考不符，等级总体均分不可合并")
         # 比率分母由学校定义，按官方值保留，不用实考或应考人数反算校验。
         result["classes"].append({"class_kind":class_kind,"class_label":label,

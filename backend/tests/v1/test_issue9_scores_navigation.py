@@ -727,3 +727,15 @@ def test_rank_frequency_preserves_percentile_precision_matches_paired_compare(cl
     assert jia_freq["last_value"] == 19.96
     assert abs(jia_freq["first_last_delta"] - (-0.08)) < 1e-6
     assert jia_freq["first_last_delta"] == jia_pair["delta"]
+
+
+@pytest.mark.parametrize("grade,subject", [(2, "语文"), (3, "数学"), (2, "英语"), (1, "物理")])
+def test_paired_compare_grade_score_scope(grade, subject):
+    from app.api.analysis import _paired_metric_spec
+    from app.core.errors import InvalidScopeParam
+
+    with pytest.raises(InvalidScopeParam):
+        _paired_metric_spec(grade, f"subject_grade:{subject}")
+    assert _paired_metric_spec(grade, f"subject_pct:{subject}")["kind"] == "subject_percentile"
+    assert _paired_metric_spec(grade, f"subject:{subject}")["kind"] == "subject_score"
+    assert _paired_metric_spec(2, "subject_grade:物理")["kind"] == "subject_grade_score"

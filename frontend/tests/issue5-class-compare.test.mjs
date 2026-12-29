@@ -43,6 +43,7 @@ function loadTs(file) {
       const tsFiles = new Set([
         'lib/utils',
         'lib/class-compare',
+        'lib/comparable-series',
         'lib/teaching-score-display',
         'components/scores/shared',
         'components/scores/band-colors',

@@ -1,4 +1,5 @@
 'use client'
+import { isBaseSubject } from '@/lib/comparable-series'
 import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { platformPreview, platformConfirm, type PlatformPreview, type PlatformChange } from '@/lib/api-v1'
@@ -53,6 +54,7 @@ export function TeachingPlatformUpload() {
   const [result,setResult] = useState<Awaited<ReturnType<typeof platformConfirm>> | null>(null)
   const requestId=useRef(0)
   const fileId=files.map(f => `${f.name}:${f.size}:${f.lastModified}`).join('|')
+  const usesPercentile = scope.grade === 1 || isBaseSubject(scope.subject)
   const scopeKey=`${scope.year}:${scope.grade}:${scope.subject}:${scope.generation}`
   useEffect(() => {
     requestId.current += 1
@@ -98,10 +100,10 @@ export function TeachingPlatformUpload() {
         <label className="text-sm">考试名称<input aria-label="考试名称" className="mt-1 w-full rounded border p-2" value={name} onChange={e=>setName(e.target.value)} placeholder="明确填写本次考试名称"/></label>
         <label className="text-sm">考试日期<input aria-label="考试日期" type="date" className="mt-1 w-full rounded border p-2" value={date} onChange={e=>setDate(e.target.value)}/></label>
         <label className="text-sm">学生明细分班<select aria-label="学生明细分班" className="mt-1 w-full rounded border bg-white py-2 pl-2" value={target} onChange={e=>setTarget(e.target.value)}><option value="auto">按学号自动分到各教学班</option><option value="">仅质量表可不选</option>{scope.classes.map(c=><option key={c.class_id} value={c.class_id}>{c.label}</option>)}</select></label>
-        <label className="text-sm">导入类型<select aria-label="导入类型" className="mt-1 w-full rounded border bg-white py-2 pl-2" value={operation} onChange={e=>setOperation(e.target.value)}><option value="initial">首次导入 / 明确修订</option><option value="supplement">{scope.grade===1?'只补学籍排名、年级百分位':'只补等级分'}</option></select></label>
+        <label className="text-sm">导入类型<select aria-label="导入类型" className="mt-1 w-full rounded border bg-white py-2 pl-2" value={operation} onChange={e=>setOperation(e.target.value)}><option value="initial">首次导入 / 明确修订</option><option value="supplement">{usesPercentile?'只补学籍排名、年级百分位':'只补等级分'}</option></select></label>
       </div>
-      <p className="text-sm text-slate-500">{scope.grade===1?'明细：学号、姓名、分数、学籍排名、年级百分位。排名和百分位可留空后补。':'明细：学号、姓名、原始分数、等级分数。等级分可留空后补。'} 多个教学班的学生合并在一个文件时选「按学号自动分到各教学班」，按各自名册归班。补录不修改原始分，空白保留已有值。</p>
-      <ScoreImportTemplates mode="teaching" grade={scope.grade}/>
+      <p className="text-sm text-slate-500">{usesPercentile?'明细：学号、姓名、分数、学籍排名、年级百分位。排名和百分位可留空后补。':'明细：学号、姓名、原始分数、等级分数。等级分可留空后补。'} 多个教学班的学生合并在一个文件时选「按学号自动分到各教学班」，按各自名册归班。补录不修改原始分，空白保留已有值。</p>
+      <ScoreImportTemplates mode="teaching" grade={scope.grade} subject={scope.subject}/>
       <label className="flex items-start gap-2 text-sm text-slate-600"><input type="checkbox" className="mt-1" checked={replaceRoster} onChange={e=>setReplaceRoster(e.target.checked)}/><span>分班已变化：以本次质量表替换所提供类别的对比参照名单。未勾选时保留已有参照并补充新班；其他历史考试不变。</span></label>
       <label className="block rounded-lg border-2 border-dashed border-sky-200 bg-sky-50/40 p-6 text-sm">选择成绩明细、教学班或行政班质量分析（可多选）<input aria-label="选择教学平台成绩文件" className="mt-3 block w-full" type="file" multiple accept=".xlsx" onChange={e=>setFiles(Array.from(e.target.files??[]))}/></label>
       <p className="text-xs text-slate-500">质量表文件名包含「教学班」或「行政班」即可自动识别类别；官方统计值按表格读取，不反算比率。</p>

@@ -226,7 +226,7 @@ def allowed_subject_metrics(
     """按年级与选科制度列出单科允许的显式可比指标（原始分始终另列）。"""
     regime = selection_regime_of(grade, subject)
     options: List[Dict[str, Any]] = []
-    if regime in ("grade1_all", "senior_core"):
+    if regime in ("grade1_all", "senior_core", "core_subject"):
         options.append(
             {
                 "id": "grade_percentile",

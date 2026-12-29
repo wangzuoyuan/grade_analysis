@@ -185,7 +185,8 @@ test('作用域切换清理旧筛选且带 ?tab= 深链返回时恢复与历史�
   assert.match(homeroomSrc, /if \(!savedMatchesChosen\) \{/)
   assert.match(teachingSrc, /if \(!savedMatchesChosen\) \{/)
   assert.match(teachingSrc, /const isElectiveGradeSubject =/)
-  assert.match(teachingSrc, /!\['语文', '数学', '英语'\]\.includes\(activeSubject\)/)
+  assert.match(teachingSrc, /const isCore = isBaseSubject/)
+  assert.match(teachingSrc, /examGrade !== 1 && !isCore/)
   assert.match(homeroomSrc, /s\.first_last_delta != null/)
   // 教学侧筛选统一持久化（含清除、返回原分数段、改选常用区间）
   assert.match(teachingSrc, /function updateTeachingBandFilter\(/)
@@ -220,4 +221,10 @@ test('isScoresHistoryReturn 仅在后退回到离开时的浏览器历史条目�
 
 test('旧深链重定向保留非 ws 查询参数（如 ?tab= 与 ?exam=）', () => {
   assert.match(redirectSrc, /if \(key !== 'ws'\) forwarded\.append\(key, value\)/)
+})
+
+test('行政班去除全局分数开关，配对对比沿用明细的选科判断', () => {
+  assert.doesNotMatch(homeroomSrc, /分数口径|scoreBasis|ScoreBasis/)
+  assert.match(homeroomSrc, /subjects=\{studentGroups\}/)
+  assert.match(pairedSrc, /if \(paired\) \{\s*opts.push\(\{ value: .subject_grade:/)
 })

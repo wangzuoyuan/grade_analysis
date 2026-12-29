@@ -1,5 +1,6 @@
 'use client'
 
+import { isBaseSubject } from '@/lib/comparable-series'
 import { useEffect, useMemo, useState } from 'react'
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { AlertCircle, RefreshCw, UserRound } from 'lucide-react'
@@ -34,12 +35,12 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
   const latest = student.latest_change
   const chart = student.timeline.filter(p => p.exam_date != null).map(p => ({
     name: p.exam_name, date: p.exam_date, submission: p.homework?.submission_rate == null ? null : p.homework.submission_rate * 100,
-    achievement: p.achievement == null ? null : p.grade === 1 && p.percentile != null ? p.percentile * 100 : p.achievement,
+    achievement: p.achievement == null ? null : p.basis === 'grade_percentile' && p.percentile != null ? p.percentile * 100 : p.achievement,
   }))
   const grades = new Set(student.timeline.map(p => p.grade).filter(g => g != null))
   const mixed = grades.size > 1
-  const high1 = grades.size === 1 && grades.has(1)
-  const scoreLabel = high1 ? '年级百分位（前%，越小越好）' : '等级分'
+  const percentileBasis = student.timeline.some(p => p.basis === 'grade_percentile')
+  const scoreLabel = percentileBasis ? '年级百分位（前%，越小越好）' : '等级分'
   const missingMeasures = ['grade_score_missing', 'percentile_missing', 'grade_missing', 'grade_conflict'].filter(reason => student.excluded_reasons[reason])
   return <div className="min-w-0 space-y-4" aria-label="个人分析详情" data-testid="personal-detail">
     <div>
@@ -53,7 +54,7 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
     <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">
       {[
         ['最近成绩', personalAchievement(latest)],
-        ['较上次进步', `${signed(latest?.gain)}${latest?.gain == null ? '' : high1 ? ' 百分点' : ' 等级分'}`],
+        ['较上次进步', `${signed(latest?.gain)}${latest?.gain == null ? '' : latest.basis === 'grade_percentile' ? ' 百分点' : ' 等级分'}`],
         ['考前提交率', percent(latest?.homework?.submission_rate)],
         ['有效配对', `${student.paired_n} 场 / 共 ${student.timeline.length} 场`],
       ].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3">
@@ -74,18 +75,18 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
                 <LineChart data={chart} margin={{ top: 5, right: 8, left: -20, bottom: 0 }}>
                   <CartesianGrid stroke="#dcecf8" strokeDasharray="3 3" />
                   <XAxis dataKey="date" tick={{ fontSize: 10 }} tickFormatter={v => String(v).slice(5)} minTickGap={20} />
-                  <YAxis domain={series.field === 'submission' || high1 ? [0, 100] : ['auto', 'auto']} reversed={high1 && series.field === 'achievement'} tick={{ fontSize: 10 }} tickFormatter={v => series.field === 'submission' ? `${v}%` : high1 ? `前${v}%` : String(v)} />
-                  <Tooltip labelFormatter={(_, items) => `${items[0]?.payload?.name ?? ''} · ${items[0]?.payload?.date ?? ''}`} formatter={(v: number) => [series.field === 'submission' ? `${v.toFixed(1)}%` : high1 ? `前${v.toFixed(1)}%` : v.toFixed(1), series.label]} />
+                  <YAxis domain={series.field === 'submission' || percentileBasis ? [0, 100] : ['auto', 'auto']} reversed={percentileBasis && series.field === 'achievement'} tick={{ fontSize: 10 }} tickFormatter={v => series.field === 'submission' ? `${v}%` : percentileBasis ? `前${v}%` : String(v)} />
+                  <Tooltip labelFormatter={(_, items) => `${items[0]?.payload?.name ?? ''} · ${items[0]?.payload?.date ?? ''}`} formatter={(v: number) => [series.field === 'submission' ? `${v.toFixed(1)}%` : percentileBasis ? `前${v.toFixed(1)}%` : v.toFixed(1), series.label]} />
                   <Line type="linear" dataKey={series.field} name={series.label} stroke={series.color} strokeWidth={2} connectNulls={false} isAnimationActive={false} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
           </div>)}
       </div>
-      {high1 && <p className="text-xs text-slate-500">高一百分位图向上代表更靠前；系数使用100−前百分比，使正相关统一表示提交率较高时表现更好。进步以减少的百分位百分点表示。</p>}
+      {percentileBasis && <p className="text-xs text-slate-500">百分位图向上代表更靠前；系数使用100−前百分比，使正相关统一表示提交率较高时表现更好。进步以减少的百分位百分点表示。</p>}
     </div>}
     <div className="grid gap-2 xl:grid-cols-3">
-      <Coefficient title="提交率 × 成绩水平" value={student.correlations.submission} help="τb为正表示该生提交率较高的考试，表现也更好；高一对应前百分比更小，高二三对应等级分更高。相关不表示作业带来了提分。" />
+      <Coefficient title="提交率 × 成绩水平" value={student.correlations.submission} help="τb为正表示该生提交率较高的考试，表现也更好；百分位口径对应前百分比更小，等级分口径对应等级分更高。相关不表示作业带来了提分。" />
       <Coefficient title="提交率 × 较上次进步" value={student.correlations.progress} help="用本次考前提交率配对相邻两次考试的进步；缺考、指标缺失或跨年级时不补连。" />
       <Coefficient title="负面评价率 × 成绩水平" value={student.correlations.negative} help="τb为负表示已评价作业中负面评价较多时表现较差。仅纳入有评价≥3份且覆盖已交作业≥50%的窗口。" />
     </div>
@@ -98,7 +99,7 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
           <thead className="bg-sky-50 text-slate-600"><tr>{['考试 / 考前窗口', '成绩 / 进步', '提交率 / 分母', '评价 / 覆盖率', '配对说明'].map(h => <th key={h} className="whitespace-nowrap p-2 font-medium">{h}</th>)}</tr></thead>
           <tbody>{student.timeline.map(p => <tr key={p.exam_key} className="border-t border-slate-100 align-top text-slate-600">
             <td className="p-2"><p className="font-medium">{p.exam_name}</p><p>{p.exam_date ?? '日期不完整'}</p><p className="mt-1 text-slate-400">{p.window_start && p.window_end ? `${p.window_start} ～ ${p.window_end}` : '没有有效考前窗口'}</p>{p.window_truncated && <p className="mt-1 text-amber-700">理论窗口自 {p.window_start_untruncated} 起，与上一场重叠已截断{(p.overlap_batches ?? 0) > 0 ? `；重叠应交批次 ${p.overlap_batches} 批（${p.overlap_first_date} ～ ${p.overlap_last_date}）不计入本场` : ''}</p>}</td>
-            <td className="p-2 tabular-nums"><p>{personalAchievement(p)}</p><p className="mt-1">进步 {signed(p.gain)}{p.gain == null ? '' : p.grade === 1 ? ' 百分点' : ' 分'}</p><p className="text-slate-400">原始分 {p.raw_score == null ? '—' : p.raw_score.toFixed(1)}（参考）</p></td>
+            <td className="p-2 tabular-nums"><p>{personalAchievement(p)}</p><p className="mt-1">进步 {signed(p.gain)}{p.gain == null ? '' : p.basis === 'grade_percentile' ? ' 百分点' : ' 分'}</p><p className="text-slate-400">原始分 {p.raw_score == null ? '—' : p.raw_score.toFixed(1)}（参考）</p></td>
             <td className="p-2 tabular-nums"><p>{percent(p.homework?.submission_rate)}</p><p>{p.homework ? `${p.homework.submitted}/${p.homework.eligible} 份 · ${p.homework.days} 天` : '无有效分母'}</p><p className="text-slate-400">较上次 {signed(p.submission_change, 100)} 百分点</p>{p.homework && (p.homework.excused + p.homework.ignored > 0) && <p>排除请假/忘带/出勤 {p.homework.excused + p.homework.ignored} 份</p>}{!!p.homework?.unknown_batches && <p className="text-amber-700">分母不明 {p.homework.unknown_batches} 批</p>}</td>
             <td className="p-2 tabular-nums"><p>负面 {p.homework?.negative ?? 0} / 有评价 {p.homework?.evaluated ?? 0}</p><p>覆盖 {percent(p.homework?.evaluation_coverage)}</p><p className="text-slate-400">负面率 {percent(p.homework?.negative_rate)}</p></td>
             <td className={`p-2 ${p.pair_reason ? 'text-amber-700' : 'text-sky-700'}`}>{personalReason(p.pair_reason)}</td>
@@ -126,6 +127,7 @@ export function CorrelationCard({ mode, scopeQ, scopeSubject, generation, prefer
   const [result, setResult] = useState<{ key: string; data: StudentHomeworkResponse } | null>(null)
   const [error, setError] = useState<{ key: string; message: string } | null>(null)
   const subject = teaching ? scopeSubject ?? '' : subjectDraft
+  const upperBasis = isBaseSubject(subject) ? '年级百分位' : '等级分'
   const key = JSON.stringify([mode, scopeQ, generation, subject, windowDays, windowMode, grade, cutoff === 'parent' ? preferredExamName : null, nonce])
   useEffect(() => {
     let cancelled = false
@@ -148,12 +150,12 @@ export function CorrelationCard({ mode, scopeQ, scopeSubject, generation, prefer
   return <Card className="min-w-0" data-testid="student-homework-analysis">
     <CardHeader>
       <CardTitle>个人作业与成绩分析</CardTitle>
-      <CardDescription>查看同一个学生的多次考试：考前作业是否与成绩、进步同步变化。高一用年级百分位，高二、高三用等级分。</CardDescription>
+      <CardDescription>查看同一个学生的多次考试：考前作业是否与成绩、进步同步变化。高一全科和高二、高三语数英用年级百分位，其他选考科目用等级分。</CardDescription>
     </CardHeader>
     <CardContent className="min-w-0 space-y-5">
       <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_1fr_1fr_1.4fr_auto]">
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>分析学科</span>{teaching ? <Input value={subject || '未配置任教学科'} disabled className="h-9" /> : <select aria-label="分析学科" value={subjectDraft} onChange={e => setSubjectDraft(e.target.value)} className={selectClass}>{SUBJECTS.map(s => <option key={s}>{s}</option>)}</select>}</label>
-        <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>年级与成绩口径</span><select aria-label="分析年级" value={grade} onChange={e => setGrade(e.target.value)} className={selectClass}><option value="">按各生年级</option><option value="1">高一 · 年级百分位</option><option value="2">高二 · 等级分</option><option value="3">高三 · 等级分</option></select></label>
+        <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>年级与成绩口径</span><select aria-label="分析年级" value={grade} onChange={e => setGrade(e.target.value)} className={selectClass}><option value="">按各生年级</option><option value="1">高一 · 年级百分位</option><option value="2">高二 · {upperBasis}</option><option value="3">高三 · {upperBasis}</option></select></label>
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>提交率窗口</span><select aria-label="提交率窗口模式" value={windowMode} onChange={e => setWindowMode(e.target.value as 'fixed' | 'between_exams')} className={selectClass}><option value="fixed">考前固定窗口</option><option value="between_exams">两次考试之间</option></select></label>
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>考前窗口上限</span><select aria-label="考前窗口上限" value={windowDays} onChange={e => setWindowDays(Number(e.target.value) as 14 | 30)} className={selectClass}><option value={14}>14天</option><option value={30}>30天</option></select></label>
         <label className="min-w-0 space-y-1 text-xs text-slate-600"><span>考试范围（当前学年）</span><select aria-label="个人分析考试范围" value={cutoff} onChange={e => setCutoff(e.target.value)} className={selectClass}><option value="parent">截至上方所选考试</option><option value="all">当前学年全部考试</option></select></label>

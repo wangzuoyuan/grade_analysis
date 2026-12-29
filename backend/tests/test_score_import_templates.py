@@ -26,40 +26,46 @@ def test_downloads_are_blank_single_sheet_workbooks(template):
 
 
 @pytest.mark.parametrize("grade", [1, 2, 3])
-def test_platform_detail_download_supports_blank_supplement_and_zero(tmp_path, grade):
-    name = f"teaching-g{'1' if grade == 1 else '23'}-students"
+@pytest.mark.parametrize("subject", ["语文", "数学", "英语", "物理"])
+def test_platform_detail_download_supports_blank_supplement_and_zero(tmp_path, grade, subject):
+    percentile = grade == 1 or subject in ("语文", "数学", "英语")
+    name = f"teaching-g{'1' if percentile else '23'}-students"
     wb = load_workbook(TEMPLATES / f"{name}.xlsx")
     ws = wb.active
     for c, value in enumerate(["000TEST01", "模板测试甲", 0], 1):
         ws.cell(2, c, value)
     target = tmp_path / "details.xlsx"
     wb.save(target)
-    row = parse(target.read_bytes(), target.name, grade, "数学")["rows"][0]
+    row = parse(target.read_bytes(), target.name, grade, subject)["rows"][0]
     assert row["alias"] == "000TEST01" and row["score"] == 0
     assert row.get("grade_score") is None and row.get("xueji_rank") is None
     assert row.get("grade_percentile") is None
-    ws.cell(2, 4, 9 if grade == 1 else 64)
-    if grade == 1:
+    ws.cell(2, 4, 9 if percentile else 64)
+    if percentile:
         ws.cell(2, 5, 0.25)
     wb.save(target)
-    row = parse(target.read_bytes(), target.name, grade, "数学")["rows"][0]
+    row = parse(target.read_bytes(), target.name, grade, subject)["rows"][0]
     assert row["score"] == 0
-    if grade == 1:
+    if percentile:
+        assert row.get("grade_score") is None
         assert row["xueji_rank"] == 9 and row["grade_percentile"] == 0.25
     else:
         assert row["grade_score"] == 64
         ws.cell(2, 5, 0.023)
         wb.save(target)
-        assert parse(target.read_bytes(), target.name, grade, "数学")["rows"][0]["grade_percentile"] == 0.023
+        assert parse(target.read_bytes(), target.name, grade, subject)["rows"][0]["grade_percentile"] == 0.023
 
 
 @pytest.mark.parametrize("grade", [1, 2, 3])
-@pytest.mark.parametrize("administrative", [False, True])
-def test_platform_quality_downloads_preserve_case_and_teacher_rules(tmp_path, grade, administrative):
-    name = "teaching-g1-quality" if grade == 1 else f"teaching-g23-{'admin' if administrative else 'teaching'}-quality"
+@pytest.mark.parametrize("subject,administrative", [
+    ("语文", True), ("数学", True), ("英语", True), ("物理", False), ("物理", True),
+])
+def test_platform_quality_downloads_preserve_case_and_teacher_rules(tmp_path, grade, administrative, subject):
+    percentile = grade == 1 or subject in ("语文", "数学", "英语")
+    name = "teaching-g1-quality" if percentile else f"teaching-g23-{'admin' if administrative else 'teaching'}-quality"
     wb = load_workbook(TEMPLATES / f"{name}.xlsx")
     ws = wb.active
-    if grade == 1:
+    if percentile:
         values = ["模板班型", "TemplateAa", None, 2, 2, 0, 0, 0, 0, 0] + [0] * 8
     else:
         bands = [0] * 22
@@ -68,25 +74,39 @@ def test_platform_quality_downloads_preserve_case_and_teacher_rules(tmp_path, gr
     for c, value in enumerate(values, 1):
         ws.cell(3, c, value)
         ws.cell(4, c, value)
-    label_col = 2 if grade == 1 or administrative else 1
+    label_col = 2 if percentile or administrative else 1
     teacher_col = label_col + 1
     ws.cell(4, label_col, "TemplateaA")
     ws.cell(4, teacher_col).value = None
-    # 使用下载时保留的中文类别名；无类别关键词的教学质量表现在要求改名。
-    target = tmp_path / ("高一成绩质量分析模板.xlsx" if grade == 1 else
-                         f"高{'二' if grade == 2 else '三'}{'行政班' if administrative else '教学班'}成绩质量分析模板.xlsx")
+    # 百分位模板按表头识别，等级分模板保留下载时的中文班级类别。
+    prefix = {1: "高一", 2: "高二", 3: "高三"}[grade]
+    kind = "" if percentile else ("行政班" if administrative else "教学班")
+    target = tmp_path / f"{prefix}{kind}成绩质量分析模板.xlsx"
     wb.save(target)
-    result = parse(target.read_bytes(), target.name, grade, "数学")
+    result = parse(target.read_bytes(), target.name, grade, subject)
     expected = ["TemplateAa", "TemplateaA"]
     assert [c["class_label"] for c in result["classes"]] == expected
     assert result["classes"][0]["metrics"]["raw_avg"] == 0
     assert result["classes"][0]["metrics"]["stddev"] == 0
-    if grade != 1:
-        m = result["classes"][0]["metrics"]
+    m = result["classes"][0]["metrics"]
+    if percentile:
+        assert m["band_scheme"] == "score_range"
+        assert m.get("grade_avg") is None
+    else:
+        assert m["band_scheme"] == "grade11"
         assert (m["chinese_avg"], m["math_avg"], m["english_avg"], m["main_three_avg"]) == (91.2, 0, None, 280.7)
         assert m["grade_avg"] == 61
         b = next(b for b in result["classes"][0]["metrics"]["bands"] if b["label"] == "B")
         assert b == {"label": "B", "count": 2, "ratio": 1}
+
+
+@pytest.mark.parametrize("grade", [2, 3])
+@pytest.mark.parametrize("subject", ["语文", "数学", "英语"])
+def test_core_subjects_reject_elective_downloads(grade, subject):
+    for kind in ("students", "teaching-quality", "admin-quality"):
+        data = (TEMPLATES / f"teaching-g23-{kind}.xlsx").read_bytes()
+        with pytest.raises(ValueError, match="年级百分位" if kind == "students" else "质量表格式"):
+            parse(data, "教学班模板.xlsx", grade, subject)
 
 
 @pytest.mark.parametrize("grade", [1, 2, 3])

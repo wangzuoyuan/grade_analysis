@@ -1264,7 +1264,7 @@ export function buildTeachingStudentMetricOptions(
     description: '卷面原始分（另列查看，不与等级分或年级前百分比混在同一序列）。',
   }
 
-  if (regime === 'grade1_all' || regime === 'senior_core') {
+  if (regime === 'grade1_all' || regime === 'senior_core' || regime === 'core_subject') {
     return [percentileOpt, rawScoreOpt]
   }
   if (regime === 'senior_elective') {
@@ -1850,7 +1850,7 @@ export function buildTeachingDashboardOptions(
     const options = hasPctAvg ? [gradeOpt, rawOpt, pctOpt] : [gradeOpt, rawOpt]
     return { options, defaultOptionId: hasGradeAvg ? gradeOpt.id : rawOpt.id }
   }
-  if (regime === 'grade1_all' || regime === 'senior_core') {
+  if (regime === 'grade1_all' || regime === 'senior_core' || regime === 'core_subject') {
     const options = hasPctAvg ? [pctOpt, rawOpt] : [rawOpt, pctOpt]
     return { options, defaultOptionId: hasPctAvg ? pctOpt.id : rawOpt.id }
   }

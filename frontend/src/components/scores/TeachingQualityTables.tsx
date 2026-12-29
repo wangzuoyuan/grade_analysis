@@ -14,6 +14,7 @@
  *    学校切线标明来源，人数可追溯到对应范围，CSV 导出与页面一致。
  */
 
+import { isBaseSubject } from '@/lib/comparable-series'
 import { Fragment, useMemo, useState } from 'react'
 import {
   BarChart,
@@ -495,7 +496,8 @@ function CompareSectionCard({
   const [paperTypeFilter, setPaperTypeFilter] = useState<string>(ALL_FILTER)
   const [pageSort, setPageSort] = useState<PageSortKey>('natural')
 
-  const activeBasis: Basis = grade === 1 || isEstimated ? 'raw' : basis
+  const rawOnly = grade === 1 || isBaseSubject(data.exam.subject)
+  const activeBasis: Basis = rawOnly || isEstimated ? 'raw' : basis
   const classTypes = useMemo(
     () => Array.from(new Set(sectionRows.map((c) => c.class_type).filter((x): x is string => Boolean(x)))),
     [sectionRows],
@@ -685,14 +687,14 @@ function CompareSectionCard({
   )
   const bands = useMemo(
     () =>
-      grade === 1
+      rawOnly
         ? Array.from(new Set(filteredRows.flatMap((c) => (c.metrics.bands ?? []).map((b) => b.label))))
         : GRADE_BANDS,
-    [filteredRows, grade],
+    [filteredRows, rawOnly],
   )
   const cutlineSource =
     data.metadata.cutline_source ??
-    (grade === 1 ? '学校质量分析表分数段切线（原表）' : '学校质量分析表 11 档等级切线（A+ 至 E，原表）')
+    (rawOnly ? '学校质量分析表分数段切线（原表）' : '学校质量分析表 11 档等级切线（A+ 至 E，原表）')
 
   const hasSmallSample = computedRows.some((r) => r.smallSample) || Boolean(reference?.smallSample)
   const totalActual = computedRows.every((r) => r.actualCount != null)
@@ -742,7 +744,7 @@ function CompareSectionCard({
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2 print:hidden">
-            {!isEstimated && grade !== 1 ? (
+            {!isEstimated && !rawOnly ? (
               <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 text-xs">
                 <button
                   type="button"
@@ -1040,9 +1042,9 @@ function CompareSectionCard({
                     <TableHead rowSpan={2}>班级</TableHead>
                     <TableHead rowSpan={2}>任课教师</TableHead>
                     <TableHead colSpan={2} className="text-center">人数</TableHead>
-                    <TableHead colSpan={grade === 1 ? 1 : 2} className="text-center">平均分</TableHead>
+                    <TableHead colSpan={rawOnly ? 1 : 2} className="text-center">平均分</TableHead>
                     <TableHead rowSpan={2} className="text-right">标准差</TableHead>
-                    {grade === 1 &&
+                    {rawOnly &&
                       ['单科总分', '最高分', '最低分'].map((label) => (
                         <TableHead key={label} rowSpan={2} className="text-right">
                           {label}
@@ -1050,7 +1052,7 @@ function CompareSectionCard({
                       ))}
                     {bands.length > 0 && (
                       <TableHead colSpan={bands.length * 2} className="text-center">
-                        {grade === 1 ? '分数段人数及比率（原表切线）' : '等级人数及比率（原表切线）'}
+                        {rawOnly ? '分数段人数及比率（原表切线）' : '等级人数及比率（原表切线）'}
                       </TableHead>
                     )}
                   </TableRow>
@@ -1058,7 +1060,7 @@ function CompareSectionCard({
                     <TableHead className="text-right">应考</TableHead>
                     <TableHead className="text-right">实考</TableHead>
                     <TableHead className="text-right">原始</TableHead>
-                    {grade !== 1 && <TableHead className="text-right">等级</TableHead>}
+                    {!rawOnly && <TableHead className="text-right">等级</TableHead>}
                     {bands.map((label) => (
                       <Fragment key={label}>
                         <TableHead className="text-right">{label}</TableHead>
@@ -1086,7 +1088,7 @@ function CompareSectionCard({
                       <TableCell className="text-right tabular-nums">
                         {qualityNumber(c.metrics.raw_avg)}
                       </TableCell>
-                      {grade !== 1 && (
+                      {!rawOnly && (
                         <TableCell className="text-right tabular-nums">
                           {qualityNumber(c.metrics.grade_avg)}
                         </TableCell>
@@ -1101,7 +1103,7 @@ function CompareSectionCard({
                       >
                         {qualityNumber(c.metrics.stddev)}
                       </TableCell>
-                      {grade === 1 &&
+                      {rawOnly &&
                         [c.metrics.score_sum, c.metrics.max_score, c.metrics.min_score].map(
                           (v, i) => (
                             <TableCell key={i} className="text-right tabular-nums">

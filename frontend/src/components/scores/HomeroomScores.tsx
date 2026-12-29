@@ -117,7 +117,6 @@ import {
   type DistributionSection,
   type DistributionSource,
   type HomeroomPrimaryTab,
-  type ScoreBasisMode,
 } from './scores-navigation'
 import { StudentScoreRadar, type RadarExamRow } from '@/components/students/StudentScoreRadar'
 import tableStyles from './homeroom-tables.module.css'
@@ -683,7 +682,6 @@ export function HomeroomScores() {
   const [tabExplicit, setTabExplicit] = useState<boolean>(legacyResolved != null)
   const [distSource, setDistSource] = useState<DistributionSource>(legacyResolved?.distSource ?? 'class')
   const [distSection, setDistSection] = useState<DistributionSection>(legacyResolved?.distSection ?? 'bands')
-  const [scoreBasis, setScoreBasis] = useState<ScoreBasisMode>('raw')
   const [showFrequencyAdvanced, setShowFrequencyAdvanced] = useState(false)
   const [activeBandFilter, setActiveBandFilter] = useState<ActiveBandFilter | null>(null)
   const [focusedPersonId, setFocusedPersonId] = useState<string | null>(null)
@@ -805,7 +803,6 @@ export function HomeroomScores() {
           ? saved.distSection
           : 'bands',
       )
-      setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
       setActiveBandFilter(saved.activeBandFilter ?? null)
       setFocusedPersonId(saved.focusedPersonId ?? null)
       pendingRestoreRef.current = {
@@ -846,7 +843,6 @@ export function HomeroomScores() {
     if (!saved) {
       setActiveBandFilter(null)
       setFocusedPersonId(null)
-      setScoreBasis('raw')
       setDistSource('class')
       setDistSection('bands')
       pendingRestoreRef.current = null
@@ -862,7 +858,6 @@ export function HomeroomScores() {
         ? saved.distSection
         : 'bands',
     )
-    setScoreBasis(saved.scoreBasis === 'raw' || saved.scoreBasis === 'grade' ? saved.scoreBasis : 'raw')
     setActiveBandFilter(saved.activeBandFilter ?? null)
     setFocusedPersonId(saved.focusedPersonId ?? null)
     pendingRestoreRef.current = {
@@ -1186,7 +1181,6 @@ export function HomeroomScores() {
       tab: HomeroomPrimaryTab
       distSource: DistributionSource
       distSection: DistributionSection
-      scoreBasis: ScoreBasisMode
       activeBandFilter: ActiveBandFilter | null
       focusedPersonId: string | null
       exam: string | null
@@ -1197,7 +1191,6 @@ export function HomeroomScores() {
         tab: overrides?.tab ?? activeTab,
         distSource: overrides?.distSource ?? distSource,
         distSection: overrides?.distSection ?? distSection,
-        scoreBasis: overrides?.scoreBasis ?? scoreBasis,
         activeBandFilter:
           overrides?.activeBandFilter !== undefined ? overrides.activeBandFilter : activeBandFilter,
         focusedPersonId:
@@ -1208,7 +1201,7 @@ export function HomeroomScores() {
         returnHistoryKey: overrides?.returnHistoryKey ?? null,
       })
     },
-    [scopeSig, selectedExam, activeTab, distSource, distSection, scoreBasis, activeBandFilter, focusedPersonId],
+    [scopeSig, selectedExam, activeTab, distSource, distSection, activeBandFilter, focusedPersonId],
   )
 
   function filterStudentsFromBand(
@@ -1396,7 +1389,7 @@ export function HomeroomScores() {
         </div>
       </div>
 
-      {/* 固定上下文栏：考试、学年、班级范围与原始分/等级分口径（筛选控件不参与打印，U01） */}
+      {/* 固定上下文栏：考试、学年、班级范围（筛选控件不参与打印，U01） */}
       <Card className="sticky top-0 z-30 border-slate-200/90 bg-white/95 backdrop-blur print:hidden">
         <CardContent className="flex flex-wrap items-end gap-3 py-3">
           <ScoreYearPicker />
@@ -1424,37 +1417,6 @@ export function HomeroomScores() {
               </Badge>
             </div>
           ) : null}
-          <div className="space-y-1">
-            <span className="block text-xs font-medium text-slate-500">分数口径</span>
-            <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="原始分或等级分口径">
-              <button
-                type="button"
-                onClick={() => {
-                  setScoreBasis('raw')
-                  persistHomeroomState({ scoreBasis: 'raw' })
-                }}
-                className={cn(
-                  'rounded px-2.5 py-1 text-xs font-medium transition-colors',
-                  scoreBasis === 'raw' ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500 hover:text-slate-700',
-                )}
-              >
-                原始分
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setScoreBasis('grade')
-                  persistHomeroomState({ scoreBasis: 'grade' })
-                }}
-                className={cn(
-                  'rounded px-2.5 py-1 text-xs font-medium transition-colors',
-                  scoreBasis === 'grade' ? 'bg-white text-brand-700 shadow-sm' : 'text-slate-500 hover:text-slate-700',
-                )}
-              >
-                等级分
-              </button>
-            </div>
-          </div>
           <p className="text-xs text-slate-400">
             缺考显示「—」，不计入均分与有效数；筛选与页签自动记忆。
           </p>
@@ -2513,9 +2475,8 @@ export function HomeroomScores() {
                     exams={exams ?? []}
                     selectedExam={selectedExam}
                     scopeQ={scopeQ}
-                    subjects={subjectCols}
+                    subjects={studentGroups}
                     totalTypes={totalCols}
-                    scoreBasis={scoreBasis}
                     onSelectStudent={(pid, targetExamKey) => {
                       const jump = resolvePairedStudentJump({
                         personId: pid,

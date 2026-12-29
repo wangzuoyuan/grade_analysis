@@ -34,7 +34,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { cn } from '@/lib/utils'
 import { ExamSelect } from './ExamSelect'
 import { formatScore } from './shared'
-import type { ScoreBasisMode } from './scores-navigation'
+import type { StudentSubjectGroup } from '@/lib/homeroom-score-sort'
 
 export interface PairedMetricOption {
   value: string
@@ -53,15 +53,13 @@ export function PairedComparePanel({
   scopeQ,
   subjects,
   totalTypes,
-  scoreBasis,
   onSelectStudent,
 }: {
   exams: ExamSummary[]
   selectedExam: string | null
   scopeQ: AnalysisScopeQuery
-  subjects: string[]
+  subjects: StudentSubjectGroup[]
   totalTypes: string[]
-  scoreBasis: ScoreBasisMode
   onSelectStudent?: (personId: string, targetExamKey?: string | null) => void
 }) {
   const metricOptions = useMemo<PairedMetricOption[]>(() => {
@@ -72,21 +70,18 @@ export function PairedComparePanel({
         opts.push({ value: `total_rank:${tt}`, label: `${tt}总分（名次）` })
       }
     }
-    for (const subj of subjects) {
-      if (scoreBasis === 'grade') {
-        opts.push({ value: `subject_grade:${subj}`, label: `${subj}（等级分）` })
-        opts.push({ value: `subject:${subj}`, label: `${subj}（原始分）` })
-      } else {
-        opts.push({ value: `subject:${subj}`, label: `${subj}（原始分）` })
-        opts.push({ value: `subject_grade:${subj}`, label: `${subj}（等级分）` })
+    for (const { subject, paired } of subjects) {
+      opts.push({ value: `subject:${subject}`, label: `${subject}（原始分）` })
+      if (paired) {
+        opts.push({ value: `subject_grade:${subject}`, label: `${subject}（等级分）` })
       }
-      opts.push({ value: `subject_pct:${subj}`, label: `${subj}（年级前%）` })
+      opts.push({ value: `subject_pct:${subject}`, label: `${subject}（年级前%）` })
     }
     if (opts.length === 0) {
       opts.push({ value: 'total:主三门', label: '主三门总分（分数）' })
     }
     return opts
-  }, [subjects, totalTypes, scoreBasis])
+  }, [subjects, totalTypes])
 
   const defaultExamA = useMemo(() => {
     if (exams.length < 2) return null

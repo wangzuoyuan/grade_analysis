@@ -74,8 +74,10 @@ test('个人卡走独立逐人端点，拒绝班级系数与迟到响应', () =>
   assert.match(card, /student\.timeline/)
 })
 
-test('个人分析显示年级固定口径、配对分母与评价覆盖', () => {
-  assert.match(card, /高一用年级百分位，高二、高三用等级分/)
+test('个人分析显示年级与学科口径、配对分母与评价覆盖', () => {
+  assert.match(card, /isBaseSubject\(subject\) \? '年级百分位' : '等级分'/)
+  assert.match(card, /p.basis === 'grade_percentile' && p.percentile != null \? p.percentile \* 100/)
+  assert.match(card, /reversed=\{percentileBasis && series.field === 'achievement'\}/)
   assert.match(card, /不含考试当日与考后作业/)
   assert.match(card, /提交率 × 较上次进步/)
   assert.match(card, /负面评价率 × 成绩水平/)

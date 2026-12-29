@@ -2104,6 +2104,8 @@ def _paired_metric_spec(grade: int, metric: str) -> Dict[str, Any]:
             "avail_metric_kind": "raw_score",
         }
     if prefix == "subject_grade":
+        if grade not in (2, 3) or key not in ELECTIVE_SUBJECTS:
+            raise InvalidScopeParam("仅高二、高三选考科目支持等级分", details={"metric": metric})
         return {
             "kind": "subject_grade_score",
             "key": key,
