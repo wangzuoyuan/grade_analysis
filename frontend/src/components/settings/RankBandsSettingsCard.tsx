@@ -162,7 +162,7 @@ export function RankBandsSettingsCard() {
         return
       }
       setEditing(false)
-      setNotice('名次分段已保存，名次段计算与对话助手即时采用新口径')
+      setNotice('名次分段已保存，全站统计与 AI 助手将立即按新标准生效')
       reload()
     } catch {
       setActionError(networkError())
@@ -217,7 +217,7 @@ export function RankBandsSettingsCard() {
             长期名次分段
           </CardTitle>
           <CardDescription>
-            重点关注段位与名次段计算的长期口径（全局生效，对话助手同口径）；
+            重点关注段位与名次段的长期分段标准（全站与 AI 助手同步生效）；
             学校默认三段为高分 1–80、临界 400–500、薄弱 501+。
           </CardDescription>
         </div>
@@ -266,7 +266,7 @@ export function RankBandsSettingsCard() {
 
             {editing && config ? (
               <div className="rounded-lg border border-brand-200 bg-brand-50/40 px-3 py-3">
-                <p className="text-xs font-medium text-slate-500">修改长期名次分段（名次口径：年级名次）</p>
+                <p className="text-xs font-medium text-slate-500">修改长期名次分段（按年级名次划分）</p>
                 <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   {BAND_FIELDS.map((field) => (
                     <div key={field.key} className="space-y-1">
@@ -347,7 +347,7 @@ export function RankBandsSettingsCard() {
               <p className="flex items-start gap-2 text-xs text-slate-500">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-500" aria-hidden="true" />
                 成绩分析里的「排名区间筛选」等临时查询可任填区间，仅作用于当次查询，
-                不会写入此长期配置；诊断阈值（偏科、进退步等）另有独立口径，不在本卡修改。
+                不会写入此长期配置；偏科、进退步等提醒阈值在下方单独设置，不在本卡修改。
               </p>
             </div>
           </>

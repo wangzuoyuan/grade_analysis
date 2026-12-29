@@ -206,13 +206,13 @@ def explain_comparable_mismatch(
             col_b = ref_b.split(":", 1)[1]
             label_a = RANK_COLUMN_LABELS.get(col_a, col_a)
             label_b = RANK_COLUMN_LABELS.get(col_b, col_b)
-            reasons.append(f"排名取值列切换（{label_a} → {label_b}），参照群体不同")
+            reasons.append(f"两次排名方式不同（{label_a} → {label_b}），排名范围不一致")
         else:
-            reasons.append("参照群体或筛选范围变化")
+            reasons.append("排名范围或筛选范围变化")
     if a.get("metric") != b.get("metric") or a.get("unit") != b.get("unit"):
         reasons.append("指标或单位不同")
     if not reasons:
-        reasons.append("口径标识不一致")
+        reasons.append("对比标准不一致")
     return "；".join(reasons)
 
 
@@ -425,8 +425,8 @@ def build_scope_rank_meta(
         "fallback_used": False,
         "tie_rule": TIE_RULE_MIN_RANK,
         "note": (
-            f"按{rank_column_label}列在{population_label}内排序，"
-            f"有效分母 {int(denominator)} 人，{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}"
+            f"按{rank_column_label}在{population_label}内排序，"
+            f"实考 {int(denominator)} 人，{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}"
         ),
     }
 
@@ -482,7 +482,7 @@ def compare_year_rank_details(
             "direction": None,
             "direction_label": None,
             "text": "—",
-            "reason": f"排名取值列切换（{from_label} → {to_label}），参照群体不同，不计算名次变化",
+            "reason": f"两次排名方式不同（{from_label} → {to_label}），暂不直接比较名次变化",
         }
 
     return compare_comparable_values(

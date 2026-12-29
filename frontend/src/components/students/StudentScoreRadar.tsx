@@ -350,7 +350,7 @@ export function RadarTooltipContent({
         ))}
       </ul>
       <p className="mt-1.5 border-t border-slate-100 pt-1 text-[10px] text-slate-400">
-        坐标仅为绘图位置，不代表年级中位；请以原值单位为准。
+        坐标仅用于同图绘图，不代表年级中位；请以原值单位为准。
       </p>
     </div>
   )
@@ -800,8 +800,8 @@ export function StudentScoreRadar({
       )}
 
       <p className="text-[10px] leading-relaxed text-slate-400">
-        轴值已统一换算为 0–100 位次分（仅为绘图坐标，不代表年级中位；禁止按多边形面积下综合能力结论）：年级前% 轴 = 100 − 前%，等级分轴 =（等级分 − 40）÷ 30 × 100（如 55 等级分映射坐标 50，原值仍为 55 等级分 C+）
-        {totalLabels.length > 0 ? `；总分轴为${totalLabels.join('、')}口径，悬浮显示第 N 名` : ''}。缺考和未录入不画零点。
+        各科坐标已换算到 0–100 便于同图对比（仅为绘图位置，不代表年级中位，也不能按多边形面积评价综合能力）：年级前% 轴 = 100 − 前%，等级分轴 =（等级分 − 40）÷ 30 × 100（如 55 等级分映射坐标 50，原值仍为 55 等级分 C+）
+        {totalLabels.length > 0 ? `；总分轴为${totalLabels.join('、')}，悬停显示第 N 名` : ''}。缺考和未录入处不画零点。
       </p>
     </div>
   )

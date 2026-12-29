@@ -21,7 +21,7 @@ export function homeworkScopeQuery(filter: WorkspaceFilter): HomeworkScopeQuery 
 
 /** 提交率展示：不可计算时给确定文案，绝不显示百分比（H03：不推断其余全交）。 */
 export function formatSubmissionRate(rate: number | null, unavailable: boolean): string {
-  if (unavailable || rate == null) return '无法计算（无可靠分母）'
+  if (unavailable || rate == null) return '无法计算（未记录应交名单）'
   return `${(rate * 100).toFixed(1)}%`
 }
 
@@ -64,7 +64,7 @@ export function correlationDirectionLabel(direction: string | null): string {
 /** 两工作台的作业域说明（容器头与空态复用）。 */
 export function homeworkDomainNote(mode: WorkspaceMode, scopeSubject: string | null): string {
   if (mode === 'homeroom') {
-    return '行政班全科作业，以及关联教学班的任教学科作业（经共享投影，成员为关联交集）'
+    return '行政班全科作业，以及已关联教学班共享过来的任教学科作业'
   }
   return `任教学科（${scopeSubject ?? '解析中…'}）作业；其他学科不进入教学工作台`
 }

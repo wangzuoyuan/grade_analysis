@@ -80,9 +80,10 @@ test('Issue #5：分开行政班官方、教学班官方与任教班样本自算
   assert.match(html,/行政班与教学班包含同一批学生（同人重叠）/, '同时存在两类班时必须提示同人重叠并分开展示')
   assert.match(html,/行政班官方质量对比/, '行政班官方独立成卡')
   assert.match(html,/教学班官方质量对比/, '教学班官方独立成卡')
-  assert.match(html,/任教班样本自算对比（非全级）/, '任教班样本估算独立成卡并标明非全级')
+  assert.match(html,/任教班自算对比（非全级）/, '任教班样本估算独立成卡并标明非全级')
   assert.match(html,/中位数/, '任教班样本自算卡展示中位数')
-  assert.match(html,/中间 50%（P25–P75）/, '任教班样本自算卡展示中间 50% 区间')
+  assert.match(html,/>中间 50%</, '任教班样本自算卡展示中间 50% 区间')
+  assert.doesNotMatch(html,/中间 50%（25%–75% 百分位）/, '中间 50% 列头不再冗长')
   assert.match(html,/<details/, '极值、标准差与官方原表细项默认折叠')
   assert.match(html,/aria-label="质量分析表"/, '折叠区内保留完整官方原表')
   assert.doesNotMatch(html,/>语文<|>数学<|>英语<|>三大门<|>280\.7<|>91\.2</,'不展示跨学科语数英三大门列')
@@ -112,11 +113,11 @@ test('Issue #5：切线堆叠条按班类严格隔离（行政班合计仅含行
   const html=render(TeachingQualityTables,{data:banded,grade:2})
   // 行政班 2 行 + 本组切线合计 = 3 条轨道；教学班 2 行（无官方汇总且无互斥证据 → 不出合计）= 2 条轨道；共 5 条
   assert.equal((html.match(/rounded-full bg-slate-100/g)??[]).length,5)
-  assert.match(html,/本组切线合计（切线人数 39 人）/, '行政班合计仅含行政班 19+20=39 人，绝不叠算教学班')
+  assert.match(html,/本组合计（共 39 人）/, '行政班合计仅含行政班 19+20=39 人，绝不叠算教学班')
   assert.match(html,/实考人数加权均分：74\.00/, '10 人 90 分 + 40 人 70 分按实考加权得 74')
   assert.match(html,/均 74<\/span>/, '行政班合计均分为加权 74')
-  assert.match(html,/学校切线来源：学校质量分析表 11 档等级切线|学校切线分布（学校质量分析表 11 档等级切线/, '学校切线必须标明来源')
-  assert.match(html,/教学班无同范围官方汇总且未证实人群互斥/, '教学班无互斥证据时拒绝直接合并总体均分')
+  assert.match(html,/分段标准来源：按学校质量分析表 11 档等级|学校原表分段人数（按学校质量分析表 11 档等级/, '学校分段必须标明来源')
+  assert.match(html,/暂不合并计算总体均分：教学班缺少同范围官方汇总，且各班可能存在重复学生/, '教学班无互斥证据时拒绝直接合并总体均分')
 })
 
 test('堆叠条交互契约：Radix 悬浮 150ms、同等级跨行联动高亮、白色细分隔线、Viridis 按等级总数取色',()=>{

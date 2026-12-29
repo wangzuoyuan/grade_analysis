@@ -27,7 +27,7 @@ export function MetricFill({ factId, mode }: {factId: number; mode: WorkspaceMod
   }
   return <div className="my-2 space-y-2">
     <Button variant="outline" size="sm" disabled={busy} onClick={() => run()}>预览补齐缺失指标</Button>
-    {preview && <div className="rounded border border-sky-200 p-2"><p>从{preview.source_domain === 'homeroom' ? '班主任' : '教学'}来源补齐：{Object.entries(preview.changes).map(([f, v]) => f === 'grade_score' ? `等级分 ${v}` : `年级百分位 ${(v <= 1 ? v * 100 : v).toFixed(1)}%`).join('、')}</p><p>原始分相同，只补本域空白指标并保留来源记录。</p><Button className="mt-2" size="sm" disabled={busy} onClick={() => run(true)}>确认补齐指标</Button></div>}
+    {preview && <div className="rounded border border-sky-200 p-2"><p>从{preview.source_domain === 'homeroom' ? '班主任' : '教学'}来源补齐：{Object.entries(preview.changes).map(([f, v]) => f === 'grade_score' ? `等级分 ${v}` : `年级百分位 ${(v <= 1 ? v * 100 : v).toFixed(1)}%`).join('、')}</p><p>原始分相同，只补齐当前工作台的空白项并保留来源记录。</p><Button className="mt-2" size="sm" disabled={busy} onClick={() => run(true)}>确认补齐指标</Button></div>}
     {error && <p role="alert" className="text-rose-700">{error}</p>}
   </div>
 }

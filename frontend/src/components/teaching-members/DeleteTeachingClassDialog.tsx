@@ -58,7 +58,7 @@ export function DeleteTeachingClassDialog({ item, onClose, onDeleted }: {
               <li>教学成绩 {impact.score_count} 条</li>
               <li>作业批次 {impact.homework_count} 份、逐人记录 {impact.submission_count} 条</li>
               <li>作业统计排除设置 {impact.exclusion_count} 条</li>
-              <li>班级关联 {impact.link_count} 条、学生配对 {impact.pair_count} 条</li>
+              <li>班级关联 {impact.link_count} 条、学生关联 {impact.pair_count} 条</li>
             </ul>
           </div>
           <p className="text-xs leading-6 text-slate-600">学生身份、学号和个人档案保留；其他班级、其他学年和班主任工作台的数据保留。全年级考试及官方质量参照表保留，仅解除其中 {impact.reference_count} 处管理班引用。相关操作凭据 {impact.invalidated_operations} 个将失效（含相关换届撤销），相关聊天 {impact.closed_sessions} 个将关闭。</p>

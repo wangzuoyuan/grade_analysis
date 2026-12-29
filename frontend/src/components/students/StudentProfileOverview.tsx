@@ -154,7 +154,7 @@ export function ProfileAttention({ mode, personId, scope, exams, examKey }: Prof
               </ul>
               <Link className="mt-2 inline-block font-medium text-brand-700 underline"
                 href={studentReportHref(mode, personId, scope, 'teacher', evidenceAnchor)}>
-                查看教师报告与证据
+                查看学情报告
               </Link>
             </details>
           )}
@@ -182,7 +182,7 @@ export function RecentProfileExams({ mode, exams, subjects, academicYearId }: {
           role="region" aria-label="最近三场成绩表" tabIndex={0}>
           <table className="w-full text-left text-sm">
             <thead><tr className="border-b text-slate-700">
-              <th scope="col" className="p-2">学科 / 口径</th>
+              <th scope="col" className="p-2">学科 / 指标</th>
               {recent.map((exam) => <th scope="col" key={exam.exam_key} className="p-2 font-medium">{exam.exam_label}</th>)}
             </tr></thead>
             <tbody>

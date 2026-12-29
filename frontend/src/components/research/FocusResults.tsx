@@ -49,7 +49,7 @@ function StudentRow({student, outcome, mode, excluded = false}: {student: FocusS
           )}
         </div>
       ) : null}
-      {student.timeline.length > 0 && <details className="mt-3"><summary className="cursor-pointer text-xs text-brand-700">历次走势与证据</summary>
+      {student.timeline.length > 0 && <details className="mt-3"><summary className="cursor-pointer text-xs text-brand-700">历次走势与详情</summary>
         <div className="mt-2 h-36 w-64" role="img" aria-label={`${student.name}所选区间历次成绩走势，缺考保留断点`}>
           <ResponsiveContainer width="100%" height="100%"><LineChart data={student.timeline} margin={{top: 8, right: 10, bottom: 0, left: 0}}>
             <XAxis dataKey="exam_name" tick={{fontSize: 10}} interval="preserveStartEnd"/><YAxis reversed={outcome.metric_unit !== 'grade_score'} tick={{fontSize: 10}} width={38}/>
@@ -60,7 +60,7 @@ function StudentRow({student, outcome, mode, excluded = false}: {student: FocusS
       </details>}
     </TableCell>
     <TableCell className="min-w-[120px] align-top"><div className="text-xs text-slate-500">{student.follow_up_count > 0 ? `${student.follow_up_count} 条跟进记录` : '尚未建档跟进'}</div>
-      <Link href={profileHref(student.person_id, undefined, mode)} className="mt-3 inline-block rounded-md border border-sky-200 px-2 py-1.5 text-xs font-medium text-brand-700 hover:bg-sky-50">{student.follow_up_count > 0 ? '查看／继续跟进' : '查看证据／建立跟进'}</Link>
+      <Link href={profileHref(student.person_id, undefined, mode)} className="mt-3 inline-block rounded-md border border-sky-200 px-2 py-1.5 text-xs font-medium text-brand-700 hover:bg-sky-50">{student.follow_up_count > 0 ? '查看／继续跟进' : '查看详情／建立跟进'}</Link>
     </TableCell>
   </TableRow>
 }
@@ -72,7 +72,7 @@ export function FocusResults({outcome, mode = 'homeroom'}: {outcome: FocusOutcom
       ['入选学生', outcome.selected_n], ['可比学生', outcome.comparable_n], ['已改善（保留）', outcome.summary.improved_n], ['需要进一步核查', outcome.summary.needs_check_n], ['暂不可比', outcome.excluded_n],
     ].map(([label,value]) => <div key={String(label)} className="rounded-xl border border-slate-100 bg-white px-4 py-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-2xl font-semibold text-slate-800">{value}<span className="ml-1 text-xs font-normal text-slate-500">人</span></p></div>)}</div>
     <div className="text-xs leading-6 text-slate-500">
-      <p>{outcome.membership_basis === 'exam_anchor' ? `按 ${outcome.from_exam} 当时的历史类型口径固定名单（任一命中即纳入，事实可并列；已改善者仍保留）` : `按 ${outcome.as_of} 当前历史类型口径选人，回看历史走势`} · 名单范围为当前在册学生</p>
+      <p>{outcome.membership_basis === 'exam_anchor' ? `按 ${outcome.from_exam} 时的情况固定名单（后续好转的同学仍保留在名单内）` : `按 ${outcome.as_of} 当前情况选人，回看之前的走势`} · 仅限当前在册学生</p>
       <p>{outcome.from_exam}（{outcome.from_exam_date ?? '日期不足'}）→ {outcome.to_exam}（{outcome.to_exam_date ?? '日期不足'}）</p>
       {outcome.threshold != null && <p>变化阈值：{outcome.threshold} {outcome.metric_unit === 'rank' ? '名' : outcome.metric_unit === 'percentile' ? '个百分点' : '分'}；小于阈值仍展示实际变化。{outcome.threshold_provisional ? '此阈值暂定，尚未用历史分布校准。' : ''}</p>}
       {outcome.metric === 'problem:imbalance' && <p>短板差距＝单科年级前百分位－本人主三门百分位；差距缩小时，还需核对单科是否退步。</p>}

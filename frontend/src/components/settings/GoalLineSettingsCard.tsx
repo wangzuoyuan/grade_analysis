@@ -100,7 +100,7 @@ function lineTitle(line: GoalLineVersion): string {
   const meta = metricMeta(line.metric)
   const subject = line.subject ? `${line.subject}·` : ''
   const scope = line.source === 'school' ? '学校公布' : '教师自定'
-  return `${scope} ${subject}${meta.label} ${line.line_value}（临界带 ${line.band_width}）`
+  return `${scope} ${subject}${meta.label} ${line.line_value}（接近达标范围 ${line.band_width}）`
 }
 
 interface FormState {
@@ -257,7 +257,7 @@ export function GoalLineSettingsCard() {
     if (error) return error
     const value = Number(form.line_value)
     const band = Number(form.band_width || '0')
-    if (!Number.isFinite(band) || band < 0) return '临界带宽度须为非负数字'
+    if (!Number.isFinite(band) || band < 0) return '接近达标范围须为非负数字'
     if (form.valid_from && form.valid_to && form.valid_from > form.valid_to) {
       return '有效期开始不得晚于结束'
     }
@@ -290,10 +290,10 @@ export function GoalLineSettingsCard() {
     try {
       if (editing?.mode === 'edit') {
         await updateGoalLine(mode, editing.line.id, scopeQ, payload)
-        setNotice(`已保存为目标线第 ${editing.line.version_no + 1} 版（历史版本保留可查）`)
+        setNotice(`已保存修改（第 ${editing.line.version_no + 1} 次记录，历史记录保留可查）`)
       } else {
         await createGoalLine(mode, scopeQ, payload)
-        setNotice('目标线已创建；名单与档案自本线生效期起显示跨线状态')
+        setNotice('目标线已创建；名单与档案自本线生效期起显示达标变化')
       }
       setEditing(null)
       reload()
@@ -307,7 +307,7 @@ export function GoalLineSettingsCard() {
   async function toggleEnabled(line: GoalLineItem, enabled: boolean) {
     if (!enabled) {
       const ok = window.confirm(
-        `确认停用「${lineTitle(line)}」？停用后不再产生任何达标/临界标签，历史版本保留可查。`,
+        `确认停用「${lineTitle(line)}」？停用后不再产生任何达标或接近达标标签，历史记录保留可查。`,
       )
       if (!ok) return
     }
@@ -353,7 +353,7 @@ export function GoalLineSettingsCard() {
         measures: followupMeasures.trim(),
         review_date: followupDate,
       })
-      setNotice(`已转为跟进（记录 #${result.id}），快照保存了判定时的原版本与历次距离`)
+      setNotice(`已转为跟进（记录 #${result.id}），已保留判定时的目标线和历次差距以便复查`)
       setFollowup(null)
       setFollowupMeasures('')
       setFollowupDate('')
@@ -376,9 +376,9 @@ export function GoalLineSettingsCard() {
             目标线（可选）
           </CardTitle>
           <CardDescription>
-            学校公布或教师自定的同口径目标线：按需启用、按版本保存，停用后不再产生临界标签。
-            未设目标时不产生任何达标/临界名单，成绩导入、趋势与跟进不受影响；
-            长期名次分段等业务分段不自动升级成个人目标。
+            学校公布或教师自定的目标线：可随时启用或停用，修改后自动保留历史记录。
+            未设目标时不产生任何达标名单，成绩导入、趋势与跟进不受影响；
+            长期名次分段不会自动变成个人目标。
           </CardDescription>
         </div>
         <div className="flex items-center gap-2 print:hidden">
@@ -408,7 +408,7 @@ export function GoalLineSettingsCard() {
         {editing ? (
           <div className="rounded-lg border border-brand-200 bg-brand-50/40 px-3 py-3">
             <p className="text-xs font-medium text-slate-500">
-              {editing.mode === 'create' ? '新建目标线（版本 1）' : `修改目标线（将追加为第 ${editing.line.version_no + 1} 版，旧版本保留）`}
+              {editing.mode === 'create' ? '新建目标线' : `修改目标线（将记为第 ${editing.line.version_no + 1} 次记录，旧记录保留）`}
               {mode === 'teaching' && scope?.subject ? ` · 科目固定为当前任教学科：${scope.subject}` : ''}
             </p>
             {editing.mode === 'edit' && editing.line.metric !== metric && (
@@ -416,7 +416,7 @@ export function GoalLineSettingsCard() {
                 {editing.line.metric === 'grade_score' && !allowGradeScore
                   ? '当前年级或科目不支持原来的等级分目标。'
                   : '目标指标已更改。'}
-                请按{metricMeta(metric).label}重新填写线值。临界带宽度留空表示不设置临界带。
+                请按{metricMeta(metric).label}重新填写线值。接近达标范围留空表示不设置。
               </p>
             )}
             <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -437,7 +437,7 @@ export function GoalLineSettingsCard() {
               </label>
               {mode === 'homeroom' ? (
                 <label className="space-y-1 text-xs text-slate-600">
-                  适用科目（空 = 主三门总分口径）
+                  适用科目（留空表示主三门总分）
                   <Input className="h-9" value={form.subject} maxLength={32} placeholder="如：数学"
                     onChange={(e) => changeScope({ ...form, subject: e.target.value })} />
                 </label>
@@ -448,10 +448,10 @@ export function GoalLineSettingsCard() {
                   onChange={(e) => setForm({ ...form, line_value: e.target.value })} />
               </label>
               <label className="space-y-1 text-xs text-slate-600">
-                临界带宽度（同单位，0=无）
+                接近达标范围（同单位，0=不设）
                 <Input type="number" step="0.01" min="0" className="h-9" value={form.band_width}
                   onChange={(e) => setForm({ ...form, band_width: e.target.value })} />
-                <span className="block text-[10px] text-slate-400">线内侧相邻带宽：距线不超过带宽记「临界带内」</span>
+                <span className="block text-[10px] text-slate-400">未达标但距目标线不超过此范围，记为「接近达标」</span>
               </label>
               <label className="space-y-1 text-xs text-slate-600">
                 来源
@@ -523,7 +523,7 @@ export function GoalLineSettingsCard() {
             </div>
             <div className="mt-3 flex gap-2">
               <Button type="button" size="sm" onClick={() => void saveForm()} disabled={busy || !form.line_value.trim()}>
-                保存{editing.mode === 'edit' ? '为新版本' : ''}
+                保存{editing.mode === 'edit' ? '修改' : ''}
               </Button>
               <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)} disabled={busy}>
                 取消
@@ -596,12 +596,12 @@ export function GoalLineSettingsCard() {
                           {(historyBy[line.lineage_key] ?? []).length > 0 ? (
                             <div className="mb-3">
                               <p className="flex items-center gap-1 text-xs font-medium text-slate-500">
-                                <History className="h-3.5 w-3.5" /> 版本历史（复查可追溯原版本）
+                                <History className="h-3.5 w-3.5" /> 修改历史（复查时可查看当时的目标线）
                               </p>
                               <ul className="mt-1 space-y-1">
                                 {(historyBy[line.lineage_key] ?? []).map((v) => (
                                   <li key={v.id} className="rounded-md border border-slate-100 bg-slate-50 px-2 py-1 text-xs text-slate-600">
-                                    v{v.version_no} · {metricMeta(v.metric).label} {v.line_value} · 临界带 {v.band_width} · {v.source === 'school' ? '学校公布' : '教师自定'} · 有效期 {windowLabel(v)} · {v.enabled ? '启用' : '停用'} · {v.created_at?.slice(0, 19).replace('T', ' ') ?? DASH}
+                                    v{v.version_no} · {metricMeta(v.metric).label} {v.line_value} · 接近达标范围 {v.band_width} · {v.source === 'school' ? '学校公布' : '教师自定'} · 有效期 {windowLabel(v)} · {v.enabled ? '启用' : '停用'} · {v.created_at?.slice(0, 19).replace('T', ' ') ?? DASH}
                                   </li>
                                 ))}
                               </ul>
@@ -685,7 +685,7 @@ export function GoalLineSettingsCard() {
                             </div>
                           ) : (
                             <p className="text-xs text-slate-400">
-                              本线已停用：不产生任何达标/临界名单；历史版本可在上方追溯。
+                              本线已停用：不再产生达标名单；历史记录可在上方查看。
                             </p>
                           )}
                         </div>
@@ -715,7 +715,7 @@ export function GoalLineSettingsCard() {
                   </label>
                 </div>
                 <p className="mt-1 text-[10px] text-slate-400">
-                  跟进快照保存判定时的目标线原版本与历次离线距离，复查时可追溯。
+                  转跟进时会自动保留判定时的目标线和历次差距，方便后续复查。
                 </p>
                 <div className="mt-2 flex gap-2">
                   <Button type="button" size="sm" onClick={() => void submitFollowup()} disabled={busy}>确认转跟进</Button>
@@ -727,7 +727,7 @@ export function GoalLineSettingsCard() {
             <div className="rounded-lg border border-dashed border-slate-200 px-3 py-3">
               <p className="flex items-start gap-2 text-xs text-slate-500">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-500" aria-hidden="true" />
-                {summary?.boundary_note ?? '边界规则：等于线即算达标；临界带=线内侧相邻带宽。'}
+                {summary?.boundary_note ?? '规则：达到或超过目标线即算达标；未达标但差值在设定范围内的记为「接近达标」。'}
               </p>
             </div>
           </>

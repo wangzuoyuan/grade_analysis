@@ -746,7 +746,7 @@ def homeroom_class_averages(
                 "official_total_ranks": "学校原表校名次（原表提供时单独列示）",
                 "subject_ranks": "系统按同班型单科均分降序计算（同分同名次）",
             },
-            "cutline_source": "原表总分及格率/高分率/低分率按学校导入切线定义",
+            "cutline_source": "原表总分及格率、高分率、低分率沿用学校原表标准",
         },
         current_class_num=admin_class.class_num,
         rows=rows_out,
@@ -1894,7 +1894,7 @@ def homeroom_bands(
         )
     if metric != "total":
         raise BandsNotComputable(
-            "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
+            "段位按年级名次划分，当前范围暂无名次数据，无法计算"
         )
 
     avail = val.evaluate_exam_availability(
@@ -1912,7 +1912,7 @@ def homeroom_bands(
     ]
     if not ranked:
         raise BandsNotComputable(
-            "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
+            "段位按年级名次划分，当前范围暂无名次数据，无法计算"
         )
 
     config = get_band_config(db)
@@ -2224,7 +2224,7 @@ def homeroom_paired_compare(
     key_b = events.resolve_stable_exam_key(db, ctx, exam_b)
     if key_a == key_b:
         raise InvalidScopeParam(
-            "基准场与目标场不能为同一场考试，请选择两场不同考次进行配对对比",
+            "前一次和后一次不能为同一场考试，请选择两场不同考试进行对比",
             details={"exam_a": exam_a, "exam_b": exam_b, "exam_key": key_a},
         )
     spec = _paired_metric_spec(_homeroom_grade(db, ctx), metric)
@@ -2244,6 +2244,18 @@ def homeroom_paired_compare(
         total_type=spec["avail_total"],
         metric_kind=spec["avail_metric_kind"],
     )
+    dates_a = avail_a.scope.exam_dates
+    dates_b = avail_b.scope.exam_dates
+    if dates_a and dates_b and min(dates_a) > max(dates_b):
+        raise InvalidScopeParam(
+            "前一次考试日期晚于后一次考试，请按时间先后顺序选择（前一次早于后一次）",
+            details={
+                "exam_a": exam_a,
+                "exam_b": exam_b,
+                "exam_a_date": min(dates_a).isoformat(),
+                "exam_b_date": max(dates_b).isoformat(),
+            },
+        )
     union_ids = sorted(
         set(avail_a.scope.applicable_member_ids) | set(avail_b.scope.applicable_member_ids)
     )
@@ -2351,9 +2363,9 @@ def homeroom_paired_compare(
         return round(med, 4) if (spec["kind"] == "subject_percentile" and is_delta) else round(med, 2)
 
     tier_defs = (
-        [("high", "基线高分组"), ("mid", "基线中段组"), ("low", "基线后段组")]
+        [("high", "前 1/3（靠前）"), ("mid", "中间 1/3（中等）"), ("low", "后 1/3（靠后）")]
         if len(ordered_by_a) >= 6
-        else [("all", "全部配对同人")]
+        else [("all", "全部对比学生")]
     )
     groups: List[PairedCompareGroupSummary] = []
     for tier_key, tier_label in tier_defs:
@@ -2386,30 +2398,30 @@ def homeroom_paired_compare(
     median_delta = _fmt_median([raw_by_pid[s.person_id][2] for s in students], is_delta=True)
     small_sample = len(students) < 5
     small_sample_note = (
-        "两场可比同人不足 5 人（小样本），中位变化与分组结果仅供参考。"
+        "两场均有该项有效成绩的学生不足 5 人，个人成绩变化的中位数与各段结果仅供参考。"
         if small_sample
         else None
     )
     if not students:
         if column_mismatch_count > 0:
             summary_note = (
-                f"两场考试有 {column_mismatch_count} 人因名次来源列切换（学籍排名 ↔ 年级排名）已断线剔除，"
-                "当前无同口径可比学生。"
+                f"两场考试有 {column_mismatch_count} 人因排名方式不同（学籍排名 ↔ 年级排名）暂不直接对比，"
+                "当前无可对比学生。"
             )
         else:
-            summary_note = "两场考试在该口径下没有同时有效的可比学生，无法计算配对变化。"
+            summary_note = "两场考试在该指标下没有同时有有效成绩的学生，无法对比变化。"
     else:
         sign = "+" if (median_delta or 0) > 0 else ""
         mismatch_note = (
-            f"（含名次换列断线剔除 {column_mismatch_count} 人）"
+            f"（含排名方式不同未计入 {column_mismatch_count} 人）"
             if column_mismatch_count > 0
             else ""
         )
         summary_note = (
-            f"配对可比 {len(students)} 人（剔除 {excluded_count} 人{mismatch_note}），"
-            f"中位变化 {sign}{median_delta}{spec['unit']}，"
-            f"实际提升 {improved_count} 人、持平 {unchanged_count} 人、下降 {declined_count} 人；"
-            f"组内换位 {len(rank_swaps)} 人（单列，不作为是否改善的判定依据）。"
+            f"参与对比 {len(students)} 人（未计入 {excluded_count} 人{mismatch_note}），"
+            f"个人成绩变化中位数 {sign}{median_delta}{spec['unit']}，"
+            f"进步 {improved_count} 人、持平 {unchanged_count} 人、退步 {declined_count} 人；"
+            f"对比组内名次变动 {len(rank_swaps)} 人（仅在参与对比学生内部排序，仅供参考，实际进退步以成绩变化为准）。"
         )
 
     revisions = [

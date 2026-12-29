@@ -606,7 +606,7 @@ def test_links_preview_no_business_writes_and_no_auto_pairing(client, seed):
     assert {b["person_id"] for b in diff["homeroom_only"]} == {seed.bing_h}
     assert {b["person_id"] for b in diff["teaching_only"]} == {seed.ding_t}
     # 同裸号候选只出现在 warning 文本，供人工确认
-    assert "不自动配对" in body["warning"]
+    assert "不自动关联" in body["warning"]
 
     after = _contract_table_counts()
     assert after["import_batch"] == before["import_batch"] + 1  # 仅台账行

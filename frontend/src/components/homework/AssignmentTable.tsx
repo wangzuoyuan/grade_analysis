@@ -1449,7 +1449,7 @@ function AssignmentDetailView({
           detail.correction_mode !== 'manual' ? (
             <Badge variant="outline" className="border-sky-200 bg-sky-50 text-[11px] font-normal text-sky-800">
               试卷订正 · v{String(detail.source_paper_version_no)}·r{String(detail.source_paper_revision ?? 1)}
-              {detail.snapshot_version != null ? `（快照 v${String(detail.snapshot_version)}）` : ''}
+              {detail.snapshot_version != null ? `（第 ${String(detail.snapshot_version)} 版）` : ''}
             </Badge>
           ) : detail.source === 'correction' ? (
             <Badge variant="outline" className="text-[11px] font-normal">
@@ -1656,7 +1656,7 @@ function AssignmentDetailView({
           data-testid="removed-correction-students-section"
         >
           <div className="mb-1.5 font-medium text-amber-900">
-            已移出应交名单的学生（仅查历史题单，不计入应交人数与提交率分母，共 {String(detail.removed_correction_students?.length ?? 0)} 人）
+            已移出应交名单的学生（仅查历史题单，不计入应交人数与提交率统计，共 {String(detail.removed_correction_students?.length ?? 0)} 人）
           </div>
           <div className="flex flex-wrap gap-2">
             {(detail.removed_correction_students ?? []).map((rs) => (
@@ -1682,7 +1682,7 @@ function AssignmentDetailView({
                 ) : null}
                 <span className="text-[11px] tabular-nums text-slate-500">
                   归档 {String(rs.removed_item_count)} 题
-                  {rs.removed_at_revision != null ? `（快照 v${String(rs.removed_at_revision)}）` : ''}
+                  {rs.removed_at_revision != null ? `（第 ${String(rs.removed_at_revision)} 版）` : ''}
                 </span>
               </div>
             ))}

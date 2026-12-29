@@ -113,7 +113,7 @@ test('段位分布恢复：按明细名次现算三段阈值，仅总分口径�
   assert.match(homeroomScores, /duanweiReqRef\.current/, '独立请求序号（F11，与名次段分布分开）')
   assert.match(homeroomScores, /duanweiUnavailable/, '区分 409 不可算与其他错误')
   assert.match(homeroomScores, /err instanceof ApiV1Error && err\.status === 409/, '409 判定基于状态码')
-  assert.match(homeroomScores, /段位不可计算（无名次口径）/, '不可计算提示卡文案在场')
+  assert.match(homeroomScores, /暂无排名数据，无法划分段位/, '不可计算提示卡文案在场')
   assert.match(homeroomScores, /学籍=1（闵中学籍）取学籍排名、学籍非1取年级排名、学籍未采集取学籍排名/, '学籍选列口径脚注在场')
   // 指标选项仅总分（单科无名次恒 409，不再提供）
   assert.match(homeroomScores, /duanweiOptions[\s\S]*?__total__\$\{t\.total_type\}/, '口径选项仅总分')

@@ -663,7 +663,7 @@ function RankBandsPanel({ data }: { data: HomeroomRankBandsResponse }) {
         </Table>
       </div>
       <p className="text-[11px] text-slate-400">
-        {data.cutline_source ?? '学校原表名次段切线'} · {data.population_scope ?? '全年级合计人数可追溯至上方各班行人数'}。
+        {data.cutline_source ?? '按学校原表名次段'} · {data.population_scope ?? '全年级合计人数可追溯至上方各班行人数'}。
       </p>
     </div>
   )
@@ -1874,7 +1874,7 @@ export function HomeroomScores() {
                             <CardTitle>名次段分布（学校原表）</CardTitle>
                             <CardDescription>
                               {rankBands != null && rankBands.classes.length > 0
-                                ? `${rankBands.exam_name} · ${rankBands.total_type} 口径 · 全年级 ${String(rankBands.grade_bands.reduce((sum, b) => sum + b.count, 0))} 人；分段按导入的名次段表。`
+                                ? `${rankBands.exam_name} · ${rankBands.total_type}总分 · 全年级 ${String(rankBands.grade_bands.reduce((sum, b) => sum + b.count, 0))} 人；分段按导入的名次段表。`
                                 : '按导入的《3+3总分名次段》《主三门名次段》表展示各班名次段人数。'}
                             </CardDescription>
                           </div>
@@ -1883,7 +1883,7 @@ export function HomeroomScores() {
                               value={rankBandsMetric ?? rankBands.total_type ?? undefined}
                               onValueChange={setRankBandsMetric}
                             >
-                              <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="名次段口径">
+                              <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="名次段总分类型">
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
@@ -1934,7 +1934,7 @@ export function HomeroomScores() {
                             </div>
                             {duanweiOptions.length > 0 ? (
                               <Select value={activeDuanwei ?? undefined} onValueChange={setBandMetric}>
-                                <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="段位口径">
+                                <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="段位依据">
                                   <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
@@ -1954,9 +1954,9 @@ export function HomeroomScores() {
                               <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-3">
                                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
                                 <div>
-                                  <p className="text-sm font-medium text-slate-600">段位不可计算（无名次口径）</p>
+                                  <p className="text-sm font-medium text-slate-600">暂无排名数据，无法划分段位</p>
                                   <p className="mt-0.5 text-xs text-slate-400">
-                                    当前口径的学生没有名次数据；导入带排名的成绩明细表后可计算。
+                                    当前所选总分缺少名次数据；导入带排名的成绩明细表后即可显示。
                                   </p>
                                 </div>
                               </div>
@@ -1971,7 +1971,7 @@ export function HomeroomScores() {
                               <Skeleton className="h-32 w-full" />
                             ) : duanweiDisplayBands.length === 0 ? (
                               <p className="py-6 text-center text-sm text-slate-500">
-                                当前口径暂无段位数据（该场可能全部缺考或尚未导入）。
+                                当前暂无段位数据（该场可能全部缺考或尚未导入）。
                               </p>
                             ) : (
                               /* 2026-10-23 + Issue #9：悬浮展示名单，点击区间筛人；完整显示累计、其他有名次与无名次 */

@@ -207,10 +207,10 @@ export function CorrectionStudentSheet({
       >
         <SheetHeader className="border-b border-slate-200 px-6 py-4">
           <SheetTitle className="flex flex-wrap items-center gap-2 text-base">
-            <span>{(isCurrentTargetLoaded ? data?.name : null) ?? studentNameHint ?? '学生'} · 订正题单快照</span>
+            <span>{(isCurrentTargetLoaded ? data?.name : null) ?? studentNameHint ?? '学生'} · 个人订正题单</span>
             {isCurrentTargetLoaded && data ? (
               <Badge variant="outline" className="text-[11px] font-normal">
-                快照 v{String(data.snapshot_version)}
+                第 {String(data.snapshot_version)} 版
                 {data.source_paper_version_no != null && data.source_paper_revision != null
                   ? ` · 原卷 v${String(data.source_paper_version_no)}·r${String(data.source_paper_revision)}`
                   : ''}
@@ -226,7 +226,7 @@ export function CorrectionStudentSheet({
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-500">
               <Loader2 className="h-4 w-4 animate-spin" />
-              正在读取布置时的题单快照…
+              正在加载个人订正题单…
             </div>
           ) : null}
 
@@ -258,8 +258,8 @@ export function CorrectionStudentSheet({
                   {data.removed_from_expected || data.submission_status === 'removed' ? (
                     <span className="text-[11px] text-amber-700">
                       {data.historical_submission_status
-                        ? `移出前：${homeworkStatusLabel(data.historical_submission_status)} · 不计入分母`
-                        : '已不计入应交名单与统计分母'}
+                        ? `移出前：${homeworkStatusLabel(data.historical_submission_status)} · 不计入应交统计`
+                        : '已不计入应交名单与提交率统计'}
                     </span>
                   ) : null}
                   {data.attendance ? <Badge variant="outline">{data.attendance}</Badge> : null}
@@ -368,7 +368,7 @@ export function CorrectionStudentSheet({
               {(data.removed_items.length > 0 || data.revision_history.length > 0) ? (
                 <details className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs">
                   <summary className="cursor-pointer font-medium text-slate-700">
-                    历史记录（移出题目 {String(data.removed_items.length)} · 快照版本 {String(data.revision_history.length)}）
+                    历史记录（移出题目 {String(data.removed_items.length)} · 调整记录 {String(data.revision_history.length)} 次）
                   </summary>
                   <div className="mt-2 space-y-2">
                     {data.removed_items.length > 0 ? (
@@ -379,17 +379,17 @@ export function CorrectionStudentSheet({
                             <span className="font-medium text-slate-800">{rm.label}</span>
                             {' · '}原分 {formatScoreNum(rm.score_snapshot)}/{formatScoreNum(rm.max_points_snapshot)}
                             {' · '}原改对态：{itemStatusText(rm.correction_status)}
-                            {rm.removed_at_revision != null ? ` · 于快照 v${String(rm.removed_at_revision)} 移出` : ''}
+                            {rm.removed_at_revision != null ? ` · 于第 ${String(rm.removed_at_revision)} 版移出` : ''}
                           </div>
                         ))}
                       </div>
                     ) : null}
                     <div className="space-y-1">
-                      <div className="text-[11px] font-medium text-slate-600">快照修订日志：</div>
+                      <div className="text-[11px] font-medium text-slate-600">题单调整记录：</div>
                       {data.revision_history.map((rev) => (
                         <div key={rev.snapshot_version} className="text-[11px] text-slate-500">
-                          v{String(rev.snapshot_version)}（{rev.action === 'created' ? '首次布置' : '核分同步'}）
-                          · 试卷 r{String(rev.source_paper_revision)}
+                          第 {String(rev.snapshot_version)} 版（{rev.action === 'created' ? '首次布置' : '核分同步'}）
+                          · 试卷第 {String(rev.source_paper_revision)} 次核对
                           {rev.created_at ? ` · ${rev.created_at.slice(0, 16).replace('T', ' ')}` : ''}
                         </div>
                       ))}

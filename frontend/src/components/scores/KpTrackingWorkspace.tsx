@@ -448,7 +448,7 @@ export function KpTrackingWorkspace({
             </h1>
             <p className="text-xs text-slate-500">
               {matrix?.subject ? `${matrix.subject} · ` : ''}
-              用已确认的标准主考点串联不同试卷，按实际考查日期回看证据
+              用已确认的标准主考点串联不同试卷，按实际考查日期回看历次表现
             </p>
           </div>
         </div>
@@ -631,7 +631,7 @@ export function KpTrackingWorkspace({
               <CardDescription>
                 {loadingMatrix
                   ? '正在加载跨考试矩阵…'
-                  : `共 ${String(matrix?.rows.length ?? 0)} 个标准知识点 × ${String(matrix?.exams.length ?? 0)} 场考试（按日期升序，点击已考查单元格下钻原卷与上次可比证据）`}
+                  : `共 ${String(matrix?.rows.length ?? 0)} 个标准知识点 × ${String(matrix?.exams.length ?? 0)} 场考试（按日期升序，点击已考查单元格查看原卷题目与历次对比）`}
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -794,17 +794,17 @@ export function KpTrackingWorkspace({
           {/* 下钻原卷与上次可比证据面板 */}
           {loadingEvidence ? (
             <Card>
-              <CardContent className="py-4 text-xs text-slate-500">正在加载原卷与跨场对比证据…</CardContent>
+              <CardContent className="py-4 text-xs text-slate-500">正在加载原卷题目与历次对比…</CardContent>
             </Card>
           ) : evidence ? (
             <Card className="border-sky-200 bg-sky-50/20" data-slot="kp-evidence-panel">
               <CardHeader className="pb-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <CardTitle className="text-base">
-                    原卷与跨场对比证据 · {evidence.kp.canonical_name}（{evidence.kp.kp_code}）
+                    原卷题目与历次对比 · {evidence.kp.canonical_name}（{evidence.kp.kp_code}）
                   </CardTitle>
                   <Button size="sm" variant="ghost" onClick={() => setEvidence(null)}>
-                    关闭证据面板
+                    关闭详情
                   </Button>
                 </div>
                 <CardDescription>
@@ -889,7 +889,7 @@ export function KpTrackingWorkspace({
                               {evidence.current.cognitive_actions.join('/') || '未标'}
                             </div>
                             <div>
-                              难度证据：{evidence.current.difficulty_evidences.join('；') || '未标'}
+                              难度说明：{evidence.current.difficulty_evidences.join('；') || '未标'}
                             </div>
                             <div>
                               {evidence.mode === 'class' ? '有效总得分/有效总满分：' : '实得/有效满分：'}
@@ -927,7 +927,7 @@ export function KpTrackingWorkspace({
                       </div>
                     ) : (
                       <div className="mt-1 text-slate-600">
-                        本场为该标准知识点的首次考查记录，仅展示当次原卷证据（不构造趋势、不自动创建任务）。
+                        本场为该标准知识点的首次考查记录，仅展示当次原卷题目与得分情况（不构造趋势、不自动创建任务）。
                       </div>
                     )}
                   </div>
@@ -939,10 +939,10 @@ export function KpTrackingWorkspace({
                     <TableHeader>
                       <TableRow>
                         <TableHead className="whitespace-nowrap">题号 / 原卷位置</TableHead>
-                        <TableHead className="whitespace-nowrap">题型 / 考查动作</TableHead>
-                        <TableHead className="whitespace-nowrap">难度证据</TableHead>
+                        <TableHead className="whitespace-nowrap">题型 / 考查方式</TableHead>
+                        <TableHead className="whitespace-nowrap">难度说明</TableHead>
                         <TableHead className="whitespace-nowrap">实得分</TableHead>
-                        <TableHead className="whitespace-nowrap">满分与来源证据</TableHead>
+                        <TableHead className="whitespace-nowrap">满分与出处</TableHead>
                         <TableHead className="whitespace-nowrap">有效人数</TableHead>
                         {evidence.mode === 'student' ? (
                           <TableHead className="whitespace-nowrap">学生作答</TableHead>
@@ -1315,7 +1315,7 @@ export function KpTrackingWorkspace({
                         <TableHead className="whitespace-nowrap">题号 / 原列</TableHead>
                         <TableHead className="whitespace-nowrap">D3 原文本 / 建议</TableHead>
                         <TableHead className="whitespace-nowrap">主考点（计分唯一）</TableHead>
-                        <TableHead className="whitespace-nowrap">考查动作 / 难度证据</TableHead>
+                        <TableHead className="whitespace-nowrap">考查方式 / 难度说明</TableHead>
                         <TableHead className="whitespace-nowrap">操作</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -1386,7 +1386,7 @@ export function KpTrackingWorkspace({
                                     },
                                   }))
                                 }
-                                placeholder="考查动作（如：综合计算）"
+                                placeholder="考查方式（如：综合计算）"
                                 className="w-40 rounded border border-slate-200 px-2 py-1 text-xs"
                               />
                               <input
@@ -1401,7 +1401,7 @@ export function KpTrackingWorkspace({
                                     },
                                   }))
                                 }
-                                placeholder="难度证据（如：压轴/中档）"
+                                placeholder="难度说明（如：压轴/中档）"
                                 className="w-40 rounded border border-slate-200 px-2 py-1 text-xs"
                               />
                             </TableCell>

@@ -29,14 +29,14 @@ const LAYER_ORDER = ['all', 'high_score', 'critical', 'weak'] as const
 
 function layerReason(reason: string | null): string {
   const labels: Record<string, string> = {
-    n_too_small: '覆盖分层配对少于 8 对，不输出系数',
-    zero_variance: '提交率或成绩零方差，不输出系数',
-    denominator_unknown_over_half: '分母未知学生过半，不输出系数',
-    band_unavailable: '教学域无总分行，段位层不可用',
-    exam_date_missing: '考试日期缺失，整体不可计算',
-    no_valid_exam_score: '该场无有效成绩，整体不可计算',
+    n_too_small: '该段可对比学生不足 8 人，暂不计算',
+    zero_variance: '提交率或成绩完全相同（无差异），无法计算相关系数',
+    denominator_unknown_over_half: '超过一半学生缺少应交名单，暂不计算',
+    band_unavailable: '教学工作台仅含单科成绩，不按总分段位分组',
+    exam_date_missing: '考试日期缺失，暂无法计算',
+    no_valid_exam_score: '该场无有效成绩，暂无法计算',
   }
-  return reason ? labels[reason] ?? reason : '已配对'
+  return reason ? labels[reason] ?? reason : '已纳入'
 }
 
 export function ClassCorrelationCard({ mode, scopeQ, scopeSubject, examNames }: {
@@ -75,8 +75,8 @@ export function ClassCorrelationCard({ mode, scopeQ, scopeSubject, examNames }: 
 
   return <Card className="min-w-0" data-testid="class-correlation-card">
     <CardHeader>
-      <CardTitle>班级提交率 × 成绩（分层对照）</CardTitle>
-      <CardDescription>同一场考试里，考前提交率较高的学生成绩是否也较高。分层展示，配对少于 8 对的层不输出系数；这只是统计共变，不表示缺交拖了成绩，也不据此增减作业。</CardDescription>
+      <CardTitle>班级作业提交与成绩对比（按成绩段）</CardTitle>
+      <CardDescription>看同一场考试里，考前交作业越勤的学生成绩是否也越高。按成绩段分别统计，不足 8 人的段不计算；仅反映同步变化，不表示缺交拖了成绩，也不据此增减作业。</CardDescription>
     </CardHeader>
     <CardContent className="space-y-4">
       <div className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_auto]">
@@ -101,21 +101,29 @@ export function ClassCorrelationCard({ mode, scopeQ, scopeSubject, examNames }: 
             const layer = data.layers[key]
             return <div key={key} className={`min-w-0 rounded-lg border p-3 ${layer.status === 'ok' ? 'border-sky-100 bg-sky-50/40' : 'border-slate-100 bg-slate-50'}`}>
               <h4 className="text-sm font-medium text-slate-700">{layer.label}</h4>
-              <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800">
-                {layer.status === 'ok' && layer.r != null ? `r = ${layer.r.toFixed(3)}` : '不可计算'}
+              <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800" title="Pearson 相关系数 r">
+                {layer.status === 'ok' && layer.r != null ? `相关系数 ${layer.r.toFixed(2)}` : '暂不计算'}
               </p>
-              <p className="mt-1 text-xs text-slate-500">{layer.status === 'ok' && layer.rho != null ? `Spearman ρ = ${layer.rho.toFixed(3)} · ` : ''}配对 {String(layer.n)} 对</p>
+              <p className="mt-1 text-xs text-slate-500" title="Spearman 秩相关系数 ρ">
+                参与对比 {String(layer.n)} 人{layer.status === 'ok' && layer.rho != null ? ` · 秩相关 ${layer.rho.toFixed(2)}` : ''}
+              </p>
               {layer.status !== 'ok' && layer.reason && <p className="mt-2 text-xs text-amber-700">{layerReason(layer.reason)}</p>}
             </div>
           })}
         </div>
         {data.status === 'not_computable' && data.missing_reason && <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{layerReason(data.missing_reason)}</p>}
-        <p className="text-xs leading-relaxed text-slate-500">
-          {data.exam_date ? `考试日期 ${data.exam_date} · ` : ''}窗口 {data.window_start ?? '—'} ～ {data.window_end ?? '—'} ·
-          有成绩 {String(data.sample.exam_score_n)} 人，配对 {String(data.sample.paired_n)} 人
-          {data.sample.excluded_batches_denominator_unknown > 0 ? `，${String(data.sample.excluded_batches_denominator_unknown)} 个批次因应交快照为空整批剔除` : ''}。
-          层内分组按该场学校段位；r/ρ 为正表示提交率越高成绩越高。{data.note}
-        </p>
+        <div className="space-y-1 text-xs leading-relaxed text-slate-500">
+          <p>
+            {data.exam_date ? `考试日期 ${data.exam_date} · ` : ''}统计范围 {data.window_start ?? '—'} ～ {data.window_end ?? '—'} ·
+            有成绩 {String(data.sample.exam_score_n)} 人，纳入对比 {String(data.sample.paired_n)} 人
+            {data.sample.excluded_batches_denominator_unknown > 0 ? `，另有 ${String(data.sample.excluded_batches_denominator_unknown)} 个批次因未记录应交名单未计入` : ''}。
+            数值为正表示交作业越勤、成绩越高，仅供参考。
+          </p>
+          <details>
+            <summary className="cursor-pointer text-slate-400 hover:text-slate-600">查看统计方法说明</summary>
+            <p className="mt-1">{data.note}</p>
+          </details>
+        </div>
       </>}
       {!exam && <p className="text-sm text-slate-500">当前范围没有可读考试。</p>}
     </CardContent>

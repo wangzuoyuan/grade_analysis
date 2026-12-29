@@ -12,7 +12,7 @@
 
 export const QUANTILE_METHOD = 'linear_r7'
 export const QUANTILE_METHOD_LABEL =
-  '线性插值（Hyndman-Fan Type 7 / Excel PERCENTILE.INC），中位数需有效人数≥1，中间 50% 区间（P25–P75）需有效人数≥4'
+  '通用线性插值法（与 Excel PERCENTILE.INC 一致）：中位数需实考 ≥ 1 人，中间 50% 区间需实考 ≥ 4 人'
 export const SMALL_SAMPLE_THRESHOLD = 5
 export const IQR_MIN_COUNT = 4
 
@@ -370,7 +370,7 @@ export function computeReferenceMean(
   }
 
   if (!allowWeighted) {
-    const msg = '教学班无同范围官方汇总且未证实人群互斥，不直接合并计算总体均分'
+    const msg = '暂不合并计算总体均分：教学班缺少同范围官方汇总，且各班可能存在重复学生'
     warnings.push(msg)
     return { reference: null, warnings, blockedReason: msg }
   }

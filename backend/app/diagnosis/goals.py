@@ -65,7 +65,7 @@ GROUP_LABELS = {
     "recovered": th.GOAL_LABEL_RECOVERED,
     "just_fell_out": th.GOAL_LABEL_JUST_FELL_OUT,
     "sustained_below": th.GOAL_LABEL_SUSTAINED_BELOW,
-    "below_baseline": "基线未达",
+    "below_baseline": "首次即未达标",
     "not_comparable": "不可比",
 }
 EVALUABLE_STATES = (th.GOAL_STATE_MET, th.GOAL_STATE_CRITICAL, th.GOAL_STATE_BELOW)
@@ -111,10 +111,9 @@ _APPLICABILITY_REASON_CODES = frozenset({
 })
 
 BOUNDARY_NOTE = (
-    "边界规则：等于线即算达标；临界带=线内侧相邻带宽（等级分/原始分为 "
-    "[线-带宽, 线)，前%为 (线, 线+带宽]），恰在带边算临界带内；达标带不含"
-    "临界带。迁移标签只沿可评估场次计算，缺考/不可比打断连续。业务分段"
-    "（长期名次分段等）不自动升级成个人目标。"
+    "规则：达到或超过目标线即算达标；接近达标=未达标且距目标线在设定范围内"
+    "（等级分/原始分为 [线-范围, 线)，前%为 (线, 线+范围]）。"
+    "状态变化只按有效考试计算，缺考不连算；长期名次分段不会自动变成个人目标。"
 )
 
 def _key(value) -> str:
@@ -482,7 +481,7 @@ def _distance_text(delta: float, state: str, metric: str) -> str:
             return "恰在线上"
         ahead = delta if smaller_better else -delta
         return f"比线靠前 {abs(ahead):g}{unit}"
-    band = "（临界带内）" if state == th.GOAL_STATE_CRITICAL else ""
+    band = "（接近达标）" if state == th.GOAL_STATE_CRITICAL else ""
     return f"距线 {abs(delta):g}{unit}{band}"
 
 

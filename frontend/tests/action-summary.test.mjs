@@ -101,7 +101,7 @@ test('A5 / #7：优先关注按事实选人并列展示，不再按类型排优�
   // （负向断言针对去注释源码，不误伤说明文档里的口径引用）
   assert.doesNotMatch(cardCode, /综合风险/, '不得再出现「综合风险」类型表述')
   assert.doesNotMatch(cardCode, /排序：综合风险/, '不得再声明类型优先级排序')
-  assert.match(card, /优先关注＝有成绩下滑或作业缺交事实的学生/, '入选口径=下降事实 + 作业事实')
+  assert.match(card, /优先关注为有成绩下滑或作业缺交记录的学生/, '入选标准=下降记录 + 作业记录')
   assert.match(card, /不按类型排优先级/, '排序说明与后端一致（事实条数优先）')
   assert.match(card, /item\.reasons\.length > 0/, '理由逐条并列，无理由时如实说明')
   assert.match(card, /暂无判定依据说明/, '无理由兜底如实说明')

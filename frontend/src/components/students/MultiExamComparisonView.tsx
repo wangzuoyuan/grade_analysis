@@ -239,7 +239,7 @@ function MatrixDeltaBadge({ delta }: { delta: ComparableDelta | null }) {
     return (
       <span
         className="text-[10px] text-slate-400"
-        title={delta.reason ?? '前一场缺少同口径指标，不跨缺口计算'}
+        title={delta.reason ?? '前一场缺少对应成绩，不跨场次计算涨跌'}
       >
         不可比
       </span>
@@ -803,7 +803,7 @@ export function MultiExamComparisonView({
                     scope="col"
                     className="sticky left-0 top-0 z-30 min-w-[128px] border-r border-slate-200 bg-slate-50 px-3 py-2.5 text-left font-semibold text-slate-700"
                   >
-                    学科 / 口径
+                    学科 / 指标
                   </th>
                   {ctx.selectedExams.map((exam) => (
                     <th
@@ -886,7 +886,7 @@ export function MultiExamComparisonView({
             </table>
           </div>
           <p className="mt-2 text-[11px] text-slate-400">
-            相邻变化仅在当前所选考次的相邻两场间按同口径计算，遇缺考或缺失指标不跨缺口计算；窄屏可左右滑动查看全部考次。
+            相邻变化仅在当前所选考次的相邻两场间按同一指标计算，中间缺考或缺失成绩时不跨场次计算涨跌；窄屏可左右滑动查看全部考次。
           </p>
         </CardContent>
       </Card>

@@ -111,9 +111,9 @@ test('PR #51 review fixes: sheet reset/guard, removed status label, correction_m
   assert.ok(TABLE_SRC.includes("detail.correction_mode !== 'manual'"))
   assert.ok(TABLE_SRC.includes("item.correction_mode !== 'manual'"))
 
-  // 同步弹窗提示题组口径自动对齐
+  // 同步弹窗提示题组自动对齐
   assert.ok(SYNC_SRC.includes('reconciled_units'))
-  assert.ok(SYNC_SRC.includes('题组口径已自动对齐'))
+  assert.ok(SYNC_SRC.includes('题组已自动对齐'))
 })
 
 test('PR #51 r2 review contracts: HomeworkCorrectionEntryCard guard and AssignmentTable read-only removed section', () => {
@@ -127,7 +127,7 @@ test('PR #51 r2 review contracts: HomeworkCorrectionEntryCard guard and Assignme
   assert.ok(TABLE_SRC.includes('data-testid="removed-correction-students-section"'))
   assert.ok(TABLE_SRC.includes('removed-correction-student-btn-'))
   assert.ok(TABLE_SRC.includes('detail.removed_correction_students'))
-  assert.ok(TABLE_SRC.includes('不计入应交人数与提交率分母'))
+  assert.ok(TABLE_SRC.includes('不计入应交人数与提交率统计'))
 })
 
 // ───────────────────── 真实 TSX 行为测试：CorrectionAssignDialog 慢响应与会话隔离 ─────────────────────

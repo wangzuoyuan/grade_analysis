@@ -420,7 +420,7 @@ def test_zero_variance_layer(client, v1_seed, db_session):
     assert data["layers"]["all"]["reason"] == "zero_variance"
     assert data["layers"]["high_score"]["reason"] == "zero_variance"
     assert data["r"] is None and data["rho"] is None
-    assert any("零方差" in c for c in data["caveats"])
+    assert any("完全相同（无差异）" in c for c in data["caveats"])
 
 
 def test_denominator_unknown_share_over_half(client, v1_seed, db_session):

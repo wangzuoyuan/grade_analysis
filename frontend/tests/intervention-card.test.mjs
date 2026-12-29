@@ -50,7 +50,9 @@ test('P2-C4：防重复录入提示（409 duplicate_follow_up → existing + for
 
 test('P2-C4：复查对照两态如实渲染，绝不判定成功/失败', () => {
   assert.match(card, /contrast\.status === 'pending'/, 'pending 分支')
-  assert.match(card, /暂不可对照（pending）/, 'pending 如实标注')
+  assert.match(card, /WAITING_FOR_EXAM_REASONS/, '仅等待新考试类 pending 提示等待新成绩')
+  assert.match(card, /暂无法对比（等待新成绩）/, 'waiting pending 如实标注')
+  assert.match(card, /: '暂无法对比'/, '配置类 pending 保持中性提示，不误导等待新成绩')
   assert.match(card, /contrast\.note\}/, 'pending 展示后端 reason/note（缺考/无可比原因）')
   assert.match(card, /contrast\.baseline\?\.value/, 'ready 展示基线')
   assert.match(card, /contrast\.latest\?\.value/, 'ready 展示最新')

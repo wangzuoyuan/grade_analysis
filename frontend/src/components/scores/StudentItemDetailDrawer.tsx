@@ -223,7 +223,7 @@ export function StudentItemDetailDrawer({
             <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
               <div className="font-medium">该行尚未匹配名册身份（暂缓核对）</div>
               <p className="mt-1 text-amber-700">
-                为防止同名/错人误归属，暂缓行不生成跨页个人清单，也不计入正式得分率分母。
+                为防止同名或错人误归属，待核对记录暂不计入个人错题清单和得分率统计。
               </p>
               {heldNotes && heldNotes.length > 0 ? (
                 <ul className="mt-2 list-inside list-disc space-y-0.5 text-amber-700">

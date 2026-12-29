@@ -315,7 +315,7 @@ export function PaperItemReviewPanel({
     setError(null)
     try {
       const res = await onConfirmPaper({ requestId: requestId() })
-      setNotice(res.message ?? '整卷已确认（服务端复核通过）。')
+      setNotice(res.message ?? '整卷已确认。')
       onReload?.()
     } catch (err) {
       setError(apiErrorMessage(err))
@@ -377,7 +377,7 @@ export function PaperItemReviewPanel({
             </select>
           </label>
           <label className="space-y-1 text-xs">
-            <span className="font-medium text-slate-600">证据位置</span>
+            <span className="font-medium text-slate-600">卷面出处（页码/题号）</span>
             <input
               aria-label="全卷总分证据"
               value={paperMaxEvidence}
@@ -391,7 +391,7 @@ export function PaperItemReviewPanel({
           </Button>
           <Button size="sm" variant="default" disabled={busy || !onConfirmPaper} onClick={handleConfirmPaper}>
             <ShieldCheck className="h-4 w-4" />
-            整卷确认（服务端复核）
+            确认整卷结构
           </Button>
         </CardContent>
       </Card>
@@ -424,7 +424,7 @@ export function PaperItemReviewPanel({
             </select>
           </label>
           <label className="space-y-1 text-xs">
-            <span className="font-medium text-slate-600">统一说明/证据</span>
+            <span className="font-medium text-slate-600">统一说明 / 出处</span>
             <input aria-label="范围统一说明" value={rangeEvidence} onChange={(e) => setRangeEvidence(e.target.value)} placeholder="如 教研组统一说明" className="w-44 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-sm" />
           </label>
           <label className="flex items-center gap-1.5 text-xs text-slate-600">
@@ -589,7 +589,7 @@ export function PaperItemReviewPanel({
                           aria-label={`满分证据 ${it.item_id}`}
                           value={e.max_points_evidence ?? it.max_points_evidence ?? ''}
                           onChange={(ev) => updateEdit(it.item_id, { max_points_evidence: ev.target.value })}
-                          placeholder="证据位置（可空）"
+                          placeholder="卷面出处（可空）"
                           className="mt-1 w-40 rounded border border-slate-200 bg-white px-1.5 py-1 text-xs"
                         />
                       </TableCell>
@@ -645,7 +645,7 @@ export function PaperItemReviewPanel({
             </Table>
           </div>
           {revision > 0 ? (
-            <p className="mt-2 text-right text-xs text-slate-400">当前修订版本：r{String(revision)}（提交时校验，防止错版本与并发覆盖）</p>
+            <p className="mt-2 text-right text-xs text-slate-400">当前版本：第 {String(revision)} 次保存（提交时自动校验，防止多人同时修改冲突）</p>
           ) : null}
         </CardContent>
       </Card>

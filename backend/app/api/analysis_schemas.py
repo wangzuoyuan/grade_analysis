@@ -194,8 +194,8 @@ class HomeroomRankBandsResponse(BaseModel):
     current_class_num: Optional[int] = None
     classes: List[HomeroomRankBandClass] = Field(default_factory=list)
     grade_bands: List[dict] = Field(default_factory=list)
-    source_label: str = "学校导入名次段表（官方切线）"
-    cutline_source: str = "学校原表名次段切线"
+    source_label: str = "学校导入名次段表（原表）"
+    cutline_source: str = "按学校原表名次段"
     population_scope: str = "全年级（按原表各班人数合计，可追溯至对应班级行）"
 
 
@@ -409,7 +409,7 @@ class BandsResponse(BaseModel):
     unranked: Optional[BandEntry] = None
     # metric=total 时回显所统计的 total_type；score 模式恒 null
     total_type: Optional[str] = None
-    cutline_source: str = "系统分析配置段位切线（AnalysisConfig，按本班明细有效名次计算）"
+    cutline_source: str = "按系统设置的名次分段计算（根据本班实考有效名次）"
     denominator: Optional[int] = None
     cohort_size: Optional[int] = None
     coverage: Optional[ScoreCoverage] = None
@@ -467,7 +467,7 @@ class PairedCompareResponse(BaseModel):
     declined_count: int = 0
     rank_swap_count: int = 0
     rank_swap_note: str = (
-        "组内换位仅反映两场可比同人内部的相对位次变化，不代表绝对成绩未改善（例如全员同步提分时组内换位为 0）。"
+        "只看参与对比的这批学生内部排名的升降（不含未计入学生），不代表成绩本身没进步（全员一起提分时，组内名次可能不变）。"
     )
     groups: List[PairedCompareGroupSummary] = Field(default_factory=list)
     students: List[PairedCompareStudent] = Field(default_factory=list)

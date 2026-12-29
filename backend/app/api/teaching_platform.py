@@ -213,7 +213,7 @@ def plan(db, s, mapping, ctx=None):
             continue
         supplement=s["operation"]=="supplement"
         if supplement and not existing:
-            errors.append({"alias":alias,"message":"补录须先存在对应本域成绩；投影成绩请在原来源补录"})
+            errors.append({"alias":alias,"message":"补录前需先有本工作台的原始分成绩；从班主任同步过来的成绩请在班主任工作台补录"})
             continue
         if supplement and row.get("score") is not None and row["score"]!=existing.score:
             errors.append({"alias":alias,"field":"score","existing":existing.score,"incoming":row["score"],"message":"补录不能修改原始分"})
@@ -871,9 +871,9 @@ def comparison(db,exam,ctx):
                 c[basis+"_diff"]=None
 
     if classes and overall["raw"] is None and not all_warnings:
-        all_warnings.append("总体均分不可合并：班级覆盖、来源或教学班与行政班的人群互斥性未明确；均差显示 —")
+        all_warnings.append("暂不合并计算总体均分：各班数据来源不同，或教学班与行政班可能存在重复学生；均差显示 —")
     if any(c["metrics"].get("stddev_basis")=="unspecified" for c in classes):
-        all_warnings.append("官方标准差未注明原始分/等级分口径，按来源值展示")
+        all_warnings.append("官方标准差未注明原始分还是等级分，按原表值展示")
     if any(c["small_sample"] for c in classes):
         all_warnings.append("部分班级实考人数不足 5 人（样本不足），解读均分与名次时请注意")
 
@@ -881,9 +881,9 @@ def comparison(db,exam,ctx):
     exam_full_score=known_full_scores[0] if len(known_full_scores)==1 else None
     all_paper_types=sorted({str(c["paper_type"]).strip() for c in classes if c.get("paper_type")})
     cutline_source=(
-        "学校质量分析表分数段切线（原表）"
+        "按学校质量分析表分数段（原表）"
         if uses_percentile(exam.grade, exam.subject)
-        else "学校质量分析表 11 档等级切线（A+ 至 E，原表）"
+        else "按学校质量分析表 11 档等级（A+ 至 E，原表）"
     )
     return {
         "exam":{

@@ -678,7 +678,7 @@ def create_correction_preview(
         warnings.append("当前筛选条件下没有需要布置订正的应交学生，无法确认创建空批次。")
     if existing_corr:
         warnings.append(
-            f"本班针对该试卷已有 {len(existing_corr)} 个订正批次，确认后将新建独立批次，不会覆盖或合并既有快照。"
+            f"本班针对该试卷已有 {len(existing_corr)} 个订正批次，确认后将新建独立批次，不会覆盖或合并已有记录。"
         )
     if due_date is not None and due_date < assigned_date:
         warnings.append("截止日期早于布置日期。")

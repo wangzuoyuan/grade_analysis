@@ -645,10 +645,10 @@ export function HomeroomCompare() {
           </div>
           {metricOptions.length > 0 ? (
             <div className="space-y-1">
-              <label className="text-xs font-medium text-slate-500">统计口径</label>
+              <label className="text-xs font-medium text-slate-500">对比指标</label>
               <Select value={activeMetric ?? ''} onValueChange={setMetric}>
-                <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="统计口径">
-                  <SelectValue placeholder="选择口径" />
+                <SelectTrigger className="h-8 w-[170px] text-xs" aria-label="对比指标">
+                  <SelectValue placeholder="选择指标" />
                 </SelectTrigger>
                 <SelectContent>
                   {metricOptions.map((o) => (
@@ -791,7 +791,7 @@ export function HomeroomCompare() {
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
                 <span>
                   筛选条件：{selectedExamLabel} · {gradeLabel}行政班 · 班型：{activeClassTypeLabel}
-                  {paperTypes.length > 1 ? ` · 卷别：${activePaperTypeLabel}` : ''} · 口径：{activeMetricLabel}
+                  {paperTypes.length > 1 ? ` · 卷别：${activePaperTypeLabel}` : ''} · 指标：{activeMetricLabel}
                 </span>
                 <span>
                   排名来源：班型内排名由系统按同班型均分降序计算（同分同名次）
@@ -823,7 +823,7 @@ export function HomeroomCompare() {
                           {ref.label}：{ref.value.toFixed(2)}
                         </Badge>
                         <span className="text-slate-500">
-                          分母：
+                          汇总范围：
                           {ref.denominatorType === 'examinees'
                             ? `实考 ${String(ref.denominator ?? '—')} 人`
                             : ref.denominatorType === 'classes'
@@ -1138,7 +1138,7 @@ export function HomeroomCompare() {
                               </span>
                             </div>
                             <div>
-                              <span className="text-slate-400">班均标准差 σ：</span>
+                              <span className="text-slate-400">班均标准差：</span>
                               <span className="font-medium tabular-nums">
                                 {formatScore(group.dispersion.stddev)}
                               </span>
@@ -1150,7 +1150,7 @@ export function HomeroomCompare() {
                           {hasRawTotalDetails && activeTotalKey ? (
                             <div className="space-y-1.5">
                               <p className="text-[11px] font-medium text-slate-600">
-                                学校原表细项（{averages?.source_metadata?.cutline_source ?? '原表及格率/高分率/低分率按学校切线定义'}）
+                                学校原表细项（{averages?.source_metadata?.cutline_source ?? '及格率、高分率、低分率沿用学校原表标准'}）
                               </p>
                               <div className="overflow-x-auto rounded border border-slate-200 bg-white">
                                 <Table className="text-xs">

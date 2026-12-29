@@ -27,7 +27,7 @@ export const ATTENTION_QUEUE_BUCKETS: ReadonlyArray<{
   {
     key: 'due_pending',
     label: '到期待数据',
-    shortHint: '已到复查日但待补录或登记课堂证据',
+    shortHint: '已到复查日但待补录或记录课堂表现',
     tone: 'amber',
   },
   {
@@ -93,7 +93,7 @@ export function outcomeStatusLabel(status?: TargetOutcomeStatus | string | null)
     case 'worsened':
       return '仍有退步'
     case 'classroom_observed':
-      return '课堂证据已登记'
+      return '已记录课堂表现'
     case 'pending':
       return '继续观察'
     default:

@@ -300,7 +300,7 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
       </div>
 
       <section aria-labelledby="report-evidence-title" className="space-y-2">
-        <h2 id="report-evidence-title" className="text-base font-semibold">考次与核查证据</h2>
+        <h2 id="report-evidence-title" className="text-base font-semibold">考试记录与核查依据</h2>
         <p className="text-sm text-slate-700">
           {mode === 'homeroom' ? '本班全科及总分' : `任教学科 · ${report.evidence.scope.subject ?? '当前配置'}`}
           {' · '}{report.evidence.scope.term_id != null ? '所选学期' : '所选学年'}
@@ -369,7 +369,7 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
         <p className="mb-2 text-xs text-slate-600">{ls.summary_source}</p>
         <div className="mb-2 flex flex-wrap items-center gap-2">
           {insufficient ? <Badge variant="secondary">数据不足，不强行归类</Badge> : null}
-          {notComputable ? <Badge variant="secondary">类型不可计算（教学域无总分口径）</Badge> : null}
+          {notComputable ? <Badge variant="secondary">教学工作台仅含单科成绩，不生成总分类型</Badge> : null}
           {facts.length === 0 && !insufficient && !notComputable ? (
             <Badge variant="secondary">未触发任何诊断规则</Badge>
           ) : null}
@@ -457,20 +457,22 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
           </div>
         </div>
         {/* 规则版本与阈值（A5 / #7：判定可追溯；随报告打印） */}
-        <div className="mt-3 rounded-lg border border-slate-100 px-3 py-2.5 text-xs leading-5 text-slate-500">
-          <p>
-            <span className="font-medium text-slate-600">规则版本</span> {rulesVersion || DASH}
-            <span className="ml-2 text-slate-600">口径版本 {report.calc_version}</span>
-          </p>
-          {thresholdRows.length > 0 ? (
-            <p>{thresholdRows.map((row) => `${row.label} ${row.value}`).join('；')}</p>
-          ) : (
-            <p>当前生效阈值未随判定输出。</p>
-          )}
-          <p>
-            极差只描述跨度：判「波动」须出现方向反转；相对弱科须同科连续多场可比；缺考/未导入的考试不构成连续场次。
-          </p>
-        </div>
+        <details className="mt-3 rounded-lg border border-slate-100 px-3 py-2 text-xs leading-5 text-slate-500">
+          <summary className="cursor-pointer font-medium text-slate-600">数据与判定规则说明</summary>
+          <div className="mt-1.5 space-y-1">
+            <p>
+              规则版本 {rulesVersion || DASH} · 计算版本 {report.calc_version}
+            </p>
+            {thresholdRows.length > 0 ? (
+              <p>{thresholdRows.map((row) => `${row.label} ${row.value}`).join('；')}</p>
+            ) : (
+              <p>当前生效阈值未随判定输出。</p>
+            )}
+            <p>
+              极差只描述跨度：判「波动」须出现方向反转；相对弱科须同科连续多场可比；缺考或未导入的考试不构成连续场次。
+            </p>
+          </div>
+        </details>
       </section>
 
       {/* 二、各科表现（事实层；偏科子块=规则判断） */}
@@ -499,7 +501,7 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
           </table>
         )}
         <p className="mt-1 text-[10px] text-slate-600">
-          百分位=年级相对位置（数值越小名次越靠前）；缺考显示「—」不转 0、不计入分母。
+          百分位数值越小名次越靠前；缺考显示「—」，不折算为 0、不计入统计。
         </p>
         <div className="mt-2 rounded-lg border border-slate-100 px-3 py-2.5">
           <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
@@ -530,7 +532,7 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
             )}
           </div>
           <p className="mt-1 text-[10px] text-slate-600">
-            偏科口径：单科百分位 − 总体百分位（正值=该科更弱，单位=百分点）。
+            偏科说明：单科百分位 − 总体百分位（正值表示该科相对偏弱，单位为百分点）。
           </p>
         </div>
       </section>
@@ -691,9 +693,9 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
       ) : null}
 
       <div className="border-t border-slate-300 pt-3 text-xs text-slate-600">
-        本报告由学情追踪系统基于数据与规则生成（口径 {report.calc_version}
-        {rulesVersion ? `，规则版本 ${rulesVersion}` : ''}）；
-        「规则判断」与「建议」为分节标注的非事实内容，不构成因果结论或提分保证，仅供教师参考。
+        本报告由学情追踪系统基于数据与规则生成（版本 {report.calc_version}
+        {rulesVersion ? ` / ${rulesVersion}` : ''}）；
+        「规则判断」与「建议」为系统辅助提示，不代表因果结论或成绩承诺，仅供教师参考。
       </div>
     </div>
   )

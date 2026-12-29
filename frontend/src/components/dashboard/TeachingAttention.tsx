@@ -148,7 +148,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
             {student.followups.map(f => <div key={f.id} className="space-y-2 rounded-lg bg-blue-50/60 p-3 text-sm">
               <p className="flex items-center gap-2 font-medium text-slate-700"><CalendarCheck className="h-4 w-4" />{f.due?'已到复查日':'跟进中'} · {f.review_date ?? '尚未设复查日'}</p>
               <p className="break-words text-xs text-slate-600">措施：{f.measures ?? '—'}</p>
-              <details><summary className="cursor-pointer text-xs text-brand-700">查看基线与当前情况</summary>
+              <details><summary className="cursor-pointer text-xs text-brand-700">查看起始成绩与当前情况</summary>
                 <div className="mt-2 grid gap-3 sm:grid-cols-2">
                   <div><p className="mb-1 text-xs font-medium">建档时</p><Snapshot value={f.baseline} /></div>
                   <div><p className="mb-1 text-xs font-medium">当前</p><Snapshot value={f.current} /></div>
@@ -168,7 +168,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
           <Link className="mt-2 inline-block text-xs text-brand-700" href="/upload?ws=teaching">前往成绩上传或补录 →</Link>
         </details> : null}
         <p className="text-xs text-slate-400">{data.note} <Link className="text-brand-700" href="/teaching/homework?tab=overview">查看作业概况 →</Link></p>
-        {data.rules_version ? <p className="text-[11px] text-slate-400">规则版本 {data.rules_version} · 按学生、事件、指标、窗口与事实来源去重，同一证据只计一次{data.rules?.learning_note ? `；${data.rules.learning_note}` : ''}</p> : null}
+        {data.rules_version ? <p className="text-[11px] text-slate-400">同一学生同一事项只提醒一次（规则 {data.rules_version}）{data.rules?.learning_note ? `；${data.rules.learning_note}` : ''}</p> : null}
       </>}
     </CardContent>}
     <Dialog open={configOpen} onOpenChange={value => { if (!saving) setConfigOpen(value) }}>
@@ -182,7 +182,7 @@ export function TeachingAttention({ scopeQuery }: { scopeQuery: AttentionScopeQu
     <Dialog open={action != null} onOpenChange={value => { if (!value && !saving) setAction(null) }}>
       <DialogContent className="max-h-[90vh] w-[calc(100%-2rem)] overflow-y-auto"><DialogHeader>
         <DialogTitle>{action?.followup?'记录复查并完成':'加入跟进'} · {action?.student.name}</DialogTitle>
-        <DialogDescription>{action?.followup?'记录本次观察后关闭事项，原始基线和跟进历史保留。':'保存当前关注依据与基线，再约定一次复查。'}</DialogDescription>
+        <DialogDescription>{action?.followup?'记录本次复查情况后关闭事项，起始记录和跟进历史会保留。':'保存当前关注依据和起始情况，再约定一次复查。'}</DialogDescription>
       </DialogHeader>
         {actionError ? <p role="alert" className="text-sm text-red-700">{actionError}</p> : null}
         <form className="space-y-4" onSubmit={e => { e.preventDefault(); if (!action) return

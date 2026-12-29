@@ -96,7 +96,7 @@ test('B3 (#10): attention-queue helper filters buckets, distinguishes manual vs 
   )
   assert.equal(formatOriginBadge(sampleQueue.items[1]).label, '教师手动补选')
   assert.equal(formatOriginBadge(sampleQueue.items[0]).label, '系统推荐')
-  assert.equal(outcomeStatusLabel('classroom_observed'), '课堂证据已登记')
+  assert.equal(outcomeStatusLabel('classroom_observed'), '已记录课堂表现')
 })
 
 test('B3 (#10): both homeroom and teaching dashboards wire UnifiedAttentionQueue with B6 feedback slot', () => {
@@ -110,7 +110,7 @@ test('B3 (#10): both homeroom and teaching dashboards wire UnifiedAttentionQueue
   assert.match(queueUi, /data-feedback-slot/)
   assert.match(queueUi, /手动补选/)
   assert.match(queueUi, /记录表扬/)
-  assert.match(queueUi, /按目标记录结果 \/ 课堂证据/)
+  assert.match(queueUi, /按目标复查与课堂表现/)
 })
 
 test('B3 (#10): fixed-anchor review defaults to exam_anchor, renders fixed two-exam headers, preserves improved students, and shows incomparable actions', () => {

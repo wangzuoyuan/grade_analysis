@@ -405,7 +405,7 @@ function TeachingFollowUpSummary({
         </div>
         {follow.units ? (
           <p className="text-[11px] text-slate-500">
-            按记录 ID 去重：普通提醒 {follow.units.reminders.open_n} 条 · 干预 {follow.units.interventions.open_n} 条 · 子目标 {follow.units.targets.open_n}/{follow.units.targets.total_n} 项 · 涉及 {follow.units.persons.open_n} 人{asOf ? ` · 截至 ${asOf}` : ''}
+            进行中（不重复计数）：普通提醒 {follow.units.reminders.open_n} 条 · 跟进 {follow.units.interventions.open_n} 条 · 目标 {follow.units.targets.open_n}/{follow.units.targets.total_n} 项 · 涉及 {follow.units.persons.open_n} 人{asOf ? ` · 截至 ${asOf}` : ''}
           </p>
         ) : null}
         {activeFilter ? (
@@ -783,11 +783,11 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
       mode === 'homeroom'
         ? (homeroomSeries?.latestPoint?.meta.validCount ?? homeroomTotal?.valid_count ?? 0)
         : (teachingSeries?.latestPoint?.meta.validCount ?? teachingStats?.valid_count ?? 0)
-    const parts = [`有效 ${String(validCount)} 人`, `${activeMetricOption.unitLabel}口径`]
+    const parts = [`有效 ${String(validCount)} 人`]
     if (latestDelta?.comparable) {
       parts.push(`较上场 ${latestDelta.text}`)
     } else if (latestDelta?.reason) {
-      parts.push('较上场不可比（缺口或换口径）')
+      parts.push('与上一场无法直接比较')
     }
     return parts.join(' · ')
   }, [activeSeries, activeMetricOption, latestPoint, latestDelta, mode, homeroomSeries, homeroomTotal, teachingSeries, teachingStats])
@@ -979,8 +979,8 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
                     {activeMetricOption
                       ? `${activeMetricOption.description} 点击数据点查看该次考试`
                       : mode === 'homeroom'
-                        ? '各次考试同口径均分，点击数据点查看该次考试'
-                        : `各次${teachingStats?.subject ?? '任教学科'}同口径均分，点击数据点查看该次考试`}
+                        ? '各次考试均分走势，点击数据点查看该次考试'
+                        : `各次${teachingStats?.subject ?? '任教学科'}均分走势，点击数据点查看该次考试`}
                   </CardDescription>
                 </div>
                 <CardFoldToggle folded={trendFold.folded} onToggle={trendFold.toggle} />
@@ -989,7 +989,7 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
               <CardContent className="space-y-3">
                 {metricCatalog.options.length > 1 ? (
                   <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择可比趋势指标">
-                    <span className="text-xs text-slate-500">指标口径：</span>
+                    <span className="text-xs text-slate-500">查看指标：</span>
                     {metricCatalog.options.map((opt) => {
                       const active = activeMetricOption?.id === opt.id
                       return (
@@ -1073,8 +1073,8 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
                       </p>
                       <p className="mt-1 text-xs text-slate-400">
                         {comparableTrend.length === 1
-                          ? `${comparableTrend[0].examName}：${comparableTrend[0].displayValue}，尚不足以形成趋势（不同口径不混连）`
-                          : '缺指标场次保持留空断线，不跨口径或按 0 分绘制'}
+                          ? `${comparableTrend[0].examName}：${comparableTrend[0].displayValue}，暂不足以形成趋势（不同指标不混连）`
+                          : '缺数据场次自动留空，不跨指标或按 0 分绘制'}
                       </p>
                     </div>
                   )}
@@ -1082,7 +1082,7 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
 
                 {activeSeries && activeSeries.breakNotices.length > 0 ? (
                   <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
-                    <p className="font-medium">断线与缺口说明（共 {activeSeries.breakNotices.length} 处，绝不跨口径连线或跨缺口算变化）：</p>
+                    <p className="font-medium">未连线说明（共 {activeSeries.breakNotices.length} 处，缺考、缺少该项数据或切换指标处不强行连线）：</p>
                     <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
                       {activeSeries.breakNotices.slice(0, 4).map((notice, idx) => (
                         <li key={`${notice.examName}-${idx}`}>

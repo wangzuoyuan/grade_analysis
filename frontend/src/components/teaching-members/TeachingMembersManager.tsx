@@ -111,7 +111,7 @@ function LinkGuidance({ detail }: { detail?: string | null }) {
     <div role="alert" className="space-y-1 rounded-lg border border-warning-300 bg-warning-50 p-3 text-sm text-warning-700">
       <p>
         行政班名册为权威来源，该班成员不由教学侧直接添加：请到班主任侧「学生管理」添加，
-        或先建立班级关联配对后用「从行政班同步」。
+        或先建立班级关联后再用「从行政班同步」。
       </p>
       {detail ? <p className="text-xs text-warning-600">{detail}</p> : null}
       <Link href="/settings/link" className="inline-flex items-center gap-1 text-xs font-medium text-brand-600 underline">
@@ -505,7 +505,7 @@ export function TeachingMembersManager() {
       const parts: string[] = []
       if (added > 0) parts.push(`新增 ${String(added)} 人`)
       if (restored > 0) parts.push(`恢复 ${String(restored)} 人`)
-      if (paired > 0) parts.push(`新建配对 ${String(paired)} 人`)
+      if (paired > 0) parts.push(`新建关联 ${String(paired)} 人`)
       setSyncPreview(null)
       setSyncNotice(parts.length > 0 ? `同步完成：${parts.join('，')}。` : '同步完成：两边已一致。')
       setMembersNonce((n) => n + 1)
@@ -652,7 +652,7 @@ export function TeachingMembersManager() {
                   <CardTitle className="text-base">从行政班同步成员</CardTitle>
                   <CardDescription>
                     该班为关联班（与行政班 #{String(activeLink.admin_class_id)} 关联）：
-                    成员按配对交集从班主任名册投影；行政班新增的未配对学生需要逐人确认入班身份。
+                    成员从已关联的行政班名册同步；行政班新增加的未关联学生需要逐人确认后再入班。
                   </CardDescription>
                 </div>
                 <div className="flex items-end gap-2">
@@ -684,7 +684,7 @@ export function TeachingMembersManager() {
                     <>
                       <div className="overflow-x-auto">
                         <p className="mb-2 text-xs font-semibold text-slate-500">
-                          已配对学生（按行政班名册交集入班）
+                          已关联学生（可直接同步入班）
                         </p>
                         <Table>
                           <TableHeader>
@@ -707,7 +707,7 @@ export function TeachingMembersManager() {
                             {(syncPreview.to_add ?? []).length === 0 ? (
                               <TableRow>
                                 <TableCell colSpan={3} className="text-xs text-slate-400">
-                                  没有需要新增的已配对成员。
+                                  没有需要新增的已关联学生。
                                 </TableCell>
                               </TableRow>
                             ) : null}
@@ -716,7 +716,7 @@ export function TeachingMembersManager() {
                       </div>
                       <div className="overflow-x-auto">
                         <p className="mb-2 text-xs font-semibold text-slate-500">
-                          未配对的行政班学生（需逐人确认，默认跳过）
+                          未关联的行政班学生（需逐人确认，默认跳过）
                         </p>
                         <Table>
                           <TableHeader>
@@ -768,7 +768,7 @@ export function TeachingMembersManager() {
                                         {(e.candidates ?? []).map((c) =>
                                           typeof c.person_id === 'number' ? (
                                             <SelectItem key={String(c.person_id)} value={`pair:${String(c.person_id)}`}>
-                                              {`配对既有身份：${c.name ?? '（未命名）'}${c.alias ? `（${c.alias}）` : ''}`}
+                                              {`关联已有学生：${c.name ?? '（未命名）'}${c.alias ? `（${c.alias}）` : ''}`}
                                             </SelectItem>
                                           ) : null,
                                         )}
@@ -781,7 +781,7 @@ export function TeachingMembersManager() {
                             {(syncPreview.unpaired ?? []).length === 0 ? (
                               <TableRow>
                                 <TableCell colSpan={3} className="text-xs text-slate-400">
-                                  行政班在册学生都已配对。
+                                  行政班在册学生都已关联。
                                 </TableCell>
                               </TableRow>
                             ) : null}

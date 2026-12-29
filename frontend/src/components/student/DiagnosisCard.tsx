@@ -725,7 +725,7 @@ export function DiagnosisCard({
           <Stethoscope className="h-4 w-4 text-brand-600" />
           学情诊断
           {insufficient ? <Badge variant="secondary">数据不足，不强行归类</Badge> : null}
-          {notComputable ? <Badge variant="secondary">类型不可计算（教学域无总分口径）</Badge> : null}
+          {notComputable ? <Badge variant="secondary">教学工作台仅含单科成绩，不生成总分类型</Badge> : null}
           {facts.length === 0 && !insufficient && !notComputable ? (
             <Badge variant="secondary">未触发任何诊断规则</Badge>
           ) : null}
@@ -811,16 +811,16 @@ export function DiagnosisCard({
           })}
         </div>
         <p className="text-[11px] text-slate-400">
-          百分位=年级相对位置（数值越小名次越靠前）；名次变化负值=名次提升；缺考/缺科不折算、不计入分母。
+          百分位数值越小名次越靠前；名次变化负值表示进步；缺考或缺科不折算为 0、不计入统计。
         </p>
 
         {/* 规则版本与阈值（A5 / #7：暴露规则版本、阈值与证据；折叠收纳，不占正文 */}
         <details className="rounded-lg border border-slate-100 px-3 py-2">
-          <summary className="cursor-pointer text-xs text-slate-500">规则版本与阈值</summary>
+          <summary className="cursor-pointer text-xs text-slate-500">计算规则与阈值说明</summary>
           <div className="mt-2 space-y-1 text-xs leading-5 text-slate-500">
             <p>
-              规则版本 {types.rules_version || DASH} · 口径版本 {types.calc_version || DASH}
-              {evidenceCountText ? ` · 证据：${evidenceCountText}` : ''}
+              规则版本 {types.rules_version || DASH} · 计算版本 {types.calc_version || DASH}
+              {evidenceCountText ? ` · 依据：${evidenceCountText}` : ''}
             </p>
             {thresholdRows.length > 0 ? (
               <p>{thresholdRows.map((row) => `${row.label} ${row.value}`).join('；')}</p>

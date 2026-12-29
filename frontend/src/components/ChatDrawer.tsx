@@ -185,7 +185,7 @@ function describeScope(scope: ChatScopeInfo): string {
   if (scope.mode === 'teaching') {
     return `${MODE_LABEL.teaching}工作台 · ${scope.subject ?? '任教学科'} · ${count}`
   }
-  const link = scope.link_id != null ? ' · 已关联教学班（授权学科投影）' : ''
+  const link = scope.link_id != null ? ' · 已关联教学班（已共享任教学科）' : ''
   return `${MODE_LABEL.homeroom}工作台 · 全科与总分 · ${count}${link}`
 }
 

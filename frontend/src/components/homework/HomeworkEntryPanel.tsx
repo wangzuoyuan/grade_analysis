@@ -860,7 +860,7 @@ export function HomeworkEntryPanel({
         <CardHeader>
           <CardTitle>作业录入</CardTitle>
           <CardDescription>
-            两段式：先预览解析（零写入），确认后单事务入库；同批次重复确认不新增（幂等）。
+            先预览核对（不会修改数据），确认后再保存；重复点击确认不会重复创建。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -908,7 +908,7 @@ export function HomeworkEntryPanel({
                 value={effectiveSubject}
                 onChange={(e) => patchForm({ subject: e.target.value })}
                 disabled={teaching}
-                placeholder={teaching ? '作用域解析中…' : '如 物理'}
+                placeholder={teaching ? '加载学科中…' : '如 物理'}
               />
               {teaching ? (
                 <p className="text-[10px] text-slate-400">教学工作台只能录入任教学科作业</p>

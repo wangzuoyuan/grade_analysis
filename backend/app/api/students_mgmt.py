@@ -474,7 +474,7 @@ def _reject_direct_linked_roster_change(
     link = _active_teaching_link(db, tc, effective_on)
     if link is not None:
         raise LinkVersionConflict(
-            "关联班名册由行政班和已确认配对共同维护；请到班主任侧添加学生或更新配对",
+            "关联班名册由行政班和已确认的学生关联共同维护；请到班主任侧添加学生或更新关联",
             details={"link_id": link.id, "teaching_class_id": tc.id},
         )
 
@@ -1035,7 +1035,7 @@ def sync_teaching_members_from_homeroom(
         entry = unpaired_by_h.get(h_id)
         if entry is None:
             raise LinkVersionConflict(
-                "学生的配对状态或行政班名册已变化，请重新预览",
+                "学生的关联状态或行政班名册已变化，请重新预览",
                 details={"homeroom_person_id": h_id},
             )
         # 逐人生效日（问题8）：请求级日期 → 缺省今天（已夹学年）
@@ -1046,7 +1046,7 @@ def sync_teaching_members_from_homeroom(
                 conflicts = _alias_conflicts(db, "teaching", alias, 0, ay)
                 if conflicts:
                     raise InvalidScopeParam(
-                        "该学号在教学域已属于其他身份：请改选候选身份配对，或先处理学号冲突",
+                        "该学号在教学工作台已属于其他学生：请改选候选学生关联，或先处理学号冲突",
                         details={"conflicts": _conflict_details(db, conflicts)},
                     )
         else:
@@ -1063,7 +1063,7 @@ def sync_teaching_members_from_homeroom(
             }:
                 # 伪造/复用已配对他人的教学身份（同 h 不同 t / 同 t 不同 h 均拒）
                 raise LinkVersionConflict(
-                    "该教学身份已配对给其他学生，请重新预览",
+                    "该教学班学生已关联给其他学生，请重新预览",
                     details={"teaching_person_id": t_id},
                 )
             seen_t.add(t_id)

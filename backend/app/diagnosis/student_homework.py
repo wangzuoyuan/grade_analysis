@@ -415,7 +415,7 @@ def _summarize(pid, name, alias, labels, timeline, uncertain_order=False):
     if len(quality) < MIN_EXAMS:
         caveats.append("明确评价覆盖不足的窗口未参与评价关联；没有评价不等于作业质量好。")
     if any(p["homework"] and p["homework"]["unknown_batches"] for p in timeline):
-        caveats.append("有应交快照不明的批次被排除；提交率只代表已知分母部分。")
+        caveats.append("有未记录应交名单的批次被排除；提交率只统计已明确应交名单的作业。")
     if any(r["sensitive"] for r in correlations.values()):
         caveats.append("删去一场考试后相关方向或大小明显变化，暂不据此判断稳定关系。")
     latest = next((p for p in reversed(timeline) if p["exam_date"]), None)
@@ -506,7 +506,7 @@ def student_homework_analysis(db, scope, subject=None, window_days=14,
     return dict(calc_version="student-homework-v2", mode=ctx.mode, academic_year_id=ctx.academic_year_id,
                 subject=subject, window_days=window_days, window_mode=window_mode, end_exam_name=end_exam_name,
                 minimum_exams=MIN_EXAMS, minimum_homework=MIN_HOMEWORK, students=students,
-                note="成绩口径按学科分：高一全部学科和高二/三语数英用年级百分位（越小越靠前），计算系数时转换为100−前百分比；"
+                note="成绩标准按学科区分：高一全科和高二/三语数英用年级百分位（越小越靠前，计算时转换为 100−前百分比）；"
                      "高二/三六选科（物化生政史地）用等级分。"
                      + window_note +
-                     "相关性仅描述该学生的统计共变，不构成因果结论或提分保证；时间趋势、考试内容和记录偏差仍可能影响结果。" + cutoff_note)
+                     "相关性仅反映该学生的同步变化，不代表作业直接带来提分；时间变化、考试内容和记录偏差仍可能影响结果。" + cutoff_note)

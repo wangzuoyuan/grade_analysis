@@ -73,7 +73,7 @@ export const RUN_ERROR_HINTS: Record<string, string> = {
   truncated: '模型输出疑似被长度上限截断。可拆分材料、取消无关页面后重新解析。',
   cancelled: '本次解析已取消，此前通过校验的有效候选与已确认数据未被修改。',
   invalid_json: '模型未返回合法的纯 UTF-8 JSON，请重试解析或检查模型结构化输出能力。',
-  validation_failed: '模型输出未通过 D1 契约校验或答案来源安全复核，请查看下方具体错误路径后重试。',
+  validation_failed: 'AI 解析结果格式校验未通过，请查看下方错误提示后重试。',
   provider_error: '视觉模型调用失败，请检查模型配置、网络或配额；材料不会被转发到其他服务。',
 }
 
