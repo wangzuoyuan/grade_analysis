@@ -50,7 +50,7 @@ test('关注回看：按后端时点选人，问题专用指标保留历史类�
   assert.match(view, /当时的问题学生/)
   assert.match(view, /现在的问题学生/)
   // A5 / #7：成员按历史类型兼容口径选人（任一命中即纳入），不再依赖唯一主类型
-  assert.match(view, /学生符合任一筛选条件即纳入/)
+  assert.match(view, /同一学生可同时入选多个关注问题名单/)
   assert.match(view, /historical_available/)
   assert.match(view, /problem:imbalance/)
   assert.match(view, /problem:homework/)

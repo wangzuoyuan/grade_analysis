@@ -252,7 +252,7 @@ export function ResearchView() {
         <ClassCorrelationCard mode={mode} scopeQ={scopeQ} scopeSubject={scope?.subject ?? null} examNames={(data?.exams ?? []).map(e => e.exam_name)} />
         <CorrelationCard mode={mode} scopeQ={homeworkScopeQuery(filter)} scopeSubject={scope?.subject ?? null} generation={generation} />
       </div>}
-      <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">计算说明</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'} · 规则 {outcome?.rules_version_detail?.facts ?? data?.rules_version_detail?.facts ?? '—'}</p><p>按当前工作台和学年范围统计，学生符合任一筛选条件即纳入，缺考、缺科不按 0 分计。</p><p>早期历史记录若只有月份日期，暂不支持还原当时名单，仅展示当前问题学生的历史走势。</p></div></details>
+      <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">计算说明</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'} · 规则 {outcome?.rules_version_detail?.facts ?? data?.rules_version_detail?.facts ?? '—'}</p><p>按当前工作台和学年范围统计，同一学生可同时入选多个关注问题名单；缺考、缺科不按 0 分计。</p><p>早期历史记录若只有月份日期，暂不支持还原当时名单，仅展示当前问题学生的历史走势。</p></div></details>
     </CardContent>
   </Card>
 }

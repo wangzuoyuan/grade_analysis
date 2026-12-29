@@ -799,7 +799,7 @@ def exam_homework_correlation(
     if all_layer["status"] != "ok":
         reason_text = {
             REASON_N_TOO_SMALL: f"可对比学生仅 {all_layer['n']} 人（不足 {MIN_PAIRS_N} 人），全班暂不计算相关度",
-            REASON_ZERO_VARIANCE: "提交率或成绩几乎无变化，全班暂不计算相关度",
+            REASON_ZERO_VARIANCE: "提交率或成绩完全相同（无差异），全班无法计算相关系数",
             REASON_DENOMINATOR_OVER_HALF: "超过一半学生缺少应交作业记录，全班暂不计算相关度",
             REASON_BAND_UNAVAILABLE: "全班暂无法计算",
             "exam_date_missing": "考试日期缺失，暂无法计算",

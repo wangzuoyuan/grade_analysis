@@ -300,7 +300,7 @@ export function ItemStatsWorkspace({
                 ) : null}
               </CardTitle>
               <CardDescription className="mt-1 text-xs">
-                纯本地计算（不调用模型）。按「满分 × 有效作答人数」计算得分率；多题按有效满分之和加权；缺考、未录、选做未选与待核分均不计入统计。
+                纯本地计算（不调用模型）。单题得分率 = 实得分合计 ÷（满分 × 有效作答人数）；多题按有效总满分加权；缺考、未录、选做未选与待核分均不计入统计。
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">

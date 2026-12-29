@@ -487,7 +487,7 @@ export function CorrectionAssignDialog({
                   {result.idempotent_replay ? '（已存在相同订正批次，未重复创建）' : ''}
                 </p>
                 <p className="mt-1 text-xs font-normal text-emerald-800">
-                  应交 {String(result.expected_count)} 人 · 共生成 {String(result.total_item_count)} 条个人订正题单（第 {String(result.snapshot_version)} 版）
+                  应交 {String(result.expected_count)} 人 · 共生成 {String(result.total_item_count)} 条个人订正题目（第 {String(result.snapshot_version)} 版）
                 </p>
                 <p className="mt-1 text-xs font-normal text-emerald-700">
                   原考试成绩不会被订正状态静默改动；可前往「教学 → 作业跟进 → 作业记录」点姓名查看并逐题改对。

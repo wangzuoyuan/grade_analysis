@@ -30,20 +30,13 @@ const LAYER_ORDER = ['all', 'high_score', 'critical', 'weak'] as const
 function layerReason(reason: string | null): string {
   const labels: Record<string, string> = {
     n_too_small: '该段可对比学生不足 8 人，暂不计算',
-    zero_variance: '提交率或成绩几乎完全相同，无法判断关联',
+    zero_variance: '提交率或成绩完全相同（无差异），无法计算相关系数',
     denominator_unknown_over_half: '超过一半学生缺少应交名单，暂不计算',
     band_unavailable: '教学工作台仅含单科成绩，不按总分段位分组',
     exam_date_missing: '考试日期缺失，暂无法计算',
     no_valid_exam_score: '该场无有效成绩，暂无法计算',
   }
   return reason ? labels[reason] ?? reason : '已纳入'
-}
-
-function classCorrLabel(r: number | null | undefined) {
-  if (r == null) return '暂不计算'
-  if (r >= 0.3) return `正相关（${r.toFixed(2)}）`
-  if (r <= -0.3) return `负相关（${r.toFixed(2)}）`
-  return `关系不明显（${r.toFixed(2)}）`
 }
 
 export function ClassCorrelationCard({ mode, scopeQ, scopeSubject, examNames }: {
@@ -108,11 +101,11 @@ export function ClassCorrelationCard({ mode, scopeQ, scopeSubject, examNames }: 
             const layer = data.layers[key]
             return <div key={key} className={`min-w-0 rounded-lg border p-3 ${layer.status === 'ok' ? 'border-sky-100 bg-sky-50/40' : 'border-slate-100 bg-slate-50'}`}>
               <h4 className="text-sm font-medium text-slate-700">{layer.label}</h4>
-              <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800">
-                {layer.status === 'ok' ? classCorrLabel(layer.r) : '暂不计算'}
+              <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800" title="Pearson 相关系数 r">
+                {layer.status === 'ok' && layer.r != null ? `相关系数 ${layer.r.toFixed(2)}` : '暂不计算'}
               </p>
-              <p className="mt-1 text-xs text-slate-500">
-                参与对比 {String(layer.n)} 人{layer.status === 'ok' && layer.rho != null ? ` · 参考相关度 ${layer.rho.toFixed(2)}` : ''}
+              <p className="mt-1 text-xs text-slate-500" title="Spearman 秩相关系数 ρ">
+                参与对比 {String(layer.n)} 人{layer.status === 'ok' && layer.rho != null ? ` · 秩相关 ${layer.rho.toFixed(2)}` : ''}
               </p>
               {layer.status !== 'ok' && layer.reason && <p className="mt-2 text-xs text-amber-700">{layerReason(layer.reason)}</p>}
             </div>

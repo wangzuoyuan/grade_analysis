@@ -353,7 +353,7 @@ export function GoalLineSettingsCard() {
         measures: followupMeasures.trim(),
         review_date: followupDate,
       })
-      setNotice(`已转为跟进（记录 #${result.id}），已保留当前目标线和历次差距以便复查`)
+      setNotice(`已转为跟进（记录 #${result.id}），已保留判定时的目标线和历次差距以便复查`)
       setFollowup(null)
       setFollowupMeasures('')
       setFollowupDate('')
@@ -715,7 +715,7 @@ export function GoalLineSettingsCard() {
                   </label>
                 </div>
                 <p className="mt-1 text-[10px] text-slate-400">
-                  转跟进时会自动保留当前目标线和历次差距，方便后续复查。
+                  转跟进时会自动保留判定时的目标线和历次差距，方便后续复查。
                 </p>
                 <div className="mt-2 flex gap-2">
                   <Button type="button" size="sm" onClick={() => void submitFollowup()} disabled={busy}>确认转跟进</Button>

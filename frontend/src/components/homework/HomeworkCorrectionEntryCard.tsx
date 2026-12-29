@@ -589,7 +589,7 @@ export function HomeworkCorrectionEntryCard({
           <div className="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-3 text-xs text-emerald-900">
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
             <span>
-              订正批次 #{String(paperResult.assignment_id)} 已创建，应交 {String(paperResult.expected_count)} 人 · 共 {String(paperResult.total_item_count)} 条个人订正题单。
+              订正批次 #{String(paperResult.assignment_id)} 已创建，应交 {String(paperResult.expected_count)} 人 · 共 {String(paperResult.total_item_count)} 条个人订正题目。
             </span>
           </div>
         ) : null}

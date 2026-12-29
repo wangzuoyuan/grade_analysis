@@ -18,21 +18,14 @@ const SUBJECTS = ['语文', '数学', '英语', '物理', '化学', '生物', '�
 const percent = (v: number | null | undefined) => v == null ? '—' : `${(v * 100).toFixed(1)}%`
 const signed = (v: number | null | undefined, scale = 1) => v == null ? '—' : `${v > 0 ? '+' : ''}${(v * scale).toFixed(1)}`
 
-function correlationSummary(v: number | null | undefined) {
-  if (v == null) return '先看逐次变化'
-  if (v >= 0.3) return `正相关（${v.toFixed(2)}）`
-  if (v <= -0.3) return `负相关（${v.toFixed(2)}）`
-  return `关系不明显（${v.toFixed(2)}）`
-}
-
 function Coefficient({ title, value, help }: { title: string; value: PersonalCorrelation; help: string }) {
   return <div className="min-w-0 rounded-lg border border-sky-100 bg-sky-50/40 p-3">
     <h4 className="text-sm font-medium text-slate-700">{title}</h4>
-    <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800">
-      {correlationSummary(value.tau)}
+    <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800" title="Kendall τb 相关系数">
+      {value.tau == null ? '先看逐次变化' : `相关系数 ${value.tau.toFixed(2)}`}
     </p>
-    <p className="mt-1 text-xs text-slate-500">
-      {value.n} 场可比{value.rho == null ? '' : ` · 参考相关度 ${value.rho.toFixed(2)}`}
+    <p className="mt-1 text-xs text-slate-500" title="Spearman 秩相关系数">
+      {value.n} 场可比{value.rho == null ? '' : ` · 秩相关 ${value.rho.toFixed(2)}`}
     </p>
     {value.reason && <p className="mt-2 text-xs text-amber-700">{personalReason(value.reason)}</p>}
     {value.tau_without_one && <p className="mt-2 text-xs text-slate-500">去掉任意一场后：{value.tau_without_one?.map(v => v.toFixed(2)).join(' ～ ')}{value.sensitive ? '（波动较大，结论不太稳）' : ''}</p>}
@@ -92,12 +85,12 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
             </div>
           </div>)}
       </div>
-      {percentileBasis && <p className="text-xs text-slate-500">百分位图向上代表更靠前；进步以年级前%向前推进的百分点表示。</p>}
+      {percentileBasis && <p className="text-xs text-slate-500">百分位图向上代表名次更靠前；进步以年级百分位前移的百分点表示。</p>}
     </div>}
     <div className="grid gap-2 xl:grid-cols-3">
-      <Coefficient title="提交率 × 成绩水平" value={student.correlations.submission} help="数值为正表示交作业越勤，成绩越靠前（仅供参考，不代表交作业直接带来提分）。" />
+      <Coefficient title="提交率 × 成绩水平" value={student.correlations.submission} help="相关系数为正表示考前提交率越高、成绩表现越好（百分位更靠前或等级分更高）；仅供参考，不代表交作业直接带来提分。" />
       <Coefficient title="提交率 × 较上次进步" value={student.correlations.progress} help="对比每次考前提交率与相比上次考试的进退步；中间缺考、缺成绩或跨年级时不强行连线。" />
-      <Coefficient title="负面评价率 × 成绩水平" value={student.correlations.negative} help="数值为负表示作业负面评价较多时成绩相对较弱。仅统计有评价≥3份且覆盖已交作业≥50%的考试。" />
+      <Coefficient title="负面评价率 × 成绩水平" value={student.correlations.negative} help="相关系数为负表示作业负面评价较多时成绩相对偏弱。仅纳入有评价≥3份且评价比例≥50%的考试。" />
     </div>
     <div className="rounded-lg border border-sky-100 bg-sky-50 p-3 text-sm leading-relaxed text-slate-700"><span className="font-medium">跟进建议：</span>{student.advice}</div>
     {student.caveats.length > 0 && <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed text-amber-800">{student.caveats.map(text => <li key={text}>{text}</li>)}</ul>}
@@ -105,7 +98,7 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
       <summary className="cursor-pointer text-sm font-medium text-slate-700">逐次考试明细（{student.timeline.length} 场）</summary>
       <div className="mt-2 max-w-full overflow-x-auto rounded-lg border border-slate-100" tabIndex={0} role="region" aria-label="逐次考试明细，可横向滚动">
         <table className="w-full min-w-[760px] text-left text-xs">
-          <thead className="bg-sky-50 text-slate-600"><tr>{['考试 / 考前范围', '成绩 / 进步', '提交率 / 应交数', '作业评价', '纳入情况'].map(h => <th key={h} className="whitespace-nowrap p-2 font-medium">{h}</th>)}</tr></thead>
+          <thead className="bg-sky-50 text-slate-600"><tr>{['考试 / 考前范围', '成绩 / 进步', '提交率 / 应交份数', '作业评价', '纳入情况'].map(h => <th key={h} className="whitespace-nowrap p-2 font-medium">{h}</th>)}</tr></thead>
           <tbody>{student.timeline.map(p => <tr key={p.exam_key} className="border-t border-slate-100 align-top text-slate-600">
             <td className="p-2"><p className="font-medium">{p.exam_name}</p><p>{p.exam_date ?? '日期不完整'}</p><p className="mt-1 text-slate-400">{p.window_start && p.window_end ? `${p.window_start} ～ ${p.window_end}` : '没有有效考前窗口'}</p>{p.window_truncated && <p className="mt-1 text-amber-700">原统计范围自 {p.window_start_untruncated} 起，与上一场重叠已截断{(p.overlap_batches ?? 0) > 0 ? `；重叠应交批次 ${p.overlap_batches} 批（${p.overlap_first_date} ～ ${p.overlap_last_date}）不重复计入本场` : ''}</p>}</td>
             <td className="p-2 tabular-nums"><p>{personalAchievement(p)}</p><p className="mt-1">进步 {signed(p.gain)}{p.gain == null ? '' : p.basis === 'grade_percentile' ? ' 百分点' : ' 分'}</p><p className="text-slate-400">原始分 {p.raw_score == null ? '—' : p.raw_score.toFixed(1)}（参考）</p></td>

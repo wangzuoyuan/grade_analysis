@@ -226,7 +226,7 @@ export function FollowUpReview({
             </p>
           </TableCell>
           <TableCell className="min-w-[190px] align-top"><p className="mb-2 text-xs text-slate-500">{record.targets?.length ? `${record.targets.filter(t => t.status !== 'open').length}/${record.targets.length} 项已结束` : record.metric_label}</p><ReviewValues record={record}/></TableCell>
-          <TableCell className="min-w-[110px] align-top"><span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">{record.record_status === 'open' ? '跟进中' : record.record_status === 'done' ? '教师已关闭' : '教师已取消'}</span>{record.record_status === 'open' && record.due && <p className="mt-2 text-xs font-medium text-amber-700">{record.due_today ? '今天到期复查' : '已到计划复查日'}</p>}<p className="mt-2 text-xs text-slate-500">{record.contrast.status === 'ready' ? '已有最新对比' : '等待新考试或课堂表现'}</p></TableCell>
+          <TableCell className="min-w-[110px] align-top"><span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">{record.record_status === 'open' ? '跟进中' : record.record_status === 'done' ? '教师已关闭' : '教师已取消'}</span>{record.record_status === 'open' && record.due && <p className="mt-2 text-xs font-medium text-amber-700">{record.due_today ? '今天到期复查' : '已到计划复查日'}</p>}<p className="mt-2 text-xs text-slate-500">{record.contrast.status === 'ready' ? '已有最新对比' : (record.contrast.reason === 'not_due_yet' || record.contrast.reason === 'no_comparable_exam') ? '等待新考试或课堂表现' : '暂无法对比'}</p></TableCell>
           <TableCell className="min-w-[100px] align-top space-y-2">
             {record.in_current_roster ? (
               <button

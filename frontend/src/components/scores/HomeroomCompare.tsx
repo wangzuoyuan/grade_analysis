@@ -823,7 +823,7 @@ export function HomeroomCompare() {
                           {ref.label}：{ref.value.toFixed(2)}
                         </Badge>
                         <span className="text-slate-500">
-                          统计人数：
+                          汇总范围：
                           {ref.denominatorType === 'examinees'
                             ? `实考 ${String(ref.denominator ?? '—')} 人`
                             : ref.denominatorType === 'classes'

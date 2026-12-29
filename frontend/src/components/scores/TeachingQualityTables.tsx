@@ -841,7 +841,7 @@ function CompareSectionCard({
                   {reference.label}：{reference.value.toFixed(2)}
                 </Badge>
                 <span className="text-slate-500">
-                  统计人数：
+                  汇总范围：
                   {reference.denominatorType === 'examinees'
                     ? `实考 ${String(reference.denominator ?? '—')} 人`
                     : reference.denominatorType === 'classes'

@@ -780,7 +780,7 @@ export function TeachingScores() {
           </div>
           {examGrade !== 1 && !isCore ? (
             <div className="space-y-1">
-              <span className="block text-xs font-medium text-slate-500">成绩显示</span>
+              <span className="block text-xs font-medium text-slate-500">分数类型</span>
               <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="原始分或等级分口径">
                 <button
                   type="button"

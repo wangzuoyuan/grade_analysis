@@ -300,7 +300,7 @@ export function DiagnosisReportView({ mode, personId, scope, examKey, print }: {
       </div>
 
       <section aria-labelledby="report-evidence-title" className="space-y-2">
-        <h2 id="report-evidence-title" className="text-base font-semibold">考试与作业依据</h2>
+        <h2 id="report-evidence-title" className="text-base font-semibold">考试记录与核查依据</h2>
         <p className="text-sm text-slate-700">
           {mode === 'homeroom' ? '本班全科及总分' : `任教学科 · ${report.evidence.scope.subject ?? '当前配置'}`}
           {' · '}{report.evidence.scope.term_id != null ? '所选学期' : '所选学年'}
