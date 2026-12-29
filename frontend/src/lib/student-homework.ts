@@ -44,7 +44,7 @@ export function personalReason(reason: string | null): string {
   const labels: Record<string, string> = {
     insufficient_evaluations: '有作业评价且覆盖达标的考试不足4场',
     insufficient_progress_pairs: '连续两次有效考试不足4组，先看逐次变化',
-    insufficient_exams: '可对比考试不足4场，先看逐场和相邻变化', homework_unchanged: '作业提交率没有变化，无法判断关联',
+    insufficient_exams: '可对比考试不足4场，先看逐场和相邻变化', homework_unchanged: '作业指标没有变化，无法判断关联',
     achievement_unchanged: '成绩没有变化，无法判断关联', mixed_grades: '跨年级不可混算，请选择一个年级',
     grade_missing: '班级或考试尚未注明年级', grade_conflict: '考试与班级年级不一致，需核对',
     score_missing: '缺考或未导入有效成绩', percentile_missing: '缺少年级百分位', grade_score_missing: '缺少等级分',

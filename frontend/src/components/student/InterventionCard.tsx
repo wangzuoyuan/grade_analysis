@@ -173,12 +173,18 @@ function ContrastPanel({
   ))}</div>
 }
 
+const WAITING_FOR_EXAM_REASONS = new Set(['not_due_yet', 'no_comparable_exam'])
+
 function MetricResult({contrast}: {contrast: ReviewContrast}) {
   if (contrast.status === 'pending') {
+    const pendingHeading =
+      contrast.reason && WAITING_FOR_EXAM_REASONS.has(contrast.reason)
+        ? '暂无法对比（等待新成绩）'
+        : '暂无法对比'
     return (
       <div className="mt-2 rounded-md bg-slate-50 p-2 text-xs text-slate-500">
         <p>
-          复查对比：<span className="font-medium text-warning-700">暂无法对比（等待新成绩）</span>
+          复查对比：<span className="font-medium text-warning-700">{pendingHeading}</span>
         </p>
         <p className="mt-1">{contrast.note}</p>
       </div>

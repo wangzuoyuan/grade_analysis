@@ -2386,7 +2386,7 @@ def homeroom_paired_compare(
     median_delta = _fmt_median([raw_by_pid[s.person_id][2] for s in students], is_delta=True)
     small_sample = len(students) < 5
     small_sample_note = (
-        "两场都考的学生不足 5 人，中间水平变化与各段结果仅供参考。"
+        "两场都考的学生不足 5 人，个人成绩变化的中位数与各段结果仅供参考。"
         if small_sample
         else None
     )
@@ -2407,7 +2407,7 @@ def homeroom_paired_compare(
         )
         summary_note = (
             f"参与对比 {len(students)} 人（未计入 {excluded_count} 人{mismatch_note}），"
-            f"中间值变化 {sign}{median_delta}{spec['unit']}，"
+            f"个人成绩变化中位数 {sign}{median_delta}{spec['unit']}，"
             f"进步 {improved_count} 人、持平 {unchanged_count} 人、退步 {declined_count} 人；"
             f"班内名次变动 {len(rank_swaps)} 人（仅供参考，实际进退步以成绩变化为准）。"
         )

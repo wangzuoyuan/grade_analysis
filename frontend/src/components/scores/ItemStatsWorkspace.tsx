@@ -390,7 +390,7 @@ export function ItemStatsWorkspace({
                   </div>
                 </div>
                 <div className="rounded-md border border-slate-200 bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">实得分 / 应得总分</div>
+                  <div className="text-[11px] text-slate-500">实得分合计 / 有效总满分</div>
                   <div
                     className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900"
                     data-testid="item-stats-ratio"
@@ -688,7 +688,7 @@ export function ItemStatsWorkspace({
                       <TableRow>
                         <TableHead className="min-w-[180px] whitespace-nowrap">题目 / 页码</TableHead>
                         <TableHead className="whitespace-nowrap">满分 / 依据</TableHead>
-                        <TableHead className="whitespace-nowrap">得分率（实得/总分）</TableHead>
+                        <TableHead className="whitespace-nowrap">得分率（实得/有效满分）</TableHead>
                         <TableHead className="whitespace-nowrap">总失分</TableHead>
                         <TableHead className="whitespace-nowrap">零 / 部分 / 满</TableHead>
                         <TableHead className="min-w-[150px] whitespace-nowrap">排除（缺/未/选/核）</TableHead>
@@ -942,7 +942,7 @@ export function ItemStatsWorkspace({
                     <tfoot>
                       <tr className="border-t-2 border-slate-200 bg-slate-50 font-medium">
                         <td className="sticky left-0 z-10 border-r border-slate-200 bg-slate-50 px-2.5 py-2 text-slate-700">
-                          得分率 / 实得与总分
+                          得分率 / 实得与有效满分
                         </td>
                         <td />
                         <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-800">
@@ -982,7 +982,7 @@ export function ItemStatsWorkspace({
                         <TableHead className="whitespace-nowrap">教学班（同卷）</TableHead>
                         <TableHead className="whitespace-nowrap">人数 / 有效格</TableHead>
                         <TableHead className="whitespace-nowrap">加权得分率</TableHead>
-                        <TableHead className="whitespace-nowrap">实得分 / 应得总分</TableHead>
+                        <TableHead className="whitespace-nowrap">实得分合计 / 有效总满分</TableHead>
                         <TableHead className="whitespace-nowrap">总失分</TableHead>
                         <TableHead className="whitespace-nowrap">排除格（缺/未/核）</TableHead>
                         {filtered.units.slice(0, 12).map((u) => (

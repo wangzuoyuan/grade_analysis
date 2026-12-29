@@ -506,7 +506,7 @@ def _review_completion_stats(db: Session, ctx: WorkspaceContext) -> dict:
         "due_records_n": int(counts.get("due_n") or 0),
         "note": (
             "复查完成率=已结案跟踪目标/全部跟踪目标（与复查列表同一查询口径）；"
-            "已忽略项单独统计、不计入完成；完成只说明教师已回看，不代表措施已见效"
+            "已忽略项单列，不计为已完成但仍计入总目标数；完成只说明教师已回看，不代表措施已见效"
             "或带来提分。"
         ),
     }

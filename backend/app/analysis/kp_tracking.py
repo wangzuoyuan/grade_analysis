@@ -2008,7 +2008,7 @@ def _compute_cell(
         if bonus_only:
             base["status"] = STATUS_UNKNOWN_MAX
             base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
-            base["status_detail"] = "仅含加分题（不计入常规总分统计）"
+            base["status_detail"] = "仅含加分题（不计入常规有效总满分统计）"
             return base
         if not effective_max_complete:
             base["status"] = STATUS_UNKNOWN_MAX
@@ -2065,7 +2065,7 @@ def _compute_cell(
     if bonus_only:
         base["status"] = STATUS_UNKNOWN_MAX
         base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
-        base["status_detail"] = "仅含加分题（不计入常规满分分母）"
+        base["status_detail"] = "仅含加分题（不计入常规有效总满分统计）"
         return base
     if not effective_max_complete:
         base["status"] = STATUS_UNKNOWN_MAX

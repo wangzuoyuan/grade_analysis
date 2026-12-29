@@ -12,7 +12,7 @@
 
 export const QUANTILE_METHOD = 'linear_r7'
 export const QUANTILE_METHOD_LABEL =
-  '通用线性插值法（与 Excel PERCENTILE.INC 一致）：中位数需实考 ≥ 1 人，中间一半区间需实考 ≥ 4 人'
+  '通用线性插值法（与 Excel PERCENTILE.INC 一致）：中位数需实考 ≥ 1 人，中间 50% 区间（25%–75% 百分位）需实考 ≥ 4 人'
 export const SMALL_SAMPLE_THRESHOLD = 5
 export const IQR_MIN_COUNT = 4
 

@@ -274,7 +274,7 @@ export function DashboardCompareCard({
                     </div>
                   ))}
                   <p className="pt-1 text-[10px] leading-relaxed text-slate-400">
-                    标准差按全体实考学生计算；{QUANTILE_METHOD_LABEL}。
+                    标准差为总体标准差；{QUANTILE_METHOD_LABEL}。
                     {mode === 'homeroom'
                       ? '各科满分与难度不同，仅并列查数，不作跨学科强弱推断。'
                       : '仅反映本人任教班情况，不代表全年级官方分布。'}

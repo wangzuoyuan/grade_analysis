@@ -163,7 +163,7 @@ export function PairedComparePanel({
             两次考试对比
           </CardTitle>
           <CardDescription>
-            至少导入两场考试后，可比较两场都考的学生成绩变化、各段变化与班内名次变化。
+            至少导入两场考试后，可比较两场都考的学生个人成绩变化的中位数、各段变化与班内名次变化。
           </CardDescription>
         </CardHeader>
       </Card>
@@ -240,7 +240,7 @@ export function PairedComparePanel({
               </div>
             ) : null}
 
-            {/* 摘要指标卡：参与对比人数 / 全班中间水平变化 / 进退步人数 / 班内名次变动 */}
+            {/* 摘要指标卡：参与对比人数 / 个人成绩变化的中位数 / 进退步人数 / 班内名次变动 */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
                 <p className="text-xs text-slate-500">参与对比人数</p>
@@ -253,12 +253,12 @@ export function PairedComparePanel({
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                <p className="text-xs text-slate-500">全班中间水平变化</p>
+                <p className="text-xs text-slate-500">个人成绩变化的中位数</p>
                 <p className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
                   {formatSignedDelta(data.median_delta, data.unit)}
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  中间值 {formatScore(data.median_a)} → {formatScore(data.median_b)}
+                  两次考试各自中位数 {formatScore(data.median_a)} → {formatScore(data.median_b)}
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
@@ -283,12 +283,12 @@ export function PairedComparePanel({
 
             <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">{data.summary_note}</p>
 
-            {/* 按前一次成绩看各段变化 */}
+            {/* 按前一次成绩分层变化 */}
             {data.groups.length > 0 ? (
               <div className="space-y-2">
                 <h4 className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                   <TrendingUp className="h-3.5 w-3.5 text-brand-500" />
-                  按前一次成绩看各段变化
+                  按前一次成绩分层变化
                 </h4>
                 <div className="overflow-x-auto rounded-lg border border-slate-200">
                   <Table className="text-xs">
@@ -296,9 +296,9 @@ export function PairedComparePanel({
                       <TableRow className="bg-slate-50">
                         <TableHead>前一次分段</TableHead>
                         <TableHead className="text-right">人数</TableHead>
-                        <TableHead className="text-right">前一次（中间值）</TableHead>
-                        <TableHead className="text-right">后一次（中间值）</TableHead>
-                        <TableHead className="text-right">变化</TableHead>
+                        <TableHead className="text-right">前一次中位数</TableHead>
+                        <TableHead className="text-right">后一次中位数</TableHead>
+                        <TableHead className="text-right">个人变化中位数</TableHead>
                         <TableHead className="text-right">进步 / 持平 / 退步</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -331,7 +331,7 @@ export function PairedComparePanel({
               </div>
               {data.rank_swaps.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  这次班内排名顺序没有变化（例如全班同步进步）；实际进退步请看上方「全班中间水平变化」和「进退步人数」。
+                  这次班内排名顺序没有变化（例如全班同步进步）；实际进退步请看上方「个人成绩变化的中位数」和「进退步人数」。
                 </p>
               ) : (
                 <div className="overflow-x-auto">

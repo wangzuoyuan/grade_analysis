@@ -135,8 +135,8 @@ export function AlertEffectiveness({ mode, scopeQ }: { mode: WorkspaceMode; scop
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
             <StatCard testId="alert-coverage" label={`提醒核查率（已核查/全部 · ${data.rules_version}）`} value={data.totals.coverage_text} hint="未核查不计入占比" />
             <StatCard testId="alert-helpful" label="有帮助占比（有帮助/已核查）" value={data.totals.helpful_text} hint="暂无核查记录时显示「暂无」" />
-            <StatCard testId="alert-review-completion" label="复查完成率（已结案目标/全部目标）" value={data.review_completion.completion_text} hint={`已忽略 ${data.review_completion.dismissed_n} 项（不计入完成率）· 仅说明已回看，不代表措施已见效`} />
-            <StatCard testId="alert-lead-time" label="导入到首次处理耗时（中间值）" value={data.lead_time.median_hours != null ? `${data.lead_time.median_hours} 小时` : '暂无'} hint={`首次反馈/建档 · 样本 ${data.lead_time.samples_n} · 补录排除 ${data.lead_time.excluded_negative_n} · 缺导入时刻 ${data.lead_time.missing_import_time_n}`} />
+            <StatCard testId="alert-review-completion" label="复查完成率（已结案目标/全部目标）" value={data.review_completion.completion_text} hint={`已忽略 ${data.review_completion.dismissed_n} 项（不计为已完成，仍计入总目标数）· 仅说明已回看，不代表措施已见效`} />
+            <StatCard testId="alert-lead-time" label="导入到首次处理耗时（中位数）" value={data.lead_time.median_hours != null ? `${data.lead_time.median_hours} 小时` : '暂无'} hint={`首次反馈/建档 · 样本 ${data.lead_time.samples_n} · 补录排除 ${data.lead_time.excluded_negative_n} · 缺导入时刻 ${data.lead_time.missing_import_time_n}`} />
           </div>
 
           <div className="overflow-x-auto">

@@ -1220,7 +1220,7 @@ def _compute_stats_payload(
         if g_confirmed and all_children_confirmed:
             # Case A: 整题与全部子项满分均已确认 → 仅计子项，整组只做参考（绝不把 8 和 3+5 算成 16）
             agg_mode = "children_confirmed"
-            agg_note = "所有子项满分均已确认，统计仅计各子项，整组不重复计入总分。"
+            agg_note = "所有子项满分均已确认，统计仅计各子项，整组不重复计入有效总满分。"
         elif g_confirmed and member_ids and not all_children_confirmed:
             # Case B: 只知整组满分（或子项部分未知）→ 仅当成员计分模式单一时按整组计入，
             # 混合计分模式（如 bonus+excluded 或 regular+bonus）无法确定常规有效分母，留空不计入
@@ -1240,7 +1240,7 @@ def _compute_stats_payload(
                 g_rate_status = RATE_STATUS_READY
                 g_rate_reason = None
                 g_counted = False
-                agg_note = "整组为加分题，单独展示，不计入常规总分统计。"
+                agg_note = "整组为加分题，单独展示，不计入常规有效总满分统计。"
             elif member_modes == {"optional"}:
                 g_mode = "optional"
                 g_rate_status = RATE_STATUS_READY
@@ -1265,7 +1265,7 @@ def _compute_stats_payload(
                 )
                 g_rate_reason = (
                     f"题组包含混合计分方式（{mode_labels_txt}）且子项满分未齐全，"
-                    "无法确定常规应得总分，不计入常规得分率与失分"
+                    "无法确定常规有效总满分，不计入常规得分率与失分"
                 )
                 g_counted = False
                 agg_note = g_rate_reason
@@ -1903,7 +1903,7 @@ def get_student_paper_detail(
         cat = c.get("category", "indeterminable")
         status_reason = c.get("reason")
         if u.get("scoring_mode") == "bonus" and not u.get("counted_in_total"):
-            bonus_note = "加分题（不计入常规总分与失分汇总）"
+            bonus_note = "加分题（不计入常规有效总满分与失分汇总）"
             status_reason = f"{status_reason}；{bonus_note}" if status_reason else bonus_note
         items_out.append(
             {
@@ -2334,7 +2334,7 @@ def build_lecture_csv(stats: dict[str, Any]) -> str:
         f"人数={sm.get('student_count', 0)}",
         f"计入总分题项={sm.get('counted_unit_count', 0)}",
         f"总实得={_fmt_num(sm.get('total_numerator'))}",
-        f"应得总分={_fmt_num(sm.get('total_denominator'))}",
+        f"有效总满分={_fmt_num(sm.get('total_denominator'))}",
         f"加权得分率={_fmt_pct(sm.get('weighted_score_rate'))}",
         f"总失分={_fmt_num(sm.get('total_loss'))}",
     ])
@@ -2342,7 +2342,7 @@ def build_lecture_csv(stats: dict[str, Any]) -> str:
     w.writerow([
         "题目", "类型", "卷面位置", "页码", "计分方式", "计入总分", "题型", "主考点",
         "已确认满分", "满分来源", "满分出处", "得分率", "状态说明",
-        "实得分合计", "应得总分（满分×有效人数）", "有效人数", "总失分", "实得均分",
+        "实得分合计", "有效总满分（满分×有效人数）", "有效人数", "总失分", "实得均分",
         "零分人数", "部分得分人数", "满分人数",
         "缺考人数", "未录人数", "未选做人数", "待核分人数", "排除原因明细",
         "参考答案", "作答分布",
@@ -2418,7 +2418,7 @@ def build_matrix_csv(stats: dict[str, Any]) -> str:
         "当前筛选汇总",
         f"人数={sm.get('student_count', 0)}",
         f"总实得={_fmt_num(sm.get('total_numerator'))}",
-        f"应得总分={_fmt_num(sm.get('total_denominator'))}",
+        f"有效总满分={_fmt_num(sm.get('total_denominator'))}",
         f"加权得分率={_fmt_pct(sm.get('weighted_score_rate'))}",
         f"总失分={_fmt_num(sm.get('total_loss'))}",
     ])
@@ -2454,7 +2454,7 @@ def build_matrix_csv(stats: dict[str, Any]) -> str:
         w.writerow(row)
 
     # 底部与讲评表严格对齐的汇总行
-    denom_row = ["", "有效人数 / 应得总分", "", "", _fmt_num(sm.get("total_denominator")), "", "", ""]
+    denom_row = ["", "有效人数 / 有效总满分", "", "", _fmt_num(sm.get("total_denominator")), "", "", ""]
     num_row = ["", "实得分合计", "", _fmt_num(sm.get("total_numerator")), "", "", "", _fmt_num(sm.get("total_loss"))]
     rate_row = ["", "得分率", "", "", "", _fmt_pct(sm.get("weighted_score_rate")), "", ""]
     for u in units:
