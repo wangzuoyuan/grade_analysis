@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { AlertCircle, RefreshCw, UserRound } from 'lucide-react'
 import { studentHomeworkAnalysis, type HomeworkScopeQuery, type WorkspaceMode } from '@/lib/api-v1'
-import { personalAchievement, personalReason, type PersonalCorrelation, type PersonalHomeworkStudent, type StudentHomeworkResponse } from '@/lib/student-homework'
+import { personalAchievement, personalReason, type PersonalCorrelation, type PersonalCorrelationKind, type PersonalHomeworkStudent, type StudentHomeworkResponse } from '@/lib/student-homework'
 import { displayStudentId } from '@/lib/student-id'
 import { apiErrorMessage } from '@/components/link/error-text'
 import { Button } from '@/components/ui/button'
@@ -18,7 +18,7 @@ const SUBJECTS = ['语文', '数学', '英语', '物理', '化学', '生物', '�
 const percent = (v: number | null | undefined) => v == null ? '—' : `${(v * 100).toFixed(1)}%`
 const signed = (v: number | null | undefined, scale = 1) => v == null ? '—' : `${v > 0 ? '+' : ''}${(v * scale).toFixed(1)}`
 
-function Coefficient({ title, value, help }: { title: string; value: PersonalCorrelation; help: string }) {
+function Coefficient({ title, value, help, kind }: { title: string; value: PersonalCorrelation; help: string; kind: PersonalCorrelationKind }) {
   return <div className="min-w-0 rounded-lg border border-sky-100 bg-sky-50/40 p-3">
     <h4 className="text-sm font-medium text-slate-700">{title}</h4>
     <p className="mt-2 text-lg font-semibold tabular-nums text-slate-800" title="Kendall τb 相关系数">
@@ -27,7 +27,7 @@ function Coefficient({ title, value, help }: { title: string; value: PersonalCor
     <p className="mt-1 text-xs text-slate-500" title="Spearman 秩相关系数">
       {value.n} 场可比{value.rho == null ? '' : ` · 秩相关 ${value.rho.toFixed(2)}`}
     </p>
-    {value.reason && <p className="mt-2 text-xs text-amber-700">{personalReason(value.reason)}</p>}
+    {value.reason && <p className="mt-2 text-xs text-amber-700">{personalReason(value.reason, kind)}</p>}
     {value.tau_without_one && <p className="mt-2 text-xs text-slate-500">去掉任意一场后：{value.tau_without_one?.map(v => v.toFixed(2)).join(' ～ ')}{value.sensitive ? '（波动较大，结论不太稳）' : ''}</p>}
     <p className="mt-2 text-xs leading-relaxed text-slate-500">{help}</p>
   </div>
@@ -88,9 +88,9 @@ function StudentDetail({ student, mode }: { student: PersonalHomeworkStudent; mo
       {percentileBasis && <p className="text-xs text-slate-500">百分位图向上代表名次更靠前；进步以年级百分位前移的百分点表示。</p>}
     </div>}
     <div className="grid gap-2 xl:grid-cols-3">
-      <Coefficient title="提交率 × 成绩水平" value={student.correlations.submission} help="相关系数为正表示考前提交率越高、成绩表现越好（百分位更靠前或等级分更高）；仅供参考，不代表交作业直接带来提分。" />
-      <Coefficient title="提交率 × 较上次进步" value={student.correlations.progress} help="对比每次考前提交率与相比上次考试的进退步；中间缺考、缺成绩或跨年级时不强行连线。" />
-      <Coefficient title="负面评价率 × 成绩水平" value={student.correlations.negative} help="相关系数为负表示作业负面评价较多时成绩相对偏弱。仅纳入有评价≥3份且评价比例≥50%的考试。" />
+      <Coefficient kind="submission" title="提交率 × 成绩水平" value={student.correlations.submission} help="相关系数为正表示考前提交率越高、成绩表现越好（百分位更靠前或等级分更高）；仅供参考，不代表交作业直接带来提分。" />
+      <Coefficient kind="progress" title="提交率 × 较上次进步" value={student.correlations.progress} help="对比每次考前提交率与相比上次考试的进退步；中间缺考、缺成绩或跨年级时不强行连线。" />
+      <Coefficient kind="negative" title="负面评价率 × 成绩水平" value={student.correlations.negative} help="相关系数为负表示作业负面评价较多时成绩相对偏弱。仅纳入有评价≥3份且评价比例≥50%的考试。" />
     </div>
     <div className="rounded-lg border border-sky-100 bg-sky-50 p-3 text-sm leading-relaxed text-slate-700"><span className="font-medium">跟进建议：</span>{student.advice}</div>
     {student.caveats.length > 0 && <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed text-amber-800">{student.caveats.map(text => <li key={text}>{text}</li>)}</ul>}

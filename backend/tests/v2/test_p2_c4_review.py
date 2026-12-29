@@ -245,6 +245,8 @@ class TestReviewPending:
         body = resp.json()
         assert body["status"] == "pending"
         assert body["reason"] == "no_target_metric"
+        assert "target_metric" not in body["note"]
+        assert "目标指标" in body["note"]
 
     def test_pending_no_baseline(self, client, p2c4_seed):
         """零成绩学生：target_metric 有但基线捕获不到 → pending/no_baseline。"""

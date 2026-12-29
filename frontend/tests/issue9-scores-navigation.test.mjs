@@ -126,7 +126,7 @@ test('教学成绩页：固定上下文、分数段点击筛人、共享快筛�
   assert.match(teachingDetailsSrc, /focusedPersonId === pid/)
 })
 
-test('两次考试对比组件展示参与对比人数、未计入人数、小样本、各段变化与班内名次变化', () => {
+test('两次考试对比组件展示参与对比人数、未计入人数、小样本、各段变化与对比组内名次变化', () => {
   assert.match(pairedSrc, /参与对比人数/)
   assert.match(pairedSrc, /未计入 \{String\(data\.excluded_count\)\} 人/)
   assert.match(pairedSrc, /column_mismatch_count/)
@@ -135,11 +135,44 @@ test('两次考试对比组件展示参与对比人数、未计入人数、小�
   assert.match(pairedSrc, /个人成绩变化的中位数/)
   assert.match(pairedSrc, /两次考试各自中位数/)
   assert.match(pairedSrc, /按前一次成绩分层变化/)
-  assert.match(pairedSrc, /班内名次变化/)
+  assert.match(pairedSrc, /对比组内名次变化/)
   assert.match(pairedSrc, /不代表成绩没进步/)
+  assert.doesNotMatch(pairedSrc, /班内名次|班内排名|两场都考|只考前一次|只考后一次/)
   assert.match(pairedSrc, /onSelectStudent\(String\(s\.person_id\), examB\)/)
   assert.match(homeroomSrc, /resolvePairedStudentJump\(/)
   assert.match(homeroomSrc, /if \(restore\.exam != null && studentsLoadedExam !== restore\.exam\) return/)
+})
+
+test('两次考试对比默认配对与下拉过滤防止倒序选择（P1 回归）', () => {
+  const exams = [
+    { exam_key: 'e3', exam_name: '期末', exam_date: '2025-12-20' },
+    { exam_key: 'e2', exam_name: '期中', exam_date: '2025-11-15' },
+    { exam_key: 'e1', exam_name: '月考', exam_date: '2025-10-10' },
+    { exam_key: 'e_nodate', exam_name: '补录考', exam_date: null },
+  ]
+  // 顶栏在最新场（期末）→ 前一次=期中、后一次=期末
+  assert.deepEqual(nav.resolveDefaultPairedExams(exams.slice(0, 3), 'e3'), { examA: 'e2', examB: 'e3' })
+  // 顶栏在中间场（期中）→ 前一次=月考、后一次=期中
+  assert.deepEqual(nav.resolveDefaultPairedExams(exams.slice(0, 3), 'e2'), { examA: 'e1', examB: 'e2' })
+  // 顶栏在最早场（月考）→ 自动正向配对为「前一次=月考、后一次=期中」，绝不倒序成「期末→月考」
+  assert.deepEqual(nav.resolveDefaultPairedExams(exams.slice(0, 3), 'e1'), { examA: 'e1', examB: 'e2' })
+
+  // 下拉过滤：当前前一次=期中(11-15)、后一次=期末(12-20)
+  // 前一次候选排除期末（及任何更晚考试）；后一次候选排除月考（早于期中）和期中本身；无日期场仍保留供核对
+  const filtered = nav.filterPairedExamOptions(exams, 'e2', 'e3')
+  assert.deepEqual(filtered.examAOptions.map((e) => e.exam_key), ['e2', 'e1', 'e_nodate'])
+  assert.deepEqual(filtered.examBOptions.map((e) => e.exam_key), ['e3', 'e_nodate'])
+
+  // 倒序检测：期末(12-20) 作为前一次、月考(10-10) 作为后一次 → true
+  assert.equal(nav.isReversePairedExamOrder(exams, 'e3', 'e1'), true)
+  assert.equal(nav.isReversePairedExamOrder(exams, 'e1', 'e3'), false)
+  assert.equal(nav.isReversePairedExamOrder(exams, 'e_nodate', 'e1'), false)
+  // 同日考试允许选择不误判倒序
+  const sameDay = [
+    { exam_key: 's1', exam_name: '上午考', exam_date: '2025-11-15' },
+    { exam_key: 's2', exam_name: '下午考', exam_date: '2025-11-15' },
+  ]
+  assert.equal(nav.isReversePairedExamOrder(sameDay, 's2', 's1'), false)
 })
 
 test('配对表点击姓名切换至目标考次并清除不适用的分段筛选（三场考试场景）', () => {

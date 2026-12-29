@@ -257,3 +257,118 @@ export function resolvePairedStudentJump({
     filterCleared,
   }
 }
+
+export interface PairedExamOption {
+  exam_key?: string
+  exam_name: string
+  exam_date: string | null
+}
+
+/** 考试稳定标识：优先使用后端生成的 exam_key，缺省回退 exam_name。 */
+export function examStableKey(e: Pick<PairedExamOption, 'exam_key' | 'exam_name'>): string {
+  return e.exam_key ?? e.exam_name
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function normalizedIsoDate(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const head = raw.slice(0, 10)
+  return ISO_DATE_RE.test(head) ? head : null
+}
+
+/**
+ * 比较两场考试的日期先后：
+ * - -1 表示 a 早于 b；
+ * -  1 表示 a 晚于 b；
+ * -  0 表示同日；
+ * - null 表示至少一场缺少标准日期，无法仅凭日期判定先后。
+ */
+export function compareExamChronology(
+  a: Pick<PairedExamOption, 'exam_date'>,
+  b: Pick<PairedExamOption, 'exam_date'>,
+): -1 | 0 | 1 | null {
+  const ad = normalizedIsoDate(a.exam_date)
+  const bd = normalizedIsoDate(b.exam_date)
+  if (!ad || !bd) return null
+  if (ad < bd) return -1
+  if (ad > bd) return 1
+  return 0
+}
+
+/**
+ * 为「两次考试对比」生成默认的前/后考试配对，保证前一次不晚于后一次：
+ * - 将考试按日期降序排列（最新在前，无日期排在最后）；
+ * - 若当前选中考试前面还有更早考试，则默认「前一次 = 上一场，后一次 = 当前场」；
+ * - 若当前选中考试本身已是最早一场，则默认「前一次 = 当前场，后一次 = 紧邻的下一场」，避免倒序。
+ */
+export function resolveDefaultPairedExams(
+  exams: ReadonlyArray<PairedExamOption>,
+  selectedExam: string | null,
+): { examA: string | null; examB: string | null } {
+  if (exams.length < 2) return { examA: null, examB: null }
+  const indexed = exams.map((exam, index) => ({ exam, index }))
+  indexed.sort((left, right) => {
+    const ld = normalizedIsoDate(left.exam.exam_date)
+    const rd = normalizedIsoDate(right.exam.exam_date)
+    if (ld && rd) {
+      if (ld !== rd) return rd.localeCompare(ld)
+      return left.index - right.index
+    }
+    if (ld && !rd) return -1
+    if (!ld && rd) return 1
+    return left.index - right.index
+  })
+  const ordered = indexed.map((item) => item.exam)
+  const foundIdx = selectedExam
+    ? ordered.findIndex((e) => examStableKey(e) === selectedExam)
+    : -1
+  const idx = foundIdx >= 0 ? foundIdx : 0
+  if (idx + 1 < ordered.length) {
+    return {
+      examA: examStableKey(ordered[idx + 1]),
+      examB: examStableKey(ordered[idx]),
+    }
+  }
+  return {
+    examA: examStableKey(ordered[idx]),
+    examB: examStableKey(ordered[idx - 1]),
+  }
+}
+
+/**
+ * 过滤两次考试下拉选项，禁止把晚于后一次的考试选作前一次，或把早于前一次的考试选作后一次。
+ * 若某场考试缺少日期或与对比场同日，则仍保留供教师核对选择。
+ */
+export function filterPairedExamOptions<T extends PairedExamOption>(
+  exams: ReadonlyArray<T>,
+  examA: string | null,
+  examB: string | null,
+): { examAOptions: T[]; examBOptions: T[] } {
+  const objA = examA ? exams.find((e) => examStableKey(e) === examA) ?? null : null
+  const objB = examB ? exams.find((e) => examStableKey(e) === examB) ?? null : null
+  const examAOptions = exams.filter((e) => {
+    if (examStableKey(e) === examB) return false
+    if (objB && compareExamChronology(e, objB) === 1) return false
+    return true
+  })
+  const examBOptions = exams.filter((e) => {
+    if (examStableKey(e) === examA) return false
+    if (objA && compareExamChronology(e, objA) === -1) return false
+    return true
+  })
+  return { examAOptions, examBOptions }
+}
+
+/** 判断所选「前一次考试」是否严格晚于「后一次考试」。 */
+export function isReversePairedExamOrder(
+  exams: ReadonlyArray<PairedExamOption>,
+  examA: string | null,
+  examB: string | null,
+): boolean {
+  if (!examA || !examB) return false
+  const objA = exams.find((e) => examStableKey(e) === examA)
+  const objB = exams.find((e) => examStableKey(e) === examB)
+  if (!objA || !objB) return false
+  return compareExamChronology(objA, objB) === 1
+}

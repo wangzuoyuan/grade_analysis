@@ -34,6 +34,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { cn } from '@/lib/utils'
 import { ExamSelect } from './ExamSelect'
 import { formatScore } from './shared'
+import {
+  examStableKey,
+  filterPairedExamOptions,
+  isReversePairedExamOrder,
+  resolveDefaultPairedExams,
+} from './scores-navigation'
 import type { StudentSubjectGroup } from '@/lib/homeroom-score-sort'
 
 export interface PairedMetricOption {
@@ -83,35 +89,38 @@ export function PairedComparePanel({
     return opts
   }, [subjects, totalTypes])
 
-  const defaultExamA = useMemo(() => {
-    if (exams.length < 2) return null
-    const idx = exams.findIndex((e) => (e.exam_key ?? e.exam_name) === selectedExam)
-    if (idx >= 0 && idx + 1 < exams.length) {
-      return exams[idx + 1].exam_key ?? exams[idx + 1].exam_name
-    }
-    const other = exams.find((e) => (e.exam_key ?? e.exam_name) !== selectedExam)
-    return other ? (other.exam_key ?? other.exam_name) : null
-  }, [exams, selectedExam])
+  const defaultPair = useMemo(
+    () => resolveDefaultPairedExams(exams, selectedExam),
+    [exams, selectedExam],
+  )
 
-  const [examA, setExamA] = useState<string | null>(defaultExamA)
-  const [examB, setExamB] = useState<string | null>(selectedExam)
+  const [pair, setPair] = useState<{ examA: string | null; examB: string | null }>(defaultPair)
+  const examA = pair.examA
+  const examB = pair.examB
+  const prevSelectedExamRef = useRef<string | null>(selectedExam)
   const [metric, setMetric] = useState<string>(metricOptions[0]?.value ?? 'total:主三门')
   const [data, setData] = useState<PairedCompareResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const reqRef = useRef(0)
 
   useEffect(() => {
-    setExamB(selectedExam)
-  }, [selectedExam])
-
-  useEffect(() => {
-    setExamA((curr) => {
-      if (curr && exams.some((e) => (e.exam_key ?? e.exam_name) === curr) && curr !== examB) {
-        return curr
+    const selectedChanged = prevSelectedExamRef.current !== selectedExam
+    prevSelectedExamRef.current = selectedExam
+    setPair((curr) => {
+      if (selectedChanged) return defaultPair
+      const hasA = curr.examA != null && exams.some((e) => examStableKey(e) === curr.examA)
+      const hasB = curr.examB != null && exams.some((e) => examStableKey(e) === curr.examB)
+      if (
+        !hasA ||
+        !hasB ||
+        curr.examA === curr.examB ||
+        isReversePairedExamOrder(exams, curr.examA, curr.examB)
+      ) {
+        return defaultPair
       }
-      return defaultExamA
+      return curr
     })
-  }, [defaultExamA, exams, examB])
+  }, [defaultPair, exams, selectedExam])
 
   useEffect(() => {
     if (!metricOptions.some((opt) => opt.value === metric)) {
@@ -119,14 +128,26 @@ export function PairedComparePanel({
     }
   }, [metricOptions, metric])
 
-  const examAOptions = useMemo(
-    () => exams.filter((e) => (e.exam_key ?? e.exam_name) !== examB),
-    [exams, examB],
+  const { examAOptions, examBOptions } = useMemo(
+    () => filterPairedExamOptions(exams, examA, examB),
+    [exams, examA, examB],
   )
-  const examBOptions = useMemo(
-    () => exams.filter((e) => (e.exam_key ?? e.exam_name) !== examA),
-    [exams, examA],
-  )
+
+  const missingExamDate = useMemo(() => {
+    const objA = examA ? exams.find((e) => examStableKey(e) === examA) : null
+    const objB = examB ? exams.find((e) => examStableKey(e) === examB) : null
+    return Boolean((objA && !objA.exam_date) || (objB && !objB.exam_date))
+  }, [exams, examA, examB])
+
+  function handleChangeExamA(nextA: string) {
+    if (nextA === examB || isReversePairedExamOrder(exams, nextA, examB)) return
+    setPair((curr) => ({ ...curr, examA: nextA }))
+  }
+
+  function handleChangeExamB(nextB: string) {
+    if (nextB === examA || isReversePairedExamOrder(exams, examA, nextB)) return
+    setPair((curr) => ({ ...curr, examB: nextB }))
+  }
 
   useEffect(() => {
     if (!examA || !examB || !metric) {
@@ -137,6 +158,11 @@ export function PairedComparePanel({
     if (examA === examB) {
       setData(null)
       setError('前一次和后一次不能选同一场考试，请选择两场不同考试')
+      return
+    }
+    if (isReversePairedExamOrder(exams, examA, examB)) {
+      setData(null)
+      setError('前一次考试日期晚于后一次考试，请按时间先后顺序选择（前一次早于后一次）')
       return
     }
     const req = ++reqRef.current
@@ -152,7 +178,7 @@ export function PairedComparePanel({
         setData(null)
         setError(apiErrorMessage(err))
       })
-  }, [examA, examB, metric, scopeQ])
+  }, [exams, examA, examB, metric, scopeQ])
 
   if (exams.length < 2) {
     return (
@@ -163,7 +189,7 @@ export function PairedComparePanel({
             两次考试对比
           </CardTitle>
           <CardDescription>
-            至少导入两场考试后，可比较两场都考的学生个人成绩变化的中位数、各段变化与班内名次变化。
+            至少导入两场考试后，可比较两场均有该项成绩的学生个人成绩变化的中位数、各段变化与对比组内名次变化。
           </CardDescription>
         </CardHeader>
       </Card>
@@ -177,10 +203,10 @@ export function PairedComparePanel({
           <div>
             <CardTitle className="flex items-center gap-2 text-base">
               <ArrowLeftRight className="h-4 w-4 text-brand-500" />
-              两次考试对比（仅比两场都考的学生）
+              两次考试对比（仅比两场均有该项成绩的学生）
             </CardTitle>
             <CardDescription className="mt-1">
-              只比较两场都有有效成绩的同一批学生，缺考或只考一场的不计入；实际进退步与班内名次变化分开看。
+              只比较两场都有该项有效成绩的同一批学生，缺考或缺少该项成绩的不计入；实际进退步与对比组内名次变化分开看。
             </CardDescription>
           </div>
           {data?.small_sample ? <Badge variant="warning">不足 5 人（仅供参考）</Badge> : null}
@@ -191,7 +217,7 @@ export function PairedComparePanel({
             <ExamSelect
               exams={examAOptions}
               value={examA}
-              onChange={setExamA}
+              onChange={handleChangeExamA}
               ariaLabel="前一次考试"
               className="h-8 w-[210px] max-w-full text-xs"
             />
@@ -201,7 +227,7 @@ export function PairedComparePanel({
             <ExamSelect
               exams={examBOptions}
               value={examB}
-              onChange={setExamB}
+              onChange={handleChangeExamB}
               ariaLabel="后一次考试"
               className="h-8 w-[210px] max-w-full text-xs"
             />
@@ -222,6 +248,11 @@ export function PairedComparePanel({
             </Select>
           </div>
         </div>
+        {missingExamDate ? (
+          <p className="text-[11px] text-amber-700 print:hidden">
+            所选考试缺少日期信息，请确认「前一次 / 后一次」的时间先后顺序。
+          </p>
+        ) : null}
       </CardHeader>
 
       <CardContent className="space-y-5">
@@ -240,7 +271,7 @@ export function PairedComparePanel({
               </div>
             ) : null}
 
-            {/* 摘要指标卡：参与对比人数 / 个人成绩变化的中位数 / 进退步人数 / 班内名次变动 */}
+            {/* 摘要指标卡：参与对比人数 / 个人成绩变化的中位数 / 进退步人数 / 对比组内名次变动 */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
                 <p className="text-xs text-slate-500">参与对比人数</p>
@@ -248,7 +279,7 @@ export function PairedComparePanel({
                   {String(data.paired_count)} 人
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  未计入 {String(data.excluded_count)} 人（只考前一次 {String(data.only_a_count)} / 只考后一次 {String(data.only_b_count)} / 两场均缺 {String(data.both_missing_count)}
+                  未计入 {String(data.excluded_count)} 人（仅前一次有该项 {String(data.only_a_count)} / 仅后一次有该项 {String(data.only_b_count)} / 两场均缺 {String(data.both_missing_count)}
                   {data.column_mismatch_count ? ` / 排名方式不同 ${String(data.column_mismatch_count)}` : ''}）
                 </p>
               </div>
@@ -273,11 +304,11 @@ export function PairedComparePanel({
                 <p className="mt-0.5 text-[11px] text-slate-400">按实际{data.metric_label}变化判定</p>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                <p className="text-xs text-slate-500">班内名次有变动</p>
+                <p className="text-xs text-slate-500">对比组内名次有变动</p>
                 <p className="mt-1 text-lg font-semibold tabular-nums text-slate-900">
                   {String(data.rank_swap_count)} 人
                 </p>
-                <p className="mt-0.5 text-[11px] text-slate-400">只看班内排名升降，不代表成绩没进步</p>
+                <p className="mt-0.5 text-[11px] text-slate-400">仅看参与对比学生内部排名升降，不代表成绩没进步</p>
               </div>
             </div>
 
@@ -323,15 +354,15 @@ export function PairedComparePanel({
               </div>
             ) : null}
 
-            {/* 班内名次变化 */}
+            {/* 对比组内名次变化 */}
             <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/40 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-xs font-semibold text-slate-700">班内名次变化</h4>
+                <h4 className="text-xs font-semibold text-slate-700">对比组内名次变化</h4>
                 <span className="text-[11px] text-slate-500">{data.rank_swap_note}</span>
               </div>
               {data.rank_swaps.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  这次班内排名顺序没有变化（例如全班同步进步）；实际进退步请看上方「个人成绩变化的中位数」和「进退步人数」。
+                  这次参与对比学生的组内排名顺序没有变化（例如全员同步进步）；实际进退步请看上方「个人成绩变化的中位数」和「进退步人数」。
                 </p>
               ) : (
                 <div className="overflow-x-auto">
@@ -342,7 +373,7 @@ export function PairedComparePanel({
                         <TableHead className="text-right">前一次</TableHead>
                         <TableHead className="text-right">后一次</TableHead>
                         <TableHead className="text-right">成绩变化</TableHead>
-                        <TableHead className="text-right">班内名次</TableHead>
+                        <TableHead className="text-right">对比组内名次</TableHead>
                         <TableHead className="text-right">名次升降</TableHead>
                       </TableRow>
                     </TableHeader>

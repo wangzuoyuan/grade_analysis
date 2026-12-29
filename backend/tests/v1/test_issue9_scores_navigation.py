@@ -322,6 +322,28 @@ def test_paired_compare_uniform_gain_not_judged_no_improvement(client, issue9_se
     assert body["rank_swaps"] == []
     assert "无人改善" not in body["summary_note"]
     assert "进步 3 人" in body["summary_note"]
+    assert "对比组内名次" in body["summary_note"]
+    assert "班内名次" not in body["summary_note"]
+    assert "班内名次" not in body["rank_swap_note"]
+    assert "两场都考" not in body["small_sample_note"]
+    assert "两场都考" not in body["rank_swap_note"]
+
+
+def test_paired_compare_rejects_reverse_chronological_order(client, issue9_seed, v1_seed):
+    """P1 回归：前一次考试日期严格晚于后一次考试时返回 422，防止进退步判断颠倒。"""
+    s = v1_seed
+    r = client.get(
+        f"{API}/homeroom/analysis/paired-compare",
+        params={
+            "exam_a": issue9_seed["exam_pair_b"],  # 2025-12-15（较晚）
+            "exam_b": issue9_seed["exam_pair_a"],  # 2025-12-05（较早）
+            "metric": "subject:数学",
+            "academic_year_id": s.ay_id,
+            "class_id": s.h6_id,
+        },
+    )
+    assert r.status_code == 422, r.text
+    assert "晚于" in r.text or "时间先后" in r.text
 
 
 def test_paired_compare_blocks_rank_column_switch(client, issue9_seed, v1_seed):

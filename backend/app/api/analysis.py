@@ -2244,6 +2244,18 @@ def homeroom_paired_compare(
         total_type=spec["avail_total"],
         metric_kind=spec["avail_metric_kind"],
     )
+    dates_a = avail_a.scope.exam_dates
+    dates_b = avail_b.scope.exam_dates
+    if dates_a and dates_b and min(dates_a) > max(dates_b):
+        raise InvalidScopeParam(
+            "前一次考试日期晚于后一次考试，请按时间先后顺序选择（前一次早于后一次）",
+            details={
+                "exam_a": exam_a,
+                "exam_b": exam_b,
+                "exam_a_date": min(dates_a).isoformat(),
+                "exam_b_date": max(dates_b).isoformat(),
+            },
+        )
     union_ids = sorted(
         set(avail_a.scope.applicable_member_ids) | set(avail_b.scope.applicable_member_ids)
     )
@@ -2386,7 +2398,7 @@ def homeroom_paired_compare(
     median_delta = _fmt_median([raw_by_pid[s.person_id][2] for s in students], is_delta=True)
     small_sample = len(students) < 5
     small_sample_note = (
-        "两场都考的学生不足 5 人，个人成绩变化的中位数与各段结果仅供参考。"
+        "两场均有该项有效成绩的学生不足 5 人，个人成绩变化的中位数与各段结果仅供参考。"
         if small_sample
         else None
     )
@@ -2409,7 +2421,7 @@ def homeroom_paired_compare(
             f"参与对比 {len(students)} 人（未计入 {excluded_count} 人{mismatch_note}），"
             f"个人成绩变化中位数 {sign}{median_delta}{spec['unit']}，"
             f"进步 {improved_count} 人、持平 {unchanged_count} 人、退步 {declined_count} 人；"
-            f"班内名次变动 {len(rank_swaps)} 人（仅供参考，实际进退步以成绩变化为准）。"
+            f"对比组内名次变动 {len(rank_swaps)} 人（仅在参与对比学生内部排序，仅供参考，实际进退步以成绩变化为准）。"
         )
 
     revisions = [

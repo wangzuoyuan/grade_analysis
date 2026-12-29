@@ -914,7 +914,9 @@ function CompareSectionCard({
                 {isEstimated ? (
                   <>
                     <TableHead className="text-right">中位数</TableHead>
-                    <TableHead className="text-right">中间 50%（25%–75% 百分位）</TableHead>
+                    <TableHead className="text-right" title="第 25 至第 75 百分位区间">
+                      中间 50%
+                    </TableHead>
                   </>
                 ) : null}
                 <TableHead className="text-right">{diffHead}</TableHead>

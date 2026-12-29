@@ -1102,7 +1102,7 @@ export default function StudentPage() {
                       {activeSeries.breakNotices.length > 0 && (
                         <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
                           <p className="font-medium">
-                            未连线说明（共 {activeSeries.breakNotices.length} 处，缺考或切换指标时不强行连线或跨缺口计算涨跌）：
+                            未连线说明（共 {activeSeries.breakNotices.length} 处，缺考、缺少该项成绩或切换指标时不强行连线，也不跨缺口计算涨跌）：
                           </p>
                           <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
                             {activeSeries.breakNotices.map((notice, idx) => (
@@ -1151,7 +1151,7 @@ export default function StudentPage() {
             历次{subject ?? ''}考试明细
           </CardTitle>
           <CardDescription className="text-xs">
-            相邻变化按上方选定指标「{activeMetricOption?.label ?? '—'}」逐场计算，遇缺考或切换指标时留空不跨场次计算；范围内名次按原始分排序（{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}）。
+            相邻变化按上方选定指标「{activeMetricOption?.label ?? '—'}」逐场计算，遇缺考、缺少该项成绩或切换指标时留空，不跨场次计算；范围内名次按原始分排序（{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}）。
           </CardDescription>
         </CardHeader>
         <CardContent>

@@ -467,7 +467,7 @@ class PairedCompareResponse(BaseModel):
     declined_count: int = 0
     rank_swap_count: int = 0
     rank_swap_note: str = (
-        "只看两场都考的同班同学内部排名的升降，不代表成绩本身没进步（全班一起提分时，班内名次可能不变）。"
+        "只看参与对比的这批学生内部排名的升降（不含未计入学生），不代表成绩本身没进步（全员一起提分时，组内名次可能不变）。"
     )
     groups: List[PairedCompareGroupSummary] = Field(default_factory=list)
     students: List[PairedCompareStudent] = Field(default_factory=list)

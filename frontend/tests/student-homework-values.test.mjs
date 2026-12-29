@@ -22,6 +22,11 @@ test('缺失指标、未知分母和不变作业给出不同解释', () => {
   assert.match(personalReason('percentile_missing'), /年级百分位/)
   assert.match(personalReason('denominator_unknown_over_half'), /应交名单/)
   assert.match(personalReason('homework_unchanged'), /没有变化/)
+  assert.match(personalReason('homework_unchanged', 'negative'), /负面评价率/)
+  assert.match(personalReason('homework_unchanged', 'submission'), /提交率/)
+  assert.match(personalReason('achievement_unchanged', 'progress'), /进步幅度完全相同/)
+  assert.doesNotMatch(personalReason('achievement_unchanged', 'progress'), /成绩没有变化/)
+  assert.match(personalReason('achievement_unchanged', 'submission'), /成绩水平完全相同/)
   assert.equal(personalReason('future_reason'), 'future_reason')
 })
 

@@ -83,9 +83,30 @@ def metric_meta_or_422(db: Session, ctx: WorkspaceContext, metric: str) -> dict:
         return defs.metric_meta(int(grade), metric, "frequency")
     except ValueError as exc:
         raise InvalidScopeParam(
-            "unsupported target_metric",
+            "当前年级不支持所选目标指标",
             details={"param": "target_metric", "target_metric": metric},
         ) from exc
+
+
+def _display_metric_label(db: Session, ctx: WorkspaceContext, code: str) -> str:
+    """将内部指标编码转为面向教师展示的中文名称。"""
+    raw = (code or "").strip()
+    if not raw:
+        return "未设定指标"
+    try:
+        meta = metric_meta_or_422(db, ctx, raw)
+        label = meta.get("label")
+        if label:
+            return str(label)
+    except InvalidScopeParam:
+        pass
+    if raw.startswith("total:"):
+        return f"{raw.split(':', 1)[1]}总分"
+    if raw.startswith("subject_grade:"):
+        return f"{raw.split(':', 1)[1]}等级分"
+    if raw.startswith("subject:"):
+        return raw.split(":", 1)[1]
+    return raw
 
 
 def unit_of_metric(meta: dict) -> str:
@@ -280,7 +301,7 @@ def _single_review_contrast(
             )
         return _pending(
             envelope, PENDING_NO_TARGET_METRIC,
-            "该干预未设定目标指标，无法生成对照；请在干预卡补充 target_metric。",
+            "该跟进记录未设定复查目标指标，无法生成对照；请在跟进记录中补充目标指标。",
         )
     metric = note.target_metric.strip()
     envelope["metric"] = metric
@@ -298,9 +319,11 @@ def _single_review_contrast(
     # 基线配数学目标）绝不跨指标硬算（PATCH 侧已自动重取，此处兜底旧数据）。
     baseline_metric = (baseline.get("metric") or "").strip()
     if baseline_metric and baseline_metric != metric:
+        base_label = _display_metric_label(db, ctx, baseline_metric)
+        cur_label = _display_metric_label(db, ctx, metric)
         return _pending(
             envelope, PENDING_BASELINE_INCOMPARABLE,
-            f"起始参考值属于 {baseline_metric}，与当前目标指标 {metric} 不一致"
+            f"起始参考值属于「{base_label}」，与当前目标指标「{cur_label}」不一致"
             "（修改目标后会自动重取起始参考值，也可手动填写覆盖），暂无法对比。",
         )
 
@@ -314,7 +337,7 @@ def _single_review_contrast(
             "percentile": "年级前百分位以 0–1 小数存储（前 40% = 0.4，不是 40）",
             "rank": "名次为不小于 1 的整数",
             "grade_score": "等级分按原始分值存储",
-        }.get(unit, f"期望 unit={unit}")
+        }.get(unit, "请核对数值与单位")
         return _pending(
             envelope, PENDING_BASELINE_INCOMPARABLE,
             f"起始参考值缺失、单位与目标指标不符或超出合理范围（{unit_hint}），暂无法对比。",

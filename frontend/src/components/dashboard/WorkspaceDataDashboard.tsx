@@ -1082,7 +1082,7 @@ export function WorkspaceDataDashboard({ mode }: { mode: WorkspaceMode }) {
 
                 {activeSeries && activeSeries.breakNotices.length > 0 ? (
                   <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
-                    <p className="font-medium">未连线说明（共 {activeSeries.breakNotices.length} 处，缺考或换指标处不强行连线）：</p>
+                    <p className="font-medium">未连线说明（共 {activeSeries.breakNotices.length} 处，缺考、缺少该项数据或切换指标处不强行连线）：</p>
                     <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
                       {activeSeries.breakNotices.slice(0, 4).map((notice, idx) => (
                         <li key={`${notice.examName}-${idx}`}>
