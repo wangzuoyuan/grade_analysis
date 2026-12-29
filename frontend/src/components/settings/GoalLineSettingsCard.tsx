@@ -12,7 +12,7 @@
  *   完全不受影响。
  */
 
-import { isBaseSubject } from '@/lib/comparable-series'
+import { allowsGradeScore, goalMetricFields, thresholdError } from '@/lib/goal-line-form'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -230,37 +230,32 @@ export function GoalLineSettingsCard() {
     return classes.teaching.map((c) => ({ id: c.class_id, label: `${c.label}（${c.subject}）` }))
   }, [classes, mode])
 
+  const teachingSubject = mode === 'teaching' ? scope?.subject : null
+  const allowGradeScore = allowsGradeScore(form, teachingSubject)
+  const metric = form.metric
+
   function startCreate() {
-    setForm(emptyForm())
+    setForm(goalMetricFields(emptyForm(), teachingSubject))
     setActionError(null)
     setNotice(null)
     setEditing({ mode: 'create' })
   }
 
   function startEdit(line: GoalLineItem) {
-    setForm(formFromLine(line))
+    setForm(goalMetricFields(formFromLine(line), teachingSubject))
     setActionError(null)
     setNotice(null)
     setEditing({ mode: 'edit', line })
   }
 
-  const targetSubject = mode === 'teaching' ? scope?.subject : form.subject.trim()
-  const allowGradeScore = !isBaseSubject(targetSubject) && form.grade !== '1'
-  const metric = !allowGradeScore && form.metric === 'grade_score' ? 'percent_rank' : form.metric
-
   function changeScope(next: FormState) {
-    const subject = mode === 'teaching' ? scope?.subject : next.subject.trim()
-    if (metric === 'grade_score' && (isBaseSubject(subject) || next.grade === '1')) {
-      setForm({ ...next, metric: 'percent_rank', line_value: '', band_width: '0' })
-    } else {
-      setForm({ ...next, metric })
-    }
+    setForm(goalMetricFields(next, teachingSubject))
   }
 
   function validateForm(): GoalLinePayload | string {
+    const error = thresholdError(form, teachingSubject)
+    if (error) return error
     const value = Number(form.line_value)
-    if (!Number.isFinite(value) || value < 0) return '线值须为非负数字'
-    if (metric === 'percent_rank' && value > 100) return '前百分比线值须在 0–100 之间'
     const band = Number(form.band_width || '0')
     if (!Number.isFinite(band) || band < 0) return '临界带宽度须为非负数字'
     if (form.valid_from && form.valid_to && form.valid_from > form.valid_to) {
@@ -416,13 +411,21 @@ export function GoalLineSettingsCard() {
               {editing.mode === 'create' ? '新建目标线（版本 1）' : `修改目标线（将追加为第 ${editing.line.version_no + 1} 版，旧版本保留）`}
               {mode === 'teaching' && scope?.subject ? ` · 科目固定为当前任教学科：${scope.subject}` : ''}
             </p>
+            {editing.mode === 'edit' && editing.line.metric !== metric && (
+              <p role="status" className="mt-2 text-sm text-amber-800">
+                {editing.line.metric === 'grade_score' && !allowGradeScore
+                  ? '当前年级或科目不支持原来的等级分目标。'
+                  : '目标指标已更改。'}
+                请按{metricMeta(metric).label}重新填写线值。临界带宽度留空表示不设置临界带。
+              </p>
+            )}
             <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <label className="space-y-1 text-xs text-slate-600">
                 指标
                 <select
                   className="h-9 w-full rounded-md border border-slate-300 bg-white text-sm"
                   value={metric}
-                  onChange={(e) => setForm({ ...form, metric: e.target.value as GoalMetric })}
+                  onChange={(e) => setForm(goalMetricFields(form, teachingSubject, e.target.value as GoalMetric))}
                 >
                   {METRIC_OPTIONS.filter(o => allowGradeScore || o.value !== 'grade_score').map((o) => (
                     <option key={o.value} value={o.value}>{o.label}</option>
@@ -441,7 +444,7 @@ export function GoalLineSettingsCard() {
               ) : null}
               <label className="space-y-1 text-xs text-slate-600">
                 线值
-                <Input type="number" step="0.01" min="0" className="h-9" value={form.line_value}
+                <Input type="number" step="0.01" min="0" className="h-9" required value={form.line_value}
                   onChange={(e) => setForm({ ...form, line_value: e.target.value })} />
               </label>
               <label className="space-y-1 text-xs text-slate-600">
@@ -519,7 +522,7 @@ export function GoalLineSettingsCard() {
               </div>
             </div>
             <div className="mt-3 flex gap-2">
-              <Button type="button" size="sm" onClick={() => void saveForm()} disabled={busy}>
+              <Button type="button" size="sm" onClick={() => void saveForm()} disabled={busy || !form.line_value.trim()}>
                 保存{editing.mode === 'edit' ? '为新版本' : ''}
               </Button>
               <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)} disabled={busy}>
