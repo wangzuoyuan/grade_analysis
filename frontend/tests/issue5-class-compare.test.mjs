@@ -206,7 +206,7 @@ test('首页 DashboardCompareCard：150 分卷均分 120 占比 80% 不截顶、
   assert.match(homeroomHtml, /中间 50%：112–130/)
   assert.match(homeroomHtml, /样本&lt;5/)
   assert.match(homeroomHtml, /<details[\s\S]*展开极值、标准差与算法说明/)
-  assert.match(homeroomHtml, /Hyndman-Fan Type 7/)
+  assert.match(homeroomHtml, /Excel PERCENTILE\.INC/)
 
   const teachingHtml = renderToStaticMarkup(
     React.createElement(DashboardCompareCard, {
@@ -272,7 +272,7 @@ test('首页 DashboardCompareCard：150 分卷均分 120 占比 80% 不截顶、
       onToggleFold: () => {},
     }),
   )
-  assert.match(teachingHtml, /仅任教班样本 · 非全级/)
+  assert.match(teachingHtml, /仅本人任教班 · 非全级/)
   assert.match(teachingHtml, /任教班样本加权均分（仅任教班，非全级）：74/)
   assert.match(teachingHtml, /实考 10\/12 人/)
   assert.match(teachingHtml, /width:60%/, '90/150 = 60%')

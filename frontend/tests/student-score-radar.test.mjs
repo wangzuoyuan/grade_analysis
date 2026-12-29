@@ -110,8 +110,8 @@ test('SSR 真渲染：高二场景一张雷达——两场考试两个多边形�
   }
   assert(!html.includes('主科雷达'), '轴数 ≤7 不拆分')
   assert(!html.includes('+3总分（等级和）'), '+3 不进雷达（其完整口径标签不得出现；3+3总分 是另一口径）')
-  assert.match(html, /总分轴为3\+3总分、三门总分口径，悬浮显示第 N 名/, '脚注列两个总分口径（2026-10-25 补三门总分）')
-  assert.match(html, /轴值已统一换算为 0–100 位次分/, '换算说明在场')
+  assert.match(html, /总分轴为3\+3总分、三门总分，悬停显示第 N 名/, '脚注列两个总分类型（2026-10-25 补三门总分）')
+  assert.match(html, /各科坐标已换算到 0–100 便于同图对比/, '换算说明在场')
   // 考试筛选 chips
   assert.match(html, /aria-label="隐藏10月考雷达"/)
   assert.match(html, /aria-label="隐藏期中考雷达"/)

@@ -126,7 +126,7 @@ class TestReviewReady:
         assert body["change"]["smaller_is_better"] is True
         assert body["review"]["due"] is False
         assert body["review"]["trigger"] == "new_comparable_exam"
-        assert "相对位置上升" in body["note"]
+        assert "负值表示进步" in body["note"]
         assert "不构成成功/失败判定" in body["note"]
         assert "不构成因果或提分保证" in body["note"]
 
@@ -166,7 +166,7 @@ class TestReviewReady:
         assert body["baseline"]["value"] == 0.5
         assert body["latest"]["value"] == 0.4
         assert body["change"]["value"] == -0.1
-        assert "相对位置上升" in body["note"]
+        assert "负值表示进步" in body["note"]
 
     def test_ready_grade_score_metric_teaching_domain(self, client, p2c4_seed):
         """教学域 subject_grade:物理 等级分口径：正值=数值升高（越大越好）。"""
@@ -185,7 +185,7 @@ class TestReviewReady:
         assert body["unit"] == "grade_score"
         assert body["change"]["value"] == 3.0
         assert body["change"]["smaller_is_better"] is False
-        assert "数值升高" in body["note"]
+        assert "正值表示升高" in body["note"]
         assert "不构成成功/失败判定" in body["note"]
 
 

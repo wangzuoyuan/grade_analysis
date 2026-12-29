@@ -798,7 +798,7 @@ export default function StudentPage() {
             </p>
             {subject && (
               <p className="mt-0.5 text-xs text-brand-600">
-                任教学科：{subject} · 参照群体：{populationLabel}
+                任教学科：{subject} · 排名范围：{populationLabel}
               </p>
             )}
           </div>
@@ -849,10 +849,10 @@ export default function StudentPage() {
             </div>
             <p className="mt-1.5 text-[11px] text-slate-600">
               {latestMetricPoint?.value == null
-                ? (latestMetricPoint?.missingReason ?? '最近一场缺少该指标，不跨口径补位')
+                ? (latestMetricPoint?.missingReason ?? '最近一场缺该项成绩，不改用其他指标替代')
                 : latestMetricDelta && !latestMetricDelta.comparable && latestMetricDelta.reason
                   ? latestMetricDelta.reason
-                  : `单位：${activeMetricOption?.unitLabel ?? '—'}（与下方趋势折线同口径）`}
+                  : `单位：${activeMetricOption?.unitLabel ?? '—'}（与下方趋势折线为同一指标）`}
             </p>
           </CardContent>
         </Card>
@@ -892,8 +892,8 @@ export default function StudentPage() {
               目标线状态
             </CardTitle>
             <CardDescription className="text-xs">
-              按同一条有效线输出跨线迁移（等于线算达标；临界带=线内侧相邻带宽）；
-              缺考/不可比场次显式注明，绝不转 0。目标变化保留历史，可追溯原版本。
+              按同一目标线显示达标状态变化（达到或超过目标线即达标；接近达标范围见目标线设置）；
+              缺考或无法比较的场次会如实标注，不会当作 0 分。目标线调整后会保留历史记录，方便后续复查。
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -1102,7 +1102,7 @@ export default function StudentPage() {
                       {activeSeries.breakNotices.length > 0 && (
                         <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
                           <p className="font-medium">
-                            缺指标 / 换口径断线说明（共 {activeSeries.breakNotices.length} 处，绝不跨缺口计算相邻变化）：
+                            未连线说明（共 {activeSeries.breakNotices.length} 处，缺考或切换指标时不强行连线或跨缺口计算涨跌）：
                           </p>
                           <ul className="mt-1 space-y-0.5 text-[11px] text-amber-700">
                             {activeSeries.breakNotices.map((notice, idx) => (
@@ -1151,7 +1151,7 @@ export default function StudentPage() {
             历次{subject ?? ''}考试明细
           </CardTitle>
           <CardDescription className="text-xs">
-            相邻变化按上方选定指标「{activeMetricOption?.label ?? '—'}」逐场计算，遇缺指标或换口径留空不跨缺口计算；范围内名次按原始分排序（{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}）。
+            相邻变化按上方选定指标「{activeMetricOption?.label ?? '—'}」逐场计算，遇缺考或切换指标时留空不跨场次计算；范围内名次按原始分排序（{TIE_RULE_MIN_RANK}，{NO_GRADE_RANK_INFERENCE_NOTE}）。
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -1290,9 +1290,9 @@ export default function StudentPage() {
                         </TableCell>
                         <TableCell>
                           {p.sourceDomain === 'homeroom' ? (
-                            <Badge variant="outline">班主任域投影</Badge>
+                            <Badge variant="outline">来自班主任同步</Badge>
                           ) : (
-                            <Badge variant="secondary">教学域</Badge>
+                            <Badge variant="secondary">教学工作台</Badge>
                           )}
                         </TableCell>
                       </TableRow>

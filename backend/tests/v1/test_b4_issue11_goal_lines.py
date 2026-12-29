@@ -209,20 +209,20 @@ def test_example_line_61_two_paths_diverge(client, goal_seed):
     label_jia, jia = _group_of(body, goal_seed, "jia", line["lineage_key"])
     # 六月登记缺考是数据缺口：分组回落到最近一次可评估（五月的持续未达），
     # 缺考场次本身仍以不可比+原因显示在历次距离里
-    assert label_jia == "持续未达"
+    assert label_jia == "连续未达标"
     assert jia["migration"]["streak_n"] == 3
     main_jia = [p for p in jia["distances"] if p["exam_name"] in (E1, E2, E3)]
     assert [(p["value"], p["state"]) for p in main_jia] == [
         (55.0, "below"), (58.0, "critical"), (58.0, "critical")]
     assert main_jia[0]["distance_text"] == "距线 6分"
-    assert main_jia[1]["distance_text"] == "距线 3分（临界带内）"
+    assert main_jia[1]["distance_text"] == "距线 3分（接近达标）"
 
     label_yi, yi = _group_of(body, goal_seed, "yi", line["lineage_key"])
-    assert label_yi == "刚跌出"
+    assert label_yi == "刚掉出目标线"
     main_yi = [p for p in yi["distances"] if p["exam_name"] in (E1, E2, E3)]
     assert [(p["value"], p["state"]) for p in main_yi] == [
         (67.0, "met"), (64.0, "met"), (58.0, "critical")]
-    assert yi["migration"]["label"] == "刚跌出"
+    assert yi["migration"]["label"] == "刚掉出目标线"
     assert main_yi[0]["distance_text"] == "比线靠前 6分"
     # 乙第四场登记缺考：数据缺口，轨迹止于第三场
     june_yi = next(p for p in yi["distances"] if p["exam_name"] == E4)
@@ -235,14 +235,14 @@ def test_equals_threshold_counts_as_met(client, goal_seed):
     line = _create_line(client, goal_seed)
     body = _summary(client, goal_seed, teaching_class_id=goal_seed.t6_id)
     label, bing = _group_of(body, goal_seed, "bing", line["lineage_key"])
-    assert label == "刚跌出"
+    assert label == "刚掉出目标线"
     # 主序列（2025期中/五月/六月是丙应参加却无行的考试，保留缺口点位）
     main_bing = [p for p in bing["distances"] if p["exam_name"] in (E1, E2)]
     assert main_bing[0]["state"] == "met"
     assert main_bing[0]["value"] == 61.0
     assert main_bing[0]["distance_text"] == "恰在线上"
     assert main_bing[1]["state"] == "critical"
-    assert main_bing[1]["distance_text"] == "距线 1分（临界带内）"
+    assert main_bing[1]["distance_text"] == "距线 1分（接近达标）"
 
 
 def test_missing_exam_and_missing_row_not_comparable(client, goal_seed):
@@ -307,7 +307,7 @@ def test_line_change_uses_effective_version_per_exam(client, goal_seed):
     # 三月 55 vs 61（v1）：below；四五月 58 vs 59（v2）：critical（带 2）
     assert [(p["version_no"], p["state"]) for p in bymarch] == [
         (1, "below"), (2, "critical"), (2, "critical")]
-    assert bymarch[1]["distance_text"] == "距线 1分（临界带内）"
+    assert bymarch[1]["distance_text"] == "距线 1分（接近达标）"
     # 换线后己（全班范围）：64（vs61 met）→63（vs59 met）→58（vs59 critical，
     # 临界带 [57,59)）→61（vs59 met）
     body_all = _summary(client, goal_seed)
@@ -428,7 +428,7 @@ def test_followup_snapshot_traces_original_version(client, goal_seed):
     assert snapshot["version_no"] == 1
     assert snapshot["line"]["line_value"] == 61
     assert len(snapshot["distances"]) == 5  # 2025期中 + 四场（无日期场次甲无行）
-    assert snapshot["migration"]["label"] == "持续未达"
+    assert snapshot["migration"]["label"] == "连续未达标"
     db.close()
 
     # 同线重复转跟进被拒
@@ -717,7 +717,7 @@ def test_absent_gap_breaks_migration_streak(client, goal_seed):
     assert xin_st["migration"]["streak_n"] == 1
     # 壬：67 met → 缺考 → 58 critical：跨缺口不判刚跌出 → 基线未达
     label_ren, ren_st = _find_student(body, line, "秦B壬")
-    assert label_ren == "基线未达"
+    assert label_ren == "首次即未达标"
     assert ren_st["migration"] is None
 
 
@@ -1028,7 +1028,7 @@ def test_followup_judged_version_ignores_absent_after_line_change(client, goal_s
     body = _summary(client, goal_seed)
     _, huan = _find_student(body, line, "秦B换线")
     assert huan is not None, "换线学生应在名单中"
-    assert huan["migration"]["label"] == "持续未达"   # 三场有效距离全来自 v1
+    assert huan["migration"]["label"] == "连续未达标"   # 三场有效距离全来自 v1
     june = next(p for p in huan["distances"] if p["exam_name"] == E4)
     assert june["reason_code"] == "absent"
     assert june["version_no"] == 2                   # 缺考场次带 v2 版本号
@@ -1154,7 +1154,7 @@ def test_missing_row_breaks_streak_and_summary_student_consistent(client, goal_s
     body = _summary(client, goal_seed)
     label, shao_sum = _find_student(body, line, "秦B少行")
     # 三月 below → 四月无行(gap) → 五月 critical：连续被打断，不判「持续未达 2 场」
-    assert label == "基线未达"
+    assert label == "首次即未达标"
     assert shao_sum["migration"] is None
     names = [p["exam_name"] for p in shao_sum["distances"] if p["exam_name"] in (E1, E2, E3, E4)]
     assert names == [E1, E2, E3, E4]

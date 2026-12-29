@@ -342,7 +342,7 @@ test('SSR 渲染：雷达图支持多场叠加、并排对照、突出单场、�
   assert.match(overlayHtml, /已突出/)
   assert.match(overlayHtml, /aria-label="雷达原值读数"/)
   assert.match(overlayHtml, /等级分 55（C\+）/)
-  assert.match(overlayHtml, /仅为绘图坐标，不代表年级中位；禁止按多边形面积下综合能力结论/)
+  assert.match(overlayHtml, /仅为绘图位置，不代表年级中位，也不能按多边形面积评价综合能力/)
 
   const sideBySideHtml = renderToStaticMarkup(
     React.createElement(radarMod.StudentScoreRadar, {

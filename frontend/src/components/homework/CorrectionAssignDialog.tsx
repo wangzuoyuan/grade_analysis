@@ -473,7 +473,7 @@ export function CorrectionAssignDialog({
             </Badge>
           </DialogTitle>
           <DialogDescription>
-            一场考试仅创建一个订正批次，每位学生保存自己布置时的题单、分值与来源版本快照。无需填写作业种类或专题。
+            一场考试仅创建一个订正批次，每位学生保存自己布置时的个人订正题单、分值与原卷版本记录。无需填写作业种类或专题。
           </DialogDescription>
         </DialogHeader>
 
@@ -484,10 +484,10 @@ export function CorrectionAssignDialog({
               <div>
                 <p>
                   订正批次 #{String(result.assignment_id)} 已创建
-                  {result.idempotent_replay ? '（幂等回放，未重复新建）' : ''}
+                  {result.idempotent_replay ? '（已存在相同订正批次，未重复创建）' : ''}
                 </p>
                 <p className="mt-1 text-xs font-normal text-emerald-800">
-                  应交 {String(result.expected_count)} 人 · 共冻结 {String(result.total_item_count)} 条逐人题目快照 · 快照 v{String(result.snapshot_version)}
+                  应交 {String(result.expected_count)} 人 · 共生成 {String(result.total_item_count)} 条个人订正题单（第 {String(result.snapshot_version)} 版）
                 </p>
                 <p className="mt-1 text-xs font-normal text-emerald-700">
                   原考试成绩不会被订正状态静默改动；可前往「教学 → 作业跟进 → 作业记录」点姓名查看并逐题改对。

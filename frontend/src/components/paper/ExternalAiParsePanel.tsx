@@ -634,7 +634,7 @@ export function ExternalAiParsePanel() {
     }
     return {
       ok: true,
-      message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认（服务端复核通过）。',
+      message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认。',
     }
   }
 
@@ -646,7 +646,7 @@ export function ExternalAiParsePanel() {
       requestId: payload.requestId,
       itemIds: payload.itemIds,
     })
-    return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效。' }
+    return { ok: true, message: '已撤销确认，修改后需重新确认整卷。' }
   }
 
   const activeTaskId = gen?.task.task_id ?? null
@@ -1050,7 +1050,7 @@ export function ExternalAiParsePanel() {
                       <th className="px-2 py-1.5">满分</th>
                       <th className="px-2 py-1.5">参考答案</th>
                       <th className="px-2 py-1.5">主考点</th>
-                      <th className="px-2 py-1.5">证据位置（文件 · 页码）</th>
+                      <th className="px-2 py-1.5">卷面出处（文件 · 页码）</th>
                       <th className="px-2 py-1.5">状态</th>
                       <th className="px-2 py-1.5">AI 问题</th>
                     </tr>

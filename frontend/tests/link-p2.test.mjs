@@ -51,8 +51,8 @@ test('学生配对面板只显式建对，绝不按同名/同号自动配对或�
   )
   assert.doesNotMatch(studentsPanel, /\.name\s*===?\s*\w+\.name/, '不得按姓名相等自动配对或预选')
   assert.doesNotMatch(studentsPanel, /\.person_id\s*===?\s*\w+\.person_id/, '不得按编号相等自动配对或预选')
-  assert.match(studentsPanel, /不会自动配对/, '界面必须声明同名同号不自动配对')
-  assert.match(studentsPanel, /配对后两工作台共享该生的任教学科数据/, '确认文案须说明共享后果')
+  assert.match(studentsPanel, /不会自动关联/, '界面必须声明同名同号不自动关联')
+  assert.match(studentsPanel, /确认关联后，两工作台共享该生的任教学科数据/, '确认文案须说明共享后果')
   assert.match(studentsPanel, /deleteLinkStudent\(link\.id, /, '既有配对必须可撤销')
 })
 

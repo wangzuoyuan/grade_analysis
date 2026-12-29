@@ -700,7 +700,7 @@ export function InAppPaperParsePanel({ onSwitchToExternal }: InAppPaperParsePane
       const problems = (res.problems ?? []).map(p => p.detail ?? p.message).filter(Boolean)
       throw new Error(problems.length > 0 ? problems.join('；') : (res.message ?? '整卷确认未通过'))
     }
-    return { ok: true, message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认（服务端复核通过）。' }
+    return { ok: true, message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认。' }
   }
 
   async function handleUnconfirm(payload: { itemIds: string[]; requestId: string }) {
@@ -711,7 +711,7 @@ export function InAppPaperParsePanel({ onSwitchToExternal }: InAppPaperParsePane
       requestId: payload.requestId,
       itemIds: payload.itemIds,
     })
-    return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效。' }
+    return { ok: true, message: '已撤销确认，修改后需重新确认整卷。' }
   }
 
   const isRunning = session?.run.status === 'running'
@@ -1421,7 +1421,7 @@ export function InAppPaperParsePanel({ onSwitchToExternal }: InAppPaperParsePane
                   <tr>
                     <th className="px-2 py-1.5">ID</th>
                     <th className="px-2 py-1.5">原表头</th>
-                    <th className="px-2 py-1.5">卷面题号 / 证据</th>
+                    <th className="px-2 py-1.5">卷面题号 / 出处</th>
                     <th className="px-2 py-1.5">满分 / 依据</th>
                     <th className="px-2 py-1.5">参考答案 / 位置</th>
                     <th className="px-2 py-1.5">主考点</th>

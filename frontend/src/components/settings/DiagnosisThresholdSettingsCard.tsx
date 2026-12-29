@@ -61,7 +61,7 @@ export function DiagnosisThresholdSettingsCard() {
       const res = await fetch(ENDPOINT, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({direction_rank_change: direction, streak_rank_change: streak})})
       if (!res.ok) throw new Error(await errorText(res))
       setConfig(await res.json() as Config)
-      setEditing(false); setNotice('诊断阈值已保存，刷新诊断与关注回看页面即可查看新口径')
+      setEditing(false); setNotice('诊断阈值已保存，刷新后将按新标准生效')
     } catch (reason) {setError(reason instanceof Error ? reason.message : '保存失败')}
     finally {setBusy(false)}
   }

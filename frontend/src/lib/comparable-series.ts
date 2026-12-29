@@ -276,21 +276,21 @@ export function explainComparableMismatch(
       const colB = refB.slice('school_rank:'.length)
       const labelA = RANK_COLUMN_LABELS[colA] ?? colA
       const labelB = RANK_COLUMN_LABELS[colB] ?? colB
-      reasons.push(`排名取值列切换（${labelA} → ${labelB}），参照群体不同`)
+      reasons.push(`两次排名方式不同（${labelA} → ${labelB}），排名范围不一致`)
     } else if (refA.includes('::pop=') && refB.includes('::pop=')) {
       const popA = refA.split('::pop=')[1]
       const popB = refB.split('::pop=')[1]
       if (popA !== popB) {
-        reasons.push(`参照群体变化（${popA} → ${popB}）`)
+        reasons.push(`排名范围变化（${popA} → ${popB}）`)
       } else {
-        reasons.push('参照群体或筛选范围变化')
+        reasons.push('排名范围或筛选范围变化')
       }
     } else {
-      reasons.push('参照群体或筛选范围变化')
+      reasons.push('排名范围或筛选范围变化')
     }
   }
   if (a.metric !== b.metric || a.unit !== b.unit) reasons.push('指标或单位不同')
-  return reasons.length > 0 ? reasons.join('；') : '口径标识不一致'
+  return reasons.length > 0 ? reasons.join('；') : '对比标准不一致'
 }
 
 export function buildScopePreferenceKey(scope: {
@@ -525,7 +525,7 @@ export function compareYearRankDetails(
       direction: null,
       directionLabel: null,
       text: '—',
-      reason: `排名取值列切换（${fromLabel} → ${toLabel}），参照群体不同，不计算名次变化`,
+      reason: `两次排名方式不同（${fromLabel} → ${toLabel}），暂不直接比较名次变化`,
     }
   }
   return compareComparableValues(
@@ -733,7 +733,7 @@ export function buildHomeroomTotalRankChart(
       totalType,
       yAxisDomain: ['auto', 'auto'],
       yAxisReversed: true,
-      description: '总分校名次走势（取值列在学籍排名与年级排名间切换时自动断线）',
+      description: '总分校名次走势（学籍排名与年级排名切换时自动断开，不直接连线）',
     }
     const rawPoints = examMatrix.map((row) => {
       const cell = row.totals[totalType]
@@ -1234,7 +1234,7 @@ export function buildTeachingStudentMetricOptions(
     yAxisDomain: [0, 100],
     yAxisReversed: true,
     yAxisTicks: [0, 25, 50, 75, 100],
-    description: '来源年级前百分比（0% 在顶部，越小越靠前）；缺指标或缺考处断线，不混用原始分。',
+    description: '来源年级前百分比（0% 在顶部，越小越靠前）；缺考或未录入时此处断开，不用原始分替代。',
   }
   const gradeScoreOpt: ComparableMetricOption = {
     id: 'grade_score',
@@ -1248,7 +1248,7 @@ export function buildTeachingStudentMetricOptions(
     yAxisDomain: [40, 70],
     yAxisReversed: false,
     yAxisTicks: [40, 46, 52, 58, 64, 70],
-    description: '选科赋分等级与等级分（40–70，E–A+）；缺等级分处留空断线，绝不拿原始分补位、不反推名次。',
+    description: '选科赋分等级与等级分（40–70，E–A+）；缺等级分时此处留空断开，不用原始分替代、不反推名次。',
   }
   const rawScoreOpt: ComparableMetricOption = {
     id: 'raw_score',
@@ -1645,8 +1645,8 @@ export function buildHomeroomDashboardOptions(
       yAxisDomain: ['auto', 'auto'],
       yAxisReversed: false,
       description: RANKLESS_TOTAL_TYPES.has(totalType)
-        ? `${display}口径（选科等级分之和，无年级排名，绝不与主三门/单科混连）`
-        : `${display}口径（仅统计含该总分口径的场次，缺该口径场次断线）`,
+        ? `${display}（选科等级分之和，无年级排名，不与主三门或单科混连）`
+        : `${display}（仅统计含该总分的场次，缺考或无该项时断开不连线）`,
     })
   }
   for (const subject of subjectOrder) {
@@ -1661,7 +1661,7 @@ export function buildHomeroomDashboardOptions(
       subject,
       yAxisDomain: ['auto', 'auto'],
       yAxisReversed: false,
-      description: `单科 ${subject} 原始分均分（与总分口径严格分开，不跨口径连线）`,
+      description: `单科 ${subject} 原始分均分（与总分分开展示，不混合连线）`,
     })
   }
 
@@ -1737,7 +1737,7 @@ export function buildHomeroomDashboardSeries(
       const hit = (stats.totals ?? []).find((t) => t.total_type === selectedOption.totalType)
       if (!hit || cleanNum(hit.avg) === null) {
         if (availableTotalTypes.length > 0) {
-          missingReason = `本场缺少「${selectedOption.totalType}」总分（仅有 ${availableTotalTypes.join('、')}），不跨口径连线`
+          missingReason = `本场缺少「${selectedOption.totalType}」总分（仅有 ${availableTotalTypes.join('、')}），不强行连线`
         } else if (availableSubjects.length > 0) {
           missingReason = `本场缺少「${selectedOption.totalType}」总分（仅有单科成绩），不混入单科均分`
         } else {

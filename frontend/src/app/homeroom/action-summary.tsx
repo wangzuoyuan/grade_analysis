@@ -505,17 +505,14 @@ export function HomeroomActionSummaryCard() {
                 </div>
                 {follow.units ? (
                   <p className="text-[11px] text-slate-500">
-                    按记录 ID 去重：普通提醒 {follow.units.reminders.open_n} 条 · 干预记录 {follow.units.interventions.open_n} 条 · 进行中子目标 {follow.units.targets.open_n}/{follow.units.targets.total_n} 项 · 涉及 {follow.units.persons.open_n} 人（过去 7 天到期仅作独立回顾，不与主排期重复合计）。
+                    进行中（不重复计数）：普通提醒 {follow.units.reminders.open_n} 条 · 跟进记录 {follow.units.interventions.open_n} 条 · 跟踪目标 {follow.units.targets.open_n}/{follow.units.targets.total_n} 项 · 涉及 {follow.units.persons.open_n} 人（过去 7 天到期仅作单独回顾，不重复合计）。
                   </p>
                 ) : null}
               </div>
             ) : null}
 
             <p className="text-[11px] text-slate-400">
-              摘要与优先关注由班级诊断特征（B1）与可查证事实（B2）同源生成；优先关注＝有成绩下滑或作业缺交事实的学生，
-              理由条数多的在前，不按类型排优先级，也不把多条事实合并成一个笼统的风险标签。待办与复查列表共用同一查询（按记录 ID 去重，兼容旧文本提醒与结构化干预）。
-              相关性观察与风险标注不构成因果或提分保证。
-              相关性观察与风险标注不构成因果或提分保证。
+              优先关注为有成绩下滑或作业缺交记录的学生，按涉及事项数排序（不按类型排优先级）。待办与复查列表不重复计数；以上提醒仅供参考，不构成因果或提分保证，需结合日常表现判断。
             </p>
           </>
         )}

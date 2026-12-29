@@ -564,11 +564,11 @@ def _build_next_step(buckets: List[str], follow_info: dict, origin: str) -> str:
         return f"查看 {n} 条到期有结果复查，记录目标观察并决定是否结案"
     if "due_pending" in buckets:
         n = follow_info.get("due_pending_count", 0)
-        return f"核对 {n} 条到期待数据复查：可补录成绩、等待新考或先登记课堂证据"
+        return f"核对 {n} 条到期待数据复查：可补录成绩、等待新考或先登记课堂表现"
     if "new_check" in buckets:
         if origin == "manual":
             return "核对手动补选依据，补充跟进措施或计划复查日"
-        return "核对变化与作业证据，决定建立跟进、暂缓或核实关闭"
+        return "核对变化与作业记录，决定建立跟进、暂缓或核实关闭"
     if "praise_worthy" in buckets:
         return "记录表扬并给予正向反馈"
     return "继续观察"
@@ -1030,7 +1030,7 @@ def attention_queue(
                     "kind": "manual",
                     "origin": "manual",
                     "label": "教师手动补选",
-                    "detail": manual_act.reason or "教师手动加入关注队列",
+                    "detail": manual_act.reason or "教师手动加入关注名单",
                     "record_id": None,
                     "bucket": "new_check",
                 }

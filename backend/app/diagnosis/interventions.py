@@ -57,8 +57,8 @@ def recommended_action_for_reason(
         if allow_classroom_evidence and code == "no_comparable_exam":
             return {
                 "action": "record_classroom_evidence",
-                "label": "等待新考试／登记课堂证据",
-                "detail": "尚无新可比考试，可等待下次考试，或先登记课堂观察证据。",
+                "label": "等待新考试／登记课堂表现",
+                "detail": "尚无新可比考试，可等待下次考试，或先登记课堂表现记录。",
                 "href": "",
             }
         return {
@@ -78,7 +78,7 @@ def recommended_action_for_reason(
         return {
             "action": "check_record",
             "label": "查登记",
-            "detail": "请核对基线、目标指标或作业/跟进登记记录。",
+            "detail": "请核对起始参考值、目标指标或作业/跟进登记记录。",
             "href": f"/{mode}/homework" if code == "homework_incomparable" else "",
         }
     if code == "transferred_out":
@@ -821,9 +821,9 @@ def apply_targets(db, ctx, note, inputs, anchor_changed=False):
             unit = unit_of_metric(metric_meta_or_422(db, ctx, metric))
             numeric = _numeric_baseline_value(baseline, unit)
             if numeric is None or not math.isfinite(numeric):
-                raise InvalidScopeParam('基线数值或单位与指标不一致', details={'param': 'targets'})
+                raise InvalidScopeParam('起始参考值或单位与目标指标不一致', details={'param': 'targets'})
             if baseline.get('metric', metric) != metric:
-                raise InvalidScopeParam('基线与目标指标不一致', details={'param': 'targets'})
+                raise InvalidScopeParam('起始参考值与目标指标不一致', details={'param': 'targets'})
             baseline.update(metric=metric, source='teacher')
             row.baseline_value = baseline
         elif old is None or ('baseline_value' in item.model_fields_set and item.baseline_value is None) or (

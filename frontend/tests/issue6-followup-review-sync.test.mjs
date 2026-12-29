@@ -80,7 +80,7 @@ test('Issue #6：班主任首页各数字链接带统一筛选参数并区分有
   assert.match(actionSummary, /已有新结果/, '首页须区分已有新结果')
   assert.match(actionSummary, /暂不可评/, '首页须区分暂不可评')
   assert.match(actionSummary, /独立回顾·过去 7 天到期/, '过去 7 天到期仅作独立回顾筛选')
-  assert.match(actionSummary, /普通提醒 .*干预记录 .*进行中子目标 .*涉及 .*人/, '展示清晰计数单位')
+  assert.match(actionSummary, /普通提醒 .*跟进记录 .*跟踪目标 .*涉及 .*人/, '展示清晰计数单位')
   assert.match(actionSummary, /subscribeFollowUpChanged/, '结案/修改后首页须自动同步刷新')
   assert.match(actionSummary, /cache: 'no-store'/, '首页行动摘要拉取禁用陈旧缓存')
 })

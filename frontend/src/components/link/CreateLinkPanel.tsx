@@ -434,7 +434,7 @@ export function CreateLinkPanel({
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                 <div>
                   <p className="font-medium">{preview.warning}</p>
-                  <p>同名同号学生不会自动配对，需逐人确认后才计入关联。</p>
+                  <p>同名或同学号学生不会自动关联，需逐人确认后才共享数据。</p>
                 </div>
               </div>
             ) : null}
@@ -490,8 +490,8 @@ export function CreateLinkPanel({
               <div className="space-y-1 text-sm text-success-600">
                 <p className="font-semibold text-success-600">关联已建立，按上述范围开始共享教学数据。</p>
                 <p>
-                  关联 ID <code className="font-mono">{String(result.link_id)}</code> · 版本{' '}
-                  <span className="font-mono">v{String(result.version)}</span> · 已配对学生{' '}
+                  关联编号 <code className="font-mono">{String(result.link_id)}</code> · 版本{' '}
+                  <span className="font-mono">v{String(result.version)}</span> · 已关联学生{' '}
                   <span className="font-mono tabular-nums">{String(result.linked_count)}</span> 人
                 </p>
                 <p className="text-xs text-success-600/80">

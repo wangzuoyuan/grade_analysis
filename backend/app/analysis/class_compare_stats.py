@@ -377,7 +377,7 @@ def compute_reference_mean(
             )
 
     if not allow_weighted_without_aggregate:
-        warnings.append("教学班无同范围官方汇总且未证实人群互斥，不直接合并计算总体均分")
+        warnings.append("暂不合并计算总体均分：教学班缺少同范围官方汇总，且各班可能存在重复学生")
         return None, warnings
 
     if require_band_sum_match and all_have_counts and not band_ok:

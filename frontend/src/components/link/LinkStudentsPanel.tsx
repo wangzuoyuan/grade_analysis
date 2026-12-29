@@ -221,8 +221,8 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
       applySelection(null, null)
       setNotice(
         r.skipped > 0
-          ? `已提交：新建 ${String(r.created)} 对，跳过已存在 ${String(r.skipped)} 对`
-          : `已建立配对（新建 ${String(r.created)} 对）`,
+          ? `已提交：新建 ${String(r.created)} 组关联，跳过已存在 ${String(r.skipped)} 组`
+          : `已建立关联（新建 ${String(r.created)} 组）`,
       )
       setRefreshNonce((n) => n + 1)
       onPairsChanged?.()
@@ -240,7 +240,7 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
     try {
       await deleteLinkStudent(link.id, revoking.linked_id)
       setRevoking(null)
-      setNotice('已撤销配对，该生跨域共享即时停止')
+      setNotice('已取消关联，不再在两工作台间共享该生数据')
       setRefreshNonce((n) => n + 1)
       onPairsChanged?.()
     } catch (err) {
@@ -253,10 +253,10 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
   return (
     <Card>
       <CardHeader>
-        <CardTitle>学生配对</CardTitle>
+        <CardTitle>学生关联对应</CardTitle>
         <CardDescription>
           教学班 <code className="font-mono">#{String(link.teaching_class_id)}</code>（
-          {link.subject || '—'}）：同名同号不会自动配对，需逐人确认后才计入关联共享。
+          {link.subject || '—'}）：同名或同学号不会自动关联，需逐人确认后才共享数据。
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
@@ -307,7 +307,7 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
             <div className="space-y-3 print:hidden">
               <div className="grid gap-3 md:grid-cols-2">
                 <CandidateColumn
-                  title="班主任班学生（未配对）"
+                  title="班主任班学生（未关联）"
                   subtitle="单选一人"
                   radioGroup={`pair-homeroom-${String(link.id)}`}
                   students={homeroomCandidates}
@@ -315,7 +315,7 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
                   onSelect={(id) => applySelection(id, selectedTeaching)}
                 />
                 <CandidateColumn
-                  title="教学班学生（未配对）"
+                  title="教学班学生（未关联）"
                   subtitle="单选一人"
                   radioGroup={`pair-teaching-${String(link.id)}`}
                   students={teachingCandidates}
@@ -324,11 +324,11 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
                 />
               </div>
               <p className="text-xs text-slate-400">
-                同名同号<b className="text-warning-600">不会自动配对</b>
+                同名或同学号<b className="text-warning-600">不会自动关联</b>
                 ；同名列出时请以别名（括号内）与编号人工核对。
               </p>
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <p className="text-xs text-slate-500">配对后两工作台共享该生的任教学科数据。</p>
+                <p className="text-xs text-slate-500">确认关联后，两工作台共享该生的任教学科数据。</p>
                 <div className="flex gap-2">
                   <Button
                     type="button"
@@ -344,7 +344,7 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
                     disabled={selectedHomeroom == null || selectedTeaching == null || creating}
                   >
                     {creating ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
-                    {creating ? '提交中…' : '建立配对'}
+                    {creating ? '提交中…' : '确认关联'}
                   </Button>
                 </div>
               </div>
@@ -353,9 +353,9 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
             {/* 既有配对结果表：宽表横向滚动（打印时全局样式展开为全宽） */}
             {pairs.length === 0 ? (
               <div className="rounded-lg border border-dashed border-slate-200 py-8 text-center">
-                <p className="text-sm text-slate-500">暂无已确认配对</p>
+                <p className="text-sm text-slate-500">暂无已关联学生</p>
                 <p className="mt-1 text-xs text-slate-400">
-                  未配对的学生不参与跨域共享；两侧候选均为空表示学生已全部配对。
+                  未关联的学生不跨工作台共享数据；两侧候选均为空表示学生已全部关联。
                 </p>
               </div>
             ) : (
@@ -393,14 +393,14 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
                               size="sm"
                               className="text-danger-500 hover:bg-danger-50 hover:text-danger-600"
                               disabled={revokingBusy}
-                              aria-label={`撤销 ${p.homeroom_name ?? ''} 与 ${p.teaching_name ?? ''} 的配对`}
+                              aria-label={`取消 ${p.homeroom_name ?? ''} 与 ${p.teaching_name ?? ''} 的关联`}
                               onClick={() => {
                                 setRevokeError(null)
                                 setRevoking(p)
                               }}
                             >
                               <Unlink className="h-4 w-4" aria-hidden="true" />
-                              撤销
+                              取消关联
                             </Button>
                           </TableCell>
                         </TableRow>
@@ -425,17 +425,17 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>确认撤销这条配对？</DialogTitle>
+            <DialogTitle>确认取消这条关联？</DialogTitle>
             <DialogDescription>
               {revoking ? (
                 <>
                   {revoking.homeroom_name ?? '—'}（班主任侧）与 {revoking.teaching_name ?? '—'}
-                  （教学侧）的配对。
+                  （教学侧）的对应关联。
                 </>
               ) : null}
             </DialogDescription>
           </DialogHeader>
-          <p className="text-sm text-slate-600">撤销后即时生效：该生的任教学科数据立即停止跨域共享。</p>
+          <p className="text-sm text-slate-600">取消关联后立即生效：不再在两工作台间共享该生的任教学科数据。</p>
           {revokeError ? (
             <p role="alert" className="rounded-md border border-danger-300 bg-danger-50 p-2 text-sm text-danger-600">
               {revokeError}
@@ -446,7 +446,7 @@ export function LinkStudentsPanel({ link, onPairsChanged }: LinkStudentsPanelPro
               返回
             </Button>
             <Button type="button" variant="destructive" disabled={revokingBusy} onClick={() => void handleRevokePair()}>
-              {revokingBusy ? '撤销中…' : '确认撤销'}
+              {revokingBusy ? '取消中…' : '确认取消关联'}
             </Button>
           </DialogFooter>
         </DialogContent>

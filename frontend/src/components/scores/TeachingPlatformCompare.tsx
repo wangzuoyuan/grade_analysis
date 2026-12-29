@@ -20,7 +20,7 @@ function ExamDetails({ id, grade }: { id: number; grade: number }) {
     return () => { stale = true }
   }, [id])
   if (error) return <p role="alert" className="rounded bg-red-50 p-4 text-red-700">{error}</p>
-  if (!data) return <p role="status" className="p-8 text-center text-slate-500">正在读取考试快照…</p>
+  if (!data) return <p role="status" className="p-8 text-center text-slate-500">正在加载班级对比数据…</p>
   return <TeachingQualityTables data={data} grade={grade} />
 }
 
@@ -48,7 +48,7 @@ export function TeachingPlatformCompare({title='班级对比'}:{title?:string}) 
       .catch(e=>{if(!stale)setError(apiErrorMessage(e))}).finally(()=>{if(!stale)setLoading(false)})
     return()=>{stale=true}
   },[scope.year,scope.grade,scope.subject,scope.generation,queryExam])
-  return <div className="min-w-0 space-y-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><h1 className="text-2xl font-semibold text-slate-900">{title}</h1><p className="mt-1 text-sm text-slate-500">按考试班级快照分开查看行政班、教学班官方质量分析与任教班自算样本，不跨班类合并冒充全级。</p></div><div className="flex gap-2"><Button asChild variant="outline"><Link href="/upload?ws=teaching">导入 / 补录</Link></Button></div></div>
+  return <div className="min-w-0 space-y-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><h1 className="text-2xl font-semibold text-slate-900">{title}</h1><p className="mt-1 text-sm text-slate-500">按行政班、教学班分开查看学校质量分析表与本人任教班统计，不混合比较。</p></div><div className="flex gap-2"><Button asChild variant="outline"><Link href="/upload?ws=teaching">导入 / 补录</Link></Button></div></div>
     <Card><CardContent className="space-y-4 pt-5"><PlatformScope value={scope}/><label className="block text-sm text-slate-600">考试<select aria-label="官方质量分析考试" className="ml-2 max-w-full rounded border bg-white py-2 pl-2" value={selected??''} onChange={e=>setSelected(Number(e.target.value))}><option value="" disabled>{loading?'加载中…':'选择考试'}</option>{exams.map(e=><option key={e.id} value={e.id}>{e.exam_name} · {e.exam_date}</option>)}</select></label></CardContent></Card>
     {error?<p role="alert" className="text-red-700">{error}</p>:null}
     {!loading&&!error&&!exams.length?<Card><CardContent className="space-y-3 py-10 text-center"><p className="font-medium text-slate-700">此学年、年级尚无教学平台考试</p><p className="text-sm text-slate-500">导入学生明细或质量分析表后即可查看。</p></CardContent></Card>:null}

@@ -28,7 +28,7 @@ LEFT_AFTER_EXAM = date(2026, 8, 1)  # 早于运行时“今天”，晚于样本
 
 EXAM_H_ONLY = "F09T投影考"  # 仅 H 域有物理事实（teaching 经反向投影可读）
 EXAM_T_ONLY = "F09H投影考"  # 仅 T 域有物理事实（homeroom 经正向投影可读）
-BANDS_DETAIL = "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
+BANDS_DETAIL = "段位按年级名次划分，当前范围暂无名次数据，无法计算"
 
 
 def _db():

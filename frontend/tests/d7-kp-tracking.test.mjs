@@ -38,7 +38,7 @@ test('KpTrackingWorkspace distinguishes all required states and controls', () =>
     '未录',
     '要求不同·仅并排',
     '仅一次考查',
-    '原卷与跨场对比证据',
+    '原卷题目与历次对比',
     '标准知识点目录',
     '试卷考点确认',
   ]) {

@@ -73,9 +73,9 @@ type MetricUnit = 'rank' | 'percentile' | 'grade_score'
 
 
 const BASELINE_PLACEHOLDER: Record<MetricUnit, string> = {
-  percentile: '基线值（可选，按百分数填：40 = 年级前 40%；留空=自动取最近一场）',
-  rank: '基线值（可选，名次，如 300；留空=自动取最近一场）',
-  grade_score: '基线值（可选，等级分；留空=自动取最近一场）',
+  percentile: '起始参考值（可选，按百分数填：40 = 年级前 40%；留空自动取最近一次考试）',
+  rank: '起始参考值（可选，名次，如 300；留空自动取最近一次考试）',
+  grade_score: '起始参考值（可选，等级分；留空自动取最近一次考试）',
 }
 
 function todayStr(offsetDays = 0) {
@@ -189,7 +189,7 @@ function MetricResult({contrast}: {contrast: ReviewContrast}) {
     <div className="mt-2 space-y-1 rounded-md bg-brand-50/60 p-2 text-xs text-slate-600">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         <span>
-          基线：
+          起始参考值：
           <span className="font-medium text-slate-800">
             {formatValue(contrast.baseline?.value, contrast.unit)}
           </span>{' '}
@@ -328,9 +328,9 @@ export default function InterventionCard({mode, personId, scopeQ: scopeInput = D
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">{[...options, ...form.targets.filter(t => !options.some(o => o.value === t.metric)).map(t => ({value: t.metric, label: metricLabel(t.metric), kind: ''}))].map(o => <label key={o.value} className="flex items-start gap-2 text-sm"><input type="checkbox" checked={form.targets.some(t => t.metric === o.value)} onChange={() => toggleMetric(o.value)} className="mt-1"/>{metricLabel(o.value)}</label>)}</div>
         </fieldset>
         <div className="space-y-2">{form.targets.map(t => <label key={t.metric} className="block rounded-md bg-slate-50 p-2 text-sm">
-          <span>{metricLabel(t.metric)} · 基线</span>
+          <span>{metricLabel(t.metric)} · 起始参考值</span>
           {t.original?.baseline_value?.value != null && <span className="ml-2 text-xs text-slate-500">原值：{formatValue(Number(t.original.baseline_value.value), t.original.baseline_value.unit ?? metricUnit(t.metric))}</span>}
-          <input aria-label={`${metricLabel(t.metric)}基线`} value={t.baseline} onChange={e => update('targets', form.targets.map(row => row.metric === t.metric ? {...row, baseline: e.target.value} : row))} placeholder={t.original ? '留空保留原基线；填写数值可修改' : BASELINE_PLACEHOLDER[metricUnit(t.metric)]} className="mt-1 w-full min-w-0 rounded-md border p-2 text-sm"/>
+          <input aria-label={`${metricLabel(t.metric)}起始参考值`} value={t.baseline} onChange={e => update('targets', form.targets.map(row => row.metric === t.metric ? {...row, baseline: e.target.value} : row))} placeholder={t.original ? '留空保留原起始值；填写数值可修改' : BASELINE_PLACEHOLDER[metricUnit(t.metric)]} className="mt-1 w-full min-w-0 rounded-md border p-2 text-sm"/>
         </label>)}</div>
         {editing && <p className="text-xs text-slate-500">取消已保存指标的勾选会结束该指标并保留历史。新增指标沿用本条干预的开始日。</p>}
         <textarea aria-label="谈话沟通纪要" value={form.content} onChange={e => update('content', e.target.value)} placeholder="本次谈话/沟通纪要（可选，缺省用问题摘要）" rows={2} className="w-full rounded-md border p-2 text-sm"/>
@@ -349,21 +349,21 @@ export default function InterventionCard({mode, personId, scopeQ: scopeInput = D
             <div className="flex flex-wrap items-center gap-2">
               <span>{metricLabel(t.metric)}</span><Badge variant="secondary">{STATUS_META[t.status].label}</Badge>
               {t.outcome_status && <Badge variant="outline" className="text-[11px]">{outcomeStatusLabel(t.outcome_status)}</Badge>}
-              <span className="text-xs text-slate-500">基线：{formatValue(t.baseline_value?.value == null ? null : Number(t.baseline_value.value), t.baseline_value?.unit ?? metricUnit(t.metric))}{t.baseline_value?.exam_name ? `（${t.baseline_value.exam_name}）` : ''}{t.baseline_value ? t.baseline_value.source === 'teacher' ? ' · 手填' : ' · 自动捕获' : ''}</span>
+              <span className="text-xs text-slate-500">起始参考值：{formatValue(t.baseline_value?.value == null ? null : Number(t.baseline_value.value), t.baseline_value?.unit ?? metricUnit(t.metric))}{t.baseline_value?.exam_name ? `（${t.baseline_value.exam_name}）` : ''}{t.baseline_value ? t.baseline_value.source === 'teacher' ? ' · 手填' : ' · 自动填入' : ''}</span>
               {t.status === 'open' ? (
                 <div className="flex flex-wrap gap-1"><Button size="sm" variant="outline" disabled={saving} aria-label={`${metricLabel(t.metric)}完成跟进`} onClick={() => closeTarget(n, t.metric, 'done')}><CalendarCheck className="mr-1 h-3 w-3"/>完成跟进</Button><Button size="sm" variant="ghost" disabled={saving} aria-label={`${metricLabel(t.metric)}不再跟进`} onClick={() => closeTarget(n, t.metric, 'dismissed')}>不再跟进</Button></div>
               ) : (
                 <Button size="sm" variant="ghost" disabled={saving} aria-label={`${metricLabel(t.metric)}重新打开`} onClick={() => closeTarget(n, t.metric, 'open')}>重新打开该目标</Button>
               )}
             </div>
-            {t.classroom_evidence && <p className="text-xs text-emerald-700">课堂证据{t.evidence_date ? `（${t.evidence_date}）` : ''}：{t.classroom_evidence}</p>}
+            {t.classroom_evidence && <p className="text-xs text-emerald-700">课堂表现记录{t.evidence_date ? `（${t.evidence_date}）` : ''}：{t.classroom_evidence}</p>}
             {t.result_note && <p className="text-xs text-slate-600">复查记录：{t.result_note}</p>}
           </div>)}
           {targets.length === 0 && n.status === 'open' && <div className="flex gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'done')}>标记完成并关闭</Button><Button size="sm" variant="ghost" disabled={saving} onClick={() => closeTarget(n, null, 'dismissed')}>不再跟进</Button></div>}
-          <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => edit(n)}>编辑干预</Button>{n.status !== 'open' && <Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'open')}>重新打开</Button>}{targets.length > 0 && <Button size="sm" variant="ghost" onClick={() => toggleExpand(n.id)}>{expanded.has(n.id) ? '收起复查对照' : '查看复查对照'}</Button>}</div>
+          <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => edit(n)}>编辑干预</Button>{n.status !== 'open' && <Button size="sm" variant="outline" disabled={saving} onClick={() => closeTarget(n, null, 'open')}>重新打开</Button>}{targets.length > 0 && <Button size="sm" variant="ghost" onClick={() => toggleExpand(n.id)}>{expanded.has(n.id) ? '收起前后对比' : '查看前后对比'}</Button>}</div>
           {expanded.has(n.id) && <ContrastPanel mode={mode} noteId={n.id} scopeQ={scopeQ} />}
         </div>
-      })}<p className="text-[11px] text-slate-400">复查对照只呈现数据事实，不自动判定干预成功或失败；结合班级近况由教师自行研判。</p></div>}
+      })}<p className="text-[11px] text-slate-400">仅展示前后成绩变化，不自动判定干预成功或失败；请结合班级近况由教师自行判断。</p></div>}
     </CardContent>
   </Card>
 }

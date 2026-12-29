@@ -73,7 +73,7 @@ RATE_STATUS_EXCLUDED_MODE = "excluded_mode"
 
 RATE_STATUS_LABELS = {
     RATE_STATUS_READY: "可计算",
-    RATE_STATUS_NO_VALID_DENOM: "无有效分母",
+    RATE_STATUS_NO_VALID_DENOM: "暂无有效作答",
     RATE_STATUS_UNCONFIRMED: "未确认",
     RATE_STATUS_UNKNOWN_MAX: "满分未知",
     RATE_STATUS_GROUP_ONLY: "仅知整题满分",
@@ -96,7 +96,7 @@ SCORING_MODE_LABELS = {
     "excluded": "不计分",
 }
 
-DISCLAIMER_OBJECTIVE_ONLY = "仅呈现经核实的客观得分、分值证据与作答事实，不根据失分推断具体错因。"
+DISCLAIMER_OBJECTIVE_ONLY = "仅呈现经核实的客观得分、分值出处与作答情况，不根据失分推断具体错因。"
 
 
 def _round4(v: Optional[float]) -> Optional[float]:
@@ -414,7 +414,7 @@ def _evaluate_raw_item_cell(
                 "score": None,
                 "raw_answer": None,
                 "raw_score_text": None,
-                "reason": "考试成绩记录为缺考，不计入分母",
+                "reason": "考试成绩记录为缺考，不计入统计",
             }
         return {
             "status": CELL_UNRECORDED,
@@ -432,7 +432,7 @@ def _evaluate_raw_item_cell(
             "score": None,
             "raw_answer": score_row.raw_answer if score_row else None,
             "raw_score_text": score_row.raw_score_text if score_row else None,
-            "reason": f"待核分（暂缓行：{detail}），不计入分母",
+            "reason": f"待核分（待核对记录：{detail}），不计入统计",
         }
 
     if resp.match_status == "absent":
@@ -441,7 +441,7 @@ def _evaluate_raw_item_cell(
             "score": None,
             "raw_answer": score_row.raw_answer if score_row else None,
             "raw_score_text": score_row.raw_score_text if score_row else None,
-            "reason": "缺考，不计入分母",
+            "reason": "缺考，不计入统计",
         }
 
     if score_row is None:
@@ -451,7 +451,7 @@ def _evaluate_raw_item_cell(
                 "score": None,
                 "raw_answer": None,
                 "raw_score_text": None,
-                "reason": "不适用选做题（未作答记录），不计入分母",
+                "reason": "不适用选做题（未作答记录），不计入统计",
             }
         return {
             "status": CELL_UNRECORDED,
@@ -471,7 +471,7 @@ def _evaluate_raw_item_cell(
             "score": None,
             "raw_answer": raw_ans,
             "raw_score_text": raw_txt,
-            "reason": "缺考，不计入分母",
+            "reason": "缺考，不计入统计",
         }
 
     if st == "optional_unselected":
@@ -480,7 +480,7 @@ def _evaluate_raw_item_cell(
             "score": None,
             "raw_answer": raw_ans,
             "raw_score_text": raw_txt,
-            "reason": "不适用选做题（未选作），不计入分母",
+            "reason": "不适用选做题（未选作），不计入统计",
         }
 
     if st == "blank":
@@ -506,7 +506,7 @@ def _evaluate_raw_item_cell(
             "score": None,
             "raw_answer": raw_ans,
             "raw_score_text": raw_txt,
-            "reason": f"待核分（无法识别的原始分值「{raw_txt or ''}」），不计入分母",
+            "reason": f"待核分（无法识别的原始分值「{raw_txt or ''}」），不计入统计",
         }
 
     # scored / zero -> 经 A1 sanitize_raw_score 复核
@@ -517,7 +517,7 @@ def _evaluate_raw_item_cell(
             "score": None,
             "raw_answer": raw_ans,
             "raw_score_text": raw_txt,
-            "reason": f"待核分（无效分值：{raw_txt or score_row.score}），不计入分母",
+            "reason": f"待核分（无效分值：{raw_txt or score_row.score}），不计入统计",
         }
 
     if max_confirmed is not None and cleaned > max_confirmed + _FLOAT_TOL:
@@ -526,7 +526,7 @@ def _evaluate_raw_item_cell(
             "score": cleaned,
             "raw_answer": raw_ans,
             "raw_score_text": raw_txt,
-            "reason": f"待核分（实得分 {cleaned:g} 超过已确认满分 {max_confirmed:g}），不计入分母",
+            "reason": f"待核分（实得分 {cleaned:g} 超过已确认满分 {max_confirmed:g}），不计入统计",
         }
 
     return {
@@ -534,7 +534,7 @@ def _evaluate_raw_item_cell(
         "score": round(cleaned, 4),
         "raw_answer": raw_ans,
         "raw_score_text": raw_txt,
-        "reason": "实考零分（计入分母）" if is_real_zero_score(cleaned) else None,
+        "reason": "实考 0 分（已计入统计）" if is_real_zero_score(cleaned) else None,
     }
 
 
@@ -554,7 +554,7 @@ def _evaluate_group_whole_cell(
             "score": None,
             "raw_answer": None,
             "raw_score_text": None,
-            "reason": "题组无成员计分项，不计入分母",
+            "reason": "题组无成员计分项，不计入统计",
         }
 
     statuses = [ev["status"] for ev in member_evals]
@@ -564,7 +564,7 @@ def _evaluate_group_whole_cell(
             "score": None,
             "raw_answer": None,
             "raw_score_text": None,
-            "reason": "整组缺考，不计入分母",
+            "reason": "整组缺考，不计入统计",
         }
     if all(s == CELL_OPTIONAL_UNSELECTED for s in statuses):
         return {
@@ -572,7 +572,7 @@ def _evaluate_group_whole_cell(
             "score": None,
             "raw_answer": None,
             "raw_score_text": None,
-            "reason": "整组未选做，不计入分母",
+            "reason": "整组未选做，不计入统计",
         }
     if any(s == CELL_PENDING_VERIFICATION for s in statuses):
         bad_labels = [
@@ -585,7 +585,7 @@ def _evaluate_group_whole_cell(
             "score": None,
             "raw_answer": None,
             "raw_score_text": None,
-            "reason": f"待核分（子项待核：{', '.join(bad_labels)}），不计入分母",
+            "reason": f"待核分（子项待核：{', '.join(bad_labels)}），不计入统计",
         }
 
     missing_labels = [
@@ -599,7 +599,7 @@ def _evaluate_group_whole_cell(
             "score": None,
             "raw_answer": None,
             "raw_score_text": None,
-            "reason": f"缺少子项实得分（{', '.join(missing_labels)}），未按零分补齐，不计入分母",
+            "reason": f"缺少子项实得分（{', '.join(missing_labels)}），未按 0 分补齐，不计入统计",
         }
 
     total_score = round(sum(float(ev["score"]) for ev in member_evals), 4)
@@ -609,7 +609,7 @@ def _evaluate_group_whole_cell(
             "score": total_score,
             "raw_answer": None,
             "raw_score_text": None,
-            "reason": f"待核分（组内实得分合计 {total_score:g} 超出已确认组满分 {group_max:g}），不计入分母",
+            "reason": f"待核分（组内实得分合计 {total_score:g} 超出已确认组满分 {group_max:g}），不计入统计",
         }
 
     return {
@@ -617,7 +617,7 @@ def _evaluate_group_whole_cell(
         "score": total_score,
         "raw_answer": None,
         "raw_score_text": None,
-        "reason": "实考零分（计入分母）" if is_real_zero_score(total_score) else None,
+        "reason": "实考 0 分（已计入统计）" if is_real_zero_score(total_score) else None,
     }
 
 
@@ -725,7 +725,7 @@ def _build_unit_stats(
             total_loss = None
             lost_student_count = None
             eff_rate_status = RATE_STATUS_NO_VALID_DENOM
-            eff_rate_reason = "无有效作答样本，分母为 0，得分率暂无"
+            eff_rate_reason = "无有效作答样本，得分率暂无"
     else:
         max_denominator = None
         score_rate = None
@@ -1220,7 +1220,7 @@ def _compute_stats_payload(
         if g_confirmed and all_children_confirmed:
             # Case A: 整题与全部子项满分均已确认 → 仅计子项，整组只做参考（绝不把 8 和 3+5 算成 16）
             agg_mode = "children_confirmed"
-            agg_note = "所有子项满分均已确认，统计仅计各子项，整组不重复计入满分分母。"
+            agg_note = "所有子项满分均已确认，统计仅计各子项，整组不重复计入总分。"
         elif g_confirmed and member_ids and not all_children_confirmed:
             # Case B: 只知整组满分（或子项部分未知）→ 仅当成员计分模式单一时按整组计入，
             # 混合计分模式（如 bonus+excluded 或 regular+bonus）无法确定常规有效分母，留空不计入
@@ -1240,7 +1240,7 @@ def _compute_stats_payload(
                 g_rate_status = RATE_STATUS_READY
                 g_rate_reason = None
                 g_counted = False
-                agg_note = "整组为加分题，单列展示，不计入常规满分分母。"
+                agg_note = "整组为加分题，单独展示，不计入常规总分统计。"
             elif member_modes == {"optional"}:
                 g_mode = "optional"
                 g_rate_status = RATE_STATUS_READY
@@ -1265,7 +1265,7 @@ def _compute_stats_payload(
                 )
                 g_rate_reason = (
                     f"题组包含混合计分方式（{mode_labels_txt}）且子项满分未齐全，"
-                    "无法确定常规有效分母，不计入常规得分率与失分"
+                    "无法确定常规应得总分，不计入常规得分率与失分"
                 )
                 g_counted = False
                 agg_note = g_rate_reason
@@ -1406,7 +1406,7 @@ def _compute_stats_payload(
         elif it.review_status != "confirmed":
             counted = False
             rate_status = RATE_STATUS_UNCONFIRMED
-            rate_reason = "尚未确认分值证据，未确认项不进入正式得分率与失分"
+            rate_reason = "尚未确认分值出处，未确认项不进入正式得分率与失分"
         elif cmax is None:
             counted = False
             rate_status = RATE_STATUS_UNKNOWN_MAX
@@ -1903,7 +1903,7 @@ def get_student_paper_detail(
         cat = c.get("category", "indeterminable")
         status_reason = c.get("reason")
         if u.get("scoring_mode") == "bonus" and not u.get("counted_in_total"):
-            bonus_note = "加分题（不计入常规满分分母与失分汇总）"
+            bonus_note = "加分题（不计入常规总分与失分汇总）"
             status_reason = f"{status_reason}；{bonus_note}" if status_reason else bonus_note
         items_out.append(
             {
@@ -2330,19 +2330,19 @@ def build_lecture_csv(stats: dict[str, Any]) -> str:
     sm = stats.get("summary") or {}
     w.writerow(["考试", pv.get("exam_name") or "", "学科", pv.get("subject") or "", "卷别", pv.get("paper_variant") or "", "版本", f"v{pv.get('version_no', 1)} · r{pv.get('revision_counter', 1)}"])
     w.writerow([
-        "筛选口径汇总",
+        "当前筛选汇总",
         f"人数={sm.get('student_count', 0)}",
         f"计入总分题项={sm.get('counted_unit_count', 0)}",
         f"总实得={_fmt_num(sm.get('total_numerator'))}",
-        f"总满分分母={_fmt_num(sm.get('total_denominator'))}",
+        f"应得总分={_fmt_num(sm.get('total_denominator'))}",
         f"加权得分率={_fmt_pct(sm.get('weighted_score_rate'))}",
         f"总失分={_fmt_num(sm.get('total_loss'))}",
     ])
     w.writerow([])
     w.writerow([
         "题目", "类型", "卷面位置", "页码", "计分方式", "计入总分", "题型", "主考点",
-        "已确认满分", "满分来源", "满分证据", "得分率", "状态说明",
-        "实得分合计(分子)", "满分×有效人数(分母)", "有效人数", "总失分", "实得均分",
+        "已确认满分", "满分来源", "满分出处", "得分率", "状态说明",
+        "实得分合计", "应得总分（满分×有效人数）", "有效人数", "总失分", "实得均分",
         "零分人数", "部分得分人数", "满分人数",
         "缺考人数", "未录人数", "未选做人数", "待核分人数", "排除原因明细",
         "参考答案", "作答分布",
@@ -2415,10 +2415,10 @@ def build_matrix_csv(stats: dict[str, Any]) -> str:
 
     w.writerow(["考试", pv.get("exam_name") or "", "学科", pv.get("subject") or "", "卷别", pv.get("paper_variant") or "", "版本", f"v{pv.get('version_no', 1)} · r{pv.get('revision_counter', 1)}"])
     w.writerow([
-        "筛选口径汇总",
+        "当前筛选汇总",
         f"人数={sm.get('student_count', 0)}",
         f"总实得={_fmt_num(sm.get('total_numerator'))}",
-        f"总满分分母={_fmt_num(sm.get('total_denominator'))}",
+        f"应得总分={_fmt_num(sm.get('total_denominator'))}",
         f"加权得分率={_fmt_pct(sm.get('weighted_score_rate'))}",
         f"总失分={_fmt_num(sm.get('total_loss'))}",
     ])
@@ -2454,8 +2454,8 @@ def build_matrix_csv(stats: dict[str, Any]) -> str:
         w.writerow(row)
 
     # 底部与讲评表严格对齐的汇总行
-    denom_row = ["", "有效人数 / 满分分母", "", "", _fmt_num(sm.get("total_denominator")), "", "", ""]
-    num_row = ["", "实得分合计(分子)", "", _fmt_num(sm.get("total_numerator")), "", "", "", _fmt_num(sm.get("total_loss"))]
+    denom_row = ["", "有效人数 / 应得总分", "", "", _fmt_num(sm.get("total_denominator")), "", "", ""]
+    num_row = ["", "实得分合计", "", _fmt_num(sm.get("total_numerator")), "", "", "", _fmt_num(sm.get("total_loss"))]
     rate_row = ["", "得分率", "", "", "", _fmt_pct(sm.get("weighted_score_rate")), "", ""]
     for u in units:
         denom_row.append(f"{u.get('valid_count', 0)} / {_fmt_num(u.get('max_denominator')) or '暂无'}")

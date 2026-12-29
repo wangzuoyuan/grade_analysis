@@ -330,7 +330,7 @@ def test_bands_without_rank_data_returns_409(client, p3_seed, v1_seed):
         assert r.status_code == 409, (subject, metric, r.text)
         body = r.json()
         assert body["error"] == "invalid_scope_param"
-        assert body["detail"] == "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
+        assert body["detail"] == "段位按年级名次划分，当前范围暂无名次数据，无法计算"
 
 
 def test_bands_rejects_bad_metric(client, p3_seed, v1_seed):

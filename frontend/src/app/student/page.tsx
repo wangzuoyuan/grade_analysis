@@ -389,7 +389,7 @@ export default function StudentSearchPage() {
                                 {student.name ?? '（未命名）'}
                                 {student.source_domain === 'homeroom' && (
                                   <Badge variant="outline" className="text-[10px]">
-                                    班主任域投影
+                                    来自班主任同步
                                   </Badge>
                                 )}
                               </Link>

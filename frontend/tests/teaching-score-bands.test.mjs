@@ -34,7 +34,7 @@ test('成绩分析页挂载分数段分析卡，位于统计卡与学生成绩�
 
 test('本段/累计/比例三列 + 汇总行 + 段宽与显示切换', () => {
   assert.match(page, /本段[\s\S]*?累计[\s\S]*?比例%/, '明细模式必须有三列子表头')
-  assert.match(page, /\['有效人数'[\s\S]*?\['最高分'[\s\S]*?\['最低分'[\s\S]*?\['平均分'[\s\S]*?\['标准差 σ'/, '汇总五行必须在场')
+  assert.match(page, /\['有效人数'[\s\S]*?\['最高分'[\s\S]*?\['最低分'[\s\S]*?\['平均分'[\s\S]*?\['标准差'/, '汇总五行必须在场')
   assert.match(page, /仅人数/, '必须提供仅人数的显示切换')
   assert.match(page, /<option value="10">10 分<\/option>[\s\S]*?<option value="5">5 分<\/option>[\s\S]*?<option value="20">20 分<\/option>/, '段宽 5/10/20 三个选项')
 })
@@ -45,7 +45,7 @@ test('合并列仅在多班范围出现；全零尾段折叠；缺考红线文�
   assert.match(page, /collapsedLow/, '必须计算全零尾段折叠下界')
   assert.match(page, /\(\*, \{String\(collapsedLow\)\}\)/, '折叠行标签形如 (*, 30)')
   assert.match(page, /缺考（原始分为空）不计入任何段与计量/, '缺考红线文案必须在场')
-  assert.match(page, /不提供年级\/官方列/, '必须注明本班口径、不做年级列')
+  assert.match(page, /本卡仅统计本班成绩，不含年级数据/, '必须注明本班统计、不含年级数据')
 })
 
 test('堆叠条段悬浮显示段名/人数/占比（Radix Tooltip，非原生 title）', () => {

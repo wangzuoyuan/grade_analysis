@@ -224,7 +224,7 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.match(dashboard, /buildTeachingDashboardSeries/)
   assert.match(dashboard, /formatHomeroomRankRangeNote/)
   assert.match(dashboard, /saveRememberedMetric/)
-  assert.match(dashboard, /断线与缺口说明/)
+  assert.match(dashboard, /未连线说明/)
   assert.doesNotMatch(dashboard, /stats\.totals\[0\]\?\.avg \?\? average/, '不得再把 totals[0] 与单科均分混连')
   assert.doesNotMatch(dashboard, /分母 \$\{cnt\} 人/, '班主任名次卡不得把本班有名次人数标为分母')
   assert.doesNotMatch(dashboard, /rank_count \?\? homeroomTotal\.valid_count/, '不得回退到 valid_count 冒充名次分母')
@@ -236,7 +236,7 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.match(teachingArchive, /population_key/)
   assert.match(teachingArchive, /populationKey:/)
   assert.match(teachingArchive, /formatRankProvenance/)
-  assert.match(teachingArchive, /缺指标 \/ 换口径断线说明/)
+  assert.match(teachingArchive, /未连线说明/)
   assert.doesNotMatch(teachingArchive, /safeNum\(point\.grade_score\) \?\? safeNum\(point\.score\)/, '不得再混用等级分与原始分')
 
   // 班主任档案：复用共享比较函数、稳定 exam_key 与图B 名次列切换断线
@@ -247,7 +247,7 @@ test('UI 接线契约：首页看板与教学/班主任档案共用 comparable-s
   assert.match(homeroomProfile, /<TableRow key=\{row\.exam_key\}>/, '明细表行 key 必须用 exam_key')
   assert.match(homeroomProfile, /exam_key: row\.exam_key/, '雷达行 key 必须用 exam_key')
   assert.match(homeroomProfile, /buildHomeroomTotalRankChart/, '图B 必须按 rank_column 分段断线')
-  assert.match(homeroomProfile, /名次列切换断线说明/)
+  assert.match(homeroomProfile, /排名方式变化说明/)
 })
 
 test('审核 P1 #1：校名次取值列切换（学籍排名 ↔ 年级排名）拒算变化，图B 物理断线并输出说明', () => {
@@ -427,7 +427,7 @@ test('二轮审核 P1：教学打印报告与学生档案排名同源（群体�
   assert.equal(reportPop.rankSummary.delta.comparable, false)
   assert.equal(reportPop.rankSummary.delta.value, null)
   assert.equal(reportPop.rankSummary.delta.direction, null)
-  assert.match(reportPop.rankSummary.delta.reason, /参照群体/)
+  assert.match(reportPop.rankSummary.delta.reason, /排名范围/)
   assert.equal(reportPop.rankSummary.fromComparableKey, archivePopRank.points[0].comparableKey)
   assert.equal(reportPop.rankSummary.toComparableKey, archivePopRank.points[1].comparableKey)
   assert.equal(reportPop.rankSummary.fromValue, 20)
@@ -529,7 +529,7 @@ test('复审补充 1：任课首页全部所教班纳入实际适用班级集合
   assert.equal(oneToTwo.segmentKeys.length, 2)
   assert.equal(oneToTwo.points[1].adjacentDelta.comparable, false)
   assert.equal(oneToTwo.points[1].adjacentDelta.value, null)
-  assert.match(oneToTwo.points[1].adjacentDelta.reason, /参照群体/)
+  assert.match(oneToTwo.points[1].adjacentDelta.reason, /排名范围/)
 
   // 2) 班数相同（均为 1 个班）但班级替换（6班 → 8班）：同样必须断成 2 段且无变化量
   const swappedClass = cmp.buildTeachingDashboardSeries(
@@ -544,7 +544,7 @@ test('复审补充 1：任课首页全部所教班纳入实际适用班级集合
   assert.equal(swappedClass.segmentKeys.length, 2)
   assert.equal(swappedClass.points[1].adjacentDelta.comparable, false)
   assert.equal(swappedClass.points[1].adjacentDelta.value, null)
-  assert.match(swappedClass.points[1].adjacentDelta.reason, /参照群体|筛选范围/)
+  assert.match(swappedClass.points[1].adjacentDelta.reason, /排名范围|筛选范围/)
 
   // 3) 同一组班级（6班+8班），仅实考人数从 78 变为 80：正常连成 1 段并计算变化量
   const sameClasses = cmp.buildTeachingDashboardSeries(

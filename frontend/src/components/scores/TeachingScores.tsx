@@ -313,7 +313,7 @@ function ScoreBandsPanel({
                   ['最高分', (c: (typeof cols)[number]) => formatScore(c.max)],
                   ['最低分', (c: (typeof cols)[number]) => formatScore(c.min)],
                   ['平均分', (c: (typeof cols)[number]) => formatScore(c.avg)],
-                  ['标准差 σ', (c: (typeof cols)[number]) => formatScore(c.stddev)],
+                  ['标准差', (c: (typeof cols)[number]) => formatScore(c.stddev)],
                 ] as const
               ).map(([label, value], rowIdx) => (
                 <TableRow
@@ -338,7 +338,7 @@ function ScoreBandsPanel({
       )}
       <p className="text-[10px] leading-relaxed text-slate-400">
         段口左闭右开（90 入 [90,+∞)、89.5 入 [80,90)），累计自高分段向下；缺考（原始分为空）不计入任何段与计量；
-        标准差为总体标准差（σ）；选考科目的等级分（A+~E）分布见「班级对比」页官方质量卡。本卡仅本班口径，不提供年级/官方列。
+        标准差按全体实考学生计算；选考科目的等级分（A+~E）分布见「班级对比」页官方质量卡。本卡仅统计本班成绩，不含年级数据。
         段位配色采用 Viridis 色带（matplotlib 默认色图，色盲安全）。
       </p>
     </div>
@@ -780,7 +780,7 @@ export function TeachingScores() {
           </div>
           {examGrade !== 1 && !isCore ? (
             <div className="space-y-1">
-              <span className="block text-xs font-medium text-slate-500">分数口径</span>
+              <span className="block text-xs font-medium text-slate-500">成绩显示</span>
               <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="原始分或等级分口径">
                 <button
                   type="button"

@@ -506,10 +506,10 @@ def _roster_warning(homeroom_briefs: list, teaching_briefs: list) -> str:
                 )
     if candidates:
         return (
-            "同名同号候选（仅供人工确认，绝不自动配对）："
+            "同名或同学号候选（仅供人工确认，绝不自动关联）："
             + "；".join(candidates)
         )
-    return "预览不自动配对：同名同号不作为关联依据，确认后需人工建立学生对应关系。"
+    return "预览不会自动关联：同名或同学号不作为自动对应依据，确认后需人工建立学生关联。"
 
 
 @router.post("/shared/links/preview", response_model=LinkPreviewResponse)

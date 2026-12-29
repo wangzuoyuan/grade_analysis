@@ -71,7 +71,7 @@ def test_comparable_key_and_mismatch_reasons():
 
     assert cmp.explain_comparable_mismatch(k1, k1) is None
     assert "跨学年" in cmp.explain_comparable_mismatch(k1, k_year)
-    assert "参照群体" in cmp.explain_comparable_mismatch(k1, k_ref)
+    assert "排名范围" in cmp.explain_comparable_mismatch(k1, k_ref)
     assert "指标或单位不同" in cmp.explain_comparable_mismatch(k1, k_raw)
     assert "总分种类不同" in cmp.explain_comparable_mismatch(k_total_main3, k_total_plus3)
 
@@ -195,7 +195,7 @@ def test_cross_year_population_and_total_type_break_without_false_change():
     assert cross["points"][1]["adjacent_delta"]["comparable"] is False
     assert "跨学年" in cross["points"][1]["adjacent_delta"]["reason"]
     assert cross["points"][2]["adjacent_delta"]["comparable"] is False
-    assert "参照群体" in cross["points"][2]["adjacent_delta"]["reason"]
+    assert "排名范围" in cross["points"][2]["adjacent_delta"]["reason"]
 
 
 def test_rank_provenance_xueji_fallback_tie_1224_and_plus3_blank():
@@ -615,7 +615,7 @@ def test_api_changes_split_boards_flat_not_declined_and_rank_meta(client, a2_see
     assert main3["rank_change"] is None
     assert main3["rank_direction"] is None
     assert main3["rank_change_text"] is None
-    assert "排名取值列切换" in main3["missing_reason"]
+    assert "两次排名方式不同" in main3["missing_reason"]
     assert "年级排名 → 学籍排名" in main3["missing_reason"]
 
     # 严格遵守变化分解禁因果词红线

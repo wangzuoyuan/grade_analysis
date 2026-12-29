@@ -99,7 +99,7 @@ test('校验失败不覆盖已保留结果；本场任务持久保留上次通�
 test('预览表展示文件序号与页码（证据位置），无原卷也可靠 ref 定位', () => {
   assert.match(panel, /question_ref/)
   assert.match(panel, /answer_ref/)
-  assert.match(panel, /证据位置（文件 · 页码）/)
+  assert.match(panel, /卷面出处（文件 · 页码）/)
 })
 
 test('未确认不写正式数据：界面与后端双侧声明，通道无写入、无确认状态', () => {

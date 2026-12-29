@@ -82,7 +82,7 @@ export function CorrectionSyncDialog({
     try {
       const res = await homeworkCorrectionSyncConfirm(assignmentId, mode, preview.token, scopeQ)
       setDoneMsg(
-        `已同步至快照 v${String(res.snapshot_version)}（试卷修订 r${String(res.source_paper_revision)}），当前应交 ${String(res.expected_count)} 人。历史版本与已交状态已保留。`,
+        `已更新订正题单（第 ${String(res.snapshot_version)} 版，对应试卷第 ${String(res.source_paper_revision)} 次核对），当前应交 ${String(res.expected_count)} 人。历史版本与已交状态已保留。`,
       )
       setPreview(null)
       onSynced?.()
@@ -99,7 +99,7 @@ export function CorrectionSyncDialog({
         <DialogHeader>
           <DialogTitle>核对重新核分差异</DialogTitle>
           <DialogDescription>
-            系统仅在教师确认后才更新订正题单快照。已交状态、已有逐题改对记录和历史快照均会完整保留。
+            系统仅在教师确认后才更新订正题单。已交状态、已有逐题改对记录和历史记录均会完整保留。
           </DialogDescription>
         </DialogHeader>
 
@@ -135,11 +135,11 @@ export function CorrectionSyncDialog({
           <div className="space-y-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline">
-                当前快照 v{String(preview.from_snapshot_version)}（试卷 r{String(preview.from_paper_revision)}）
+                当前第 {String(preview.from_snapshot_version)} 版（试卷第 {String(preview.from_paper_revision)} 次核对）
               </Badge>
               <span>→</span>
               <Badge variant="secondary">
-                最新试卷 r{String(preview.to_paper_revision)}
+                最新试卷第 {String(preview.to_paper_revision)} 次核对
               </Badge>
               {preview.fingerprint_changed ? (
                 <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-800">
@@ -156,7 +156,7 @@ export function CorrectionSyncDialog({
               <div className="space-y-3">
                 {preview.reconciled_units && preview.reconciled_units.length > 0 ? (
                   <div className="rounded-md border border-sky-200 bg-sky-50/60 p-2.5 text-sky-900">
-                    <div className="font-medium">题组口径已自动对齐</div>
+                    <div className="font-medium">题组已自动对齐</div>
                     <ul className="mt-1 space-y-0.5 text-sky-800">
                       {preview.reconciled_units.map((ru) => (
                         <li key={ru.from_unit_id}>

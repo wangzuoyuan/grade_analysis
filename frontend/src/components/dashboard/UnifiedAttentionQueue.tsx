@@ -86,7 +86,7 @@ const BUCKET_STYLES: Record<'emerald' | 'amber' | 'sky' | 'violet', { active: st
 
 const OUTCOME_OPTIONS: Array<{ value: TargetOutcomeStatus | ''; label: string }> = [
   { value: '', label: '未标结果' },
-  { value: 'classroom_observed', label: '课堂证据已登记（无新考试）' },
+  { value: 'classroom_observed', label: '已记录课堂表现（暂无新考试）' },
   { value: 'improved', label: '已有改善' },
   { value: 'unchanged', label: '基本持平' },
   { value: 'worsened', label: '仍有退步' },
@@ -522,13 +522,13 @@ export function UnifiedAttentionQueue({
       <CardHeader className="gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <CardTitle className="flex flex-wrap items-center gap-2">
-            <span>统一关注队列 · 证据与跟进</span>
+            <span>重点关注名单 · 依据与跟进</span>
             <Badge variant="secondary" className="text-[11px] font-normal">
               {mode === 'homeroom' ? '班主任工作台' : '教学工作台'}
             </Badge>
           </CardTitle>
           <CardDescription className="mt-1">
-            从考试出发，3 步完成「找学生 → 核对证据 → 打开跟进/复查」；按人合并全部来源，严格区分人数与记录数
+            从考试出发，3 步完成「找学生 → 核对依据 → 打开跟进/复查」；按学生合并全部提醒，人数与记录条数分开统计
             {queue?.as_of ? ` · 截至 ${queue.as_of}` : ''}
           </CardDescription>
         </div>
@@ -565,7 +565,7 @@ export function UnifiedAttentionQueue({
               </Button>
             </div>
           ) : loading && !queue ? (
-            <p className="py-4 text-sm text-slate-500">正在汇总关注队列与复查证据…</p>
+            <p className="py-4 text-sm text-slate-500">正在汇总关注名单与复查依据…</p>
           ) : !queue ? null : (
             <>
               {/* Step 1: 从某次考试出发 + 四大可点击桶（区分人数与记录数） */}
@@ -592,7 +592,7 @@ export function UnifiedAttentionQueue({
                   </select>
                 </label>
                 <div className="flex flex-wrap items-center gap-3 text-slate-500">
-                  <span>队列合计：{queue.totals.person_count} 人 / {queue.totals.record_count} 条来源</span>
+                  <span>共 {queue.totals.person_count} 人 / {queue.totals.record_count} 条提醒</span>
                   <span>未关闭跟进：{queue.totals.open_follow_up_records} 条（到期 {queue.totals.due_follow_up_records} 条）</span>
                   {queue.totals.manual_person_count > 0 ? (
                     <span className="text-indigo-700">手动补选：{queue.totals.manual_person_count} 人</span>
@@ -763,11 +763,11 @@ export function UnifiedAttentionQueue({
                           ))}
                         </div>
 
-                        {/* 核对证据折叠区 */}
+                        {/* 核对依据折叠区 */}
                         <details className="rounded-lg border border-slate-100 bg-slate-50/60 px-3 py-2 text-xs">
                           <summary className="cursor-pointer font-medium text-brand-700">
                             <Eye className="mr-1 inline h-3.5 w-3.5" />
-                            核对证据与跟进明细（{item.follow_up_summary.records.length} 条进行中）
+                            核对依据与跟进明细（{item.follow_up_summary.records.length} 条进行中）
                           </summary>
                           <div className="mt-2 space-y-2">
                             {item.follow_up_summary.records.length === 0 ? (
@@ -798,7 +798,7 @@ export function UnifiedAttentionQueue({
                                             <span className="text-brand-700">{outcomeStatusLabel(t.outcome_status)}</span>
                                           ) : null}
                                           {t.classroom_evidence ? (
-                                            <span className="text-emerald-700">课堂证据：{t.classroom_evidence}</span>
+                                            <span className="text-emerald-700">课堂表现：{t.classroom_evidence}</span>
                                           ) : null}
                                         </div>
                                       ))}
@@ -818,7 +818,7 @@ export function UnifiedAttentionQueue({
                                       onClick={() => openTargetReviewModal(item, rec)}
                                     >
                                       <CalendarCheck className="mr-1 h-3.5 w-3.5" />
-                                      按目标记录结果 / 课堂证据
+                                      按目标记录结果 / 课堂表现
                                     </Button>
                                   ) : null}
                                 </div>
@@ -919,7 +919,7 @@ export function UnifiedAttentionQueue({
               <DialogHeader>
                 <DialogTitle>建立跟进 · {modal.item.name ?? `学生 ${modal.item.person_id}`}</DialogTitle>
                 <DialogDescription>
-                  记录问题、措施、开始日、计划复查日与多个独立跟踪目标；每个目标保留各自基线并可独立结案。
+                  记录问题、措施、开始日、计划复查日与多个独立跟踪目标；每个目标保留各自的起始成绩，可单独结束。
                 </DialogDescription>
               </DialogHeader>
               {modalError ? <p role="alert" className="text-sm text-rose-700">{modalError}</p> : null}
@@ -995,7 +995,7 @@ export function UnifiedAttentionQueue({
                   <div className="space-y-2">
                     {fuTargets.map((t) => (
                       <label key={t.metric} className="block rounded bg-slate-50 p-2 text-xs">
-                        <span className="font-medium">{metricDisplayLabel(t.metric, metricOptions)} · 基线（留空自动捕获）</span>
+                        <span className="font-medium">{metricDisplayLabel(t.metric, metricOptions)} · 起始成绩（留空自动取最近一次）</span>
                         <Input
                           className="mt-1 h-8 text-xs"
                           value={t.baseline}
@@ -1029,9 +1029,9 @@ export function UnifiedAttentionQueue({
           ) : modal?.kind === 'review_targets' ? (
             <>
               <DialogHeader>
-                <DialogTitle>按目标复查与课堂证据 · {modal.item.name}</DialogTitle>
+                <DialogTitle>按目标复查与课堂表现 · {modal.item.name}</DialogTitle>
                 <DialogDescription>
-                  可分别记录每个目标的观察结果与课堂证据（无新考试也能登记）；结案状态与是否改善相互独立。
+                  可分别记录每个目标的观察结果与课堂表现（无新考试也能登记）；是否结束跟进与成绩是否改善分开记录。
                 </DialogDescription>
               </DialogHeader>
               {modalError ? <p role="alert" className="text-sm text-rose-700">{modalError}</p> : null}
@@ -1090,7 +1090,7 @@ export function UnifiedAttentionQueue({
                       </div>
                     </div>
                     <label className="block space-y-1">
-                      <span>课堂证据（无新考试也可填写）</span>
+                      <span>课堂表现记录（无新考试也可填写）</span>
                       <textarea
                         className={fieldClass}
                         rows={2}
@@ -1127,9 +1127,9 @@ export function UnifiedAttentionQueue({
           ) : modal?.kind === 'manual_add' ? (
             <>
               <DialogHeader>
-                <DialogTitle>手动补选学生加入关注队列</DialogTitle>
+                <DialogTitle>手动添加关注学生</DialogTitle>
                 <DialogDescription>
-                  手动补选的学生会明确标注「教师手动补选」，与系统推荐区分展示。
+                  手动添加的学生会明确标注「教师手动补选」，与系统推荐区分展示。
                 </DialogDescription>
               </DialogHeader>
               {modalError ? <p role="alert" className="text-sm text-rose-700">{modalError}</p> : null}
@@ -1186,7 +1186,7 @@ export function UnifiedAttentionQueue({
                 <div className="flex justify-end">
                   <Button type="submit" disabled={saving || !manualPersonId}>
                     <PlusCircle className="mr-1 h-4 w-4" />
-                    {saving ? '提交中…' : '加入关注队列'}
+                    {saving ? '提交中…' : '加入关注名单'}
                   </Button>
                 </div>
               </form>

@@ -229,7 +229,7 @@ def _get_outcome(client, cohort, from_exam, to_exam, metric, mode="homeroom", **
 def _assert_limitations(limitations):
     assert isinstance(limitations, list) and limitations, "limitations 必须存在"
     text = "\n".join(limitations)
-    assert "回顾性队列" in text, "必须声明回顾性队列"
+    assert "回顾性追踪" in text, "必须声明回顾性追踪"
     assert "无对照" in text, "必须声明无对照"
     assert "因果" in text and "不构成" in text, "必须声明不构成因果结论"
 
@@ -278,7 +278,7 @@ class TestCohortList:
         assert entry["membership_basis"] == "exam_anchor"
         assert entry["limitation"] is None  # 日期可解析 → 无回退局限
         # 顶层固定文案说明锚点语义
-        assert any("时点重算" in item for item in body["limitations"])
+        assert any("起点考试时点" in item for item in body["limitations"])
 
     def test_metric_options_and_exams_exposed(self, client, p3d1_seed):
         resp = _get_cohorts(client, academic_year_id=p3d1_seed.s.ay_id)
@@ -342,7 +342,7 @@ class TestOutcomeInterventions:
             "no_baseline": 1, "no_target_metric": 1, "not_due_yet": 1,
         }
         _assert_limitations(body["limitations"])
-        assert "不构成干预效果因果结论" in body["direction_note"]
+        assert "不构成干预效果的因果结论" in body["direction_note"]
         # 明细表：person_id + 变化值（进步在前）
         assert body["students"][0]["person_id"] == p3d1_seed.s.bing_h_id
         assert body["students"][0]["change"] == -150.0
@@ -400,7 +400,7 @@ class TestOutcomeInterventions:
         assert body["students"][0]["change"] == -50.0
         assert body["review_summary"] is None
         # 类型队列附锚点语义说明
-        assert any("时点重算" in item for item in body["limitations"])
+        assert any("起点考试时点" in item for item in body["limitations"])
 
     def test_invalid_inputs(self, client, p3d1_seed):
         ay = p3d1_seed.s.ay_id

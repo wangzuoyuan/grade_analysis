@@ -70,14 +70,14 @@ test('P1-B4：事实徽章+事实句证据+六类指标摘要渲染齐备（事�
   assert.doesNotMatch(cardCode, /types\.main_type\}/, '不再渲染唯一主类型徽章')
   assert.doesNotMatch(cardCode, /types\.secondary_tags\.map/, '不再渲染次标签')
   assert.match(card, /未触发任何诊断规则/, '有效数据充分但无事实命中时如实说明')
-  assert.match(card, /规则版本与阈值/, '规则版本与阈值随卡输出（折叠收纳）')
+  assert.match(card, /计算规则与阈值说明/, '规则版本与阈值随卡输出（折叠收纳）')
   assert.match(card, /diagnosisThresholdRows\(types\.thresholds\)/, '阈值快照逐项展示')
   assert.match(card, /diagnosisEvidenceCountText\(types\.evidence_counts\)/, '有效证据数展示')
   assert.match(card, /diagnosisIndicatorRows/, '六类指标摘要行（纯函数驱动）')
   for (const label of ['当前水平', '趋势', '稳定性', '偏科', '作业行为', '教师关注']) {
     assert.match(card, new RegExp(label), `六类指标含「${label}」`)
   }
-  assert.match(card, /百分位=年级相对位置/, '百分位带方向/单位解释')
+  assert.match(card, /年级前% 数值越小名次越靠前/, '百分位带方向/单位解释')
 })
 
 test('P1-B4：数据不足与缺失态如实显示（缺失纪律：不转 0、不残留、不强行归类）', () => {

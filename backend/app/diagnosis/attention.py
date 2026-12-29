@@ -359,7 +359,7 @@ def attention_summary(
             "timeline": points[-5:], "snapshot": snapshot,
             "evidence_key": _key([pid, ctx.academic_year_id, ctx.subject, all_signals, snapshot]),
             "capture_signals": all_signals,
-            "suggestion": ("回看原定措施与基线，记录本次复查观察。" if priority == 0 else
+            "suggestion": ("回看原定措施与起始成绩，记录本次复查观察。" if priority == 0 else
                 "核对最近错题与具体作业，记录一次针对性跟进。" if learning and hw else
                 "回看近几场同科表现，核实变化后安排辅导。" if learning else
                 "查看具体作业与日期，核实收交或评价情况。" if hw else "按约定日期复查学科支持措施。")})
@@ -372,9 +372,9 @@ def attention_summary(
         rules_version=th.RULES_VERSION,
         rules=dict(
             learning_window_n=LEARNING_WINDOW_N,
-            learning_note="最近三场连续两次下降且累计达到门槛为持续下滑；较上次下降达到门槛为明显下滑；缺考/缺指标/未知年级/同日多场不补连；只有一场单列数据积累状态",
+            learning_note="最近三场连续两次下降且累计达到门槛为持续下滑；较上次下降达到门槛为明显下滑；缺考、缺成绩、未知年级或同日多场不强行连算；只有一场时单独标记为数据积累中",
             support_note="仅在设定学科目标后提示持续支持，不是达标评价",
-            dedupe="按学生、事件、指标、窗口与事实来源去重；同一证据的处理状态沿信号 key 保留",
+            dedupe="同一学生同一事项只提醒一次，处理状态持续保留",
         ),
         window_start=start.isoformat(), window_end=end.isoformat(), settings=settings.model_dump(),
         students=students, gaps=gaps, counts=dict(
@@ -383,7 +383,7 @@ def attention_summary(
             homework=sum("homework" in s["categories"] for s in students),
             review=sum(bool(s["followups"]) for s in students),
             support=sum("support" in s["categories"] for s in students)),
-        note="按明确事项选人；作业异常不构成成绩下降的因果解释。初始变化阈值可按教学需要调整。")
+        note="按明确事项选人；作业异常仅供参考，不直接等同于成绩下降的原因。变化阈值可按教学需要调整。")
 
 
 def create_attention_followup(db, ctx, pid, req):

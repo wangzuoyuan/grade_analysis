@@ -292,7 +292,7 @@ def _single_review_contrast(
     if not baseline:
         return _pending(
             envelope, PENDING_NO_BASELINE,
-            "该干预没有基线值（创建时无可比成绩且未手填），无法生成对照。",
+            "该跟进缺少起始参考值（创建时无可比成绩且未手填），暂无法对比。",
         )
     # 基线口径与目标指标必须一致：改过 target_metric 的旧基线（如语文百分位
     # 基线配数学目标）绝不跨指标硬算（PATCH 侧已自动重取，此处兜底旧数据）。
@@ -300,8 +300,8 @@ def _single_review_contrast(
     if baseline_metric and baseline_metric != metric:
         return _pending(
             envelope, PENDING_BASELINE_INCOMPARABLE,
-            f"基线属 {baseline_metric} 口径，与当前目标指标 {metric} 不符"
-            "（修改目标后会自动重取基线；也可手填覆盖），无法生成对照。",
+            f"起始参考值属于 {baseline_metric}，与当前目标指标 {metric} 不一致"
+            "（修改目标后会自动重取起始参考值，也可手动填写覆盖），暂无法对比。",
         )
 
     meta = metric_meta_or_422(db, ctx, metric)  # 非法指标 → 422（路由层转契约错误）
@@ -317,7 +317,7 @@ def _single_review_contrast(
         }.get(unit, f"期望 unit={unit}")
         return _pending(
             envelope, PENDING_BASELINE_INCOMPARABLE,
-            f"基线值缺失、单位与目标指标不符或超出合理范围（{unit_hint}），无法生成对照。",
+            f"起始参考值缺失、单位与目标指标不符或超出合理范围（{unit_hint}），暂无法对比。",
         )
 
     # 可比考试：锚点（含当日）至参考日（含当日）之间、日期确切、指标值可解析的场；
@@ -422,13 +422,13 @@ def _is_comparable_after(
 def _contrast_note(unit: str) -> str:
     if _smaller_is_better(unit):
         meaning = (
-            "变化值 = 最新值 − 基线值；对名次/年级前百分位这类「越小越好」的指标，"
-            "负值表示相对位置上升，正值表示相对位置下降。"
+            "变化值 = 最新成绩 − 起始参考值；对名次/年级前百分位这类「越小越好」的指标，"
+            "负值表示进步，正值表示退步。"
         )
     else:
         meaning = (
-            "变化值 = 最新值 − 基线值；等级分这类「越大越好」的指标，"
-            "正值表示数值升高，负值表示数值降低。"
+            "变化值 = 最新成绩 − 起始参考值；等级分这类「越大越好」的指标，"
+            "正值表示升高，负值表示降低。"
         )
     return meaning + _NOTE_DISCLAIMER
 

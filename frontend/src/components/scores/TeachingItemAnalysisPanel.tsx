@@ -388,7 +388,7 @@ export function TeachingItemAnalysisPanel({
     setNonce((n) => n + 1)
     return {
       ok: true,
-      message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认（服务端复核通过）。',
+      message: res.warning ? `整卷已确认。${res.warning}` : '整卷已确认。',
     }
   }
 
@@ -401,7 +401,7 @@ export function TeachingItemAnalysisPanel({
       itemIds: payload.itemIds,
     })
     setNonce((n) => n + 1)
-    return { ok: true, message: '已撤销确认：值保留可修改，整卷确认口径同步失效，统计刷新已通知。' }
+    return { ok: true, message: '已撤销确认：修改后需重新确认整卷，统计结果将同步更新。' }
   }
 
   async function handleCreatePaper() {

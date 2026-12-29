@@ -575,7 +575,7 @@ def test_legacy_score_date_conflict_does_not_attach_wrong_exam(env):
     e.db.delete(e.db.get(TeachingExamScope,first));e.db.commit()
     p=preview(e,operation='supplement',exam_date='2030-11-02',files=[('补录.xlsx',detail(rows=[['SYN001','合成甲',60,67]]))])
     assert p['exam_resolution']['requires_choice']
-    assert any('补录须先存在' in err['message'] for err in p['errors'])
+    assert any('补录前需先有' in err['message'] for err in p['errors'])
     confirm(e,p,409,revise=True)
     assert not e.db.query(TeachingExamScope).count()
     assert e.db.query(ScoreFact).one().grade_score is None

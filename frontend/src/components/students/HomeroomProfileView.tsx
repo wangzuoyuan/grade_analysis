@@ -1074,7 +1074,7 @@ export function HomeroomProfileView() {
                       历次成绩雷达
                     </CardTitle>
                     <CardDescription>
-                      每场考试一个多边形重叠对比（当前同步 {selectedExamMatrix.length} 场），轴值统一换算 0–100 位次分（仅为绘图坐标，不代表年级中位）：语数英/高一全科按年级前%、加三按等级分、总分轴按总分年级百分位定位（悬浮显示第 N 名）。支持多场叠加、并排对照、突出单场与触摸读数。
+                      每场考试一个多边形重叠对比（当前同步 {selectedExamMatrix.length} 场），各科坐标已换算到 0–100 便于同图对比（仅为绘图位置，不代表年级中位；鼠标悬停可看实际分数、等级与名次）：语数英/高一全科按年级前%、加三按等级分、总分轴按年级百分位定位。支持多场叠加、并排对照、突出单场与触摸读数。
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
@@ -1106,7 +1106,7 @@ export function HomeroomProfileView() {
                           )}
                         </CardTitle>
                         <CardDescription className="mt-1">
-                          当前与矩阵/雷达同步展示 {selectedExamMatrix.length} 场（按时间有序）。图A 各科走势：语数英/高一全科按年级前%（越小越靠前），加三按等级分（40–70），标准不同分图展示；图B 总分按校名次（+3 无名次不参与）。点击图例按钮可筛选科目/口径，缺考点不连线。
+                          当前与矩阵/雷达同步展示 {selectedExamMatrix.length} 场（按时间有序）。图A 各科走势：语数英/高一全科按年级前%（越小越靠前），加三按等级分（40–70），标准不同分图展示；图B 总分按校名次（+3 无名次不参与）。点击图例按钮可筛选科目或总分类型，缺考处不连线。
                         </CardDescription>
                       </div>
                       {comparisonState.focusedSubject && allSubjects.length > 1 && (
@@ -1318,7 +1318,7 @@ export function HomeroomProfileView() {
                     </div>
                     {visibleRankTotals.length === 0 ? (
                       <div className="flex h-44 items-center justify-center text-xs text-slate-600">
-                        已隐藏全部总分口径，点击上方图例按钮恢复显示
+                        已隐藏全部总分类型，点击上方图例按钮恢复显示
                       </div>
                     ) : (
                       <div className="space-y-2">
@@ -1370,7 +1370,7 @@ export function HomeroomProfileView() {
                         </div>
                         {visibleRankBreakNotices.length > 0 && (
                           <div className="rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800">
-                            <span className="font-medium">名次列切换断线说明：</span>
+                            <span className="font-medium">排名方式变化说明（不同排名不直接连线）：</span>
                             {visibleRankBreakNotices
                               .map((n) => `${totalTypeLabel(n.totalType)}·${n.examName}（${n.reason}）`)
                               .join('；')}

@@ -228,7 +228,7 @@ export function ResearchView() {
               setFromExam(examValueKey(start)); setToExam(examValueKey(data.exams[0]))
             }
           }} className={`rounded-full px-3 py-1.5 text-xs disabled:opacity-40 ${basis === value ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'}`}>{label}</button>)}</div>
-          <p className="text-xs leading-5 text-slate-500">{basis === 'exam_anchor' ? '按起点考试判定并固定名单，后续改善者仍保留；按历史类型兼容口径选人，学生的任一历史类型命中即纳入（事实可并列）。' : '按当前问题选人，回看这批学生的历史走势；不代表他们当时已有该问题。'}{!historicalPossible && ' 历史日期不足，暂不能还原当时名单。'}</p>
+          <p className="text-xs leading-5 text-slate-500">{basis === 'exam_anchor' ? '按起点考试选定一批学生后固定名单，持续追踪后续变化（后续好转的同学仍留在名单里，方便看整体变化）。' : '按当前存在问题的学生选人，回看这批学生之前的走势（不代表他们当时已有该问题）。'}{!historicalPossible && ' 历史日期不足，暂不能还原当时名单。'}</p>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <label className="space-y-1 text-xs text-slate-500"><span>关注问题</span><select aria-label="关注问题" className={selectClass} value={problem} onChange={e => {resetOutcome(); setProblem(e.target.value); setMetric(defaultMetric(e.target.value,data))}}>{Object.entries(problemLabels).map(([value,label]) => {
               const option = data.cohorts.find(c => c.type_name === value && c.membership_basis === basis && (basis !== 'exam_anchor' || (c.exam_key ?? c.exam_name) === fromExam || c.exam_name === fromExam))
@@ -248,11 +248,11 @@ export function ResearchView() {
       {tab === 'alerts' && scopeQ && scope && !scopeError && <div id="research-panel-alerts" role="tabpanel" aria-labelledby="research-tab-alerts"><AlertEffectiveness mode={mode} scopeQ={scopeQ}/></div>}
       {/* C2/#15：班级横向与个人纵向相关按需展开（切到本页签才挂载请求）。 */}
       {tab === 'correlation' && scopeQ && scope && !scopeError && <div id="research-panel-correlation" role="tabpanel" aria-labelledby="research-tab-correlation" className="space-y-6" data-testid="research-correlation-panel">
-        <p className="text-xs leading-relaxed text-slate-500">这里集中放置统计关联类分析：相关系数只描述「同高同低」的共变，不能证明缺交导致成绩变化，也不据此建议增减作业量。日常成绩页与作业页仍保留逐场明细入口。</p>
+        <p className="text-xs leading-relaxed text-slate-500">这里集中放置作业与成绩的关联分析：相关系数只反映「同步变化」，不能证明缺交直接导致掉分，也不据此建议增减作业量。日常成绩页与作业页仍保留逐场明细入口。</p>
         <ClassCorrelationCard mode={mode} scopeQ={scopeQ} scopeSubject={scope?.subject ?? null} examNames={(data?.exams ?? []).map(e => e.exam_name)} />
         <CorrelationCard mode={mode} scopeQ={homeworkScopeQuery(filter)} scopeSubject={scope?.subject ?? null} generation={generation} />
       </div>}
-      <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">口径与版本</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'} · 规则版本 {outcome?.rules_version_detail?.facts ?? data?.rules_version_detail?.facts ?? '—'}</p><p>沿用历史类型兼容口径选人（学生的任一历史类型命中即纳入，事实可并列；「多项风险（历史口径）」只作筛选，不作为学生标签）、成绩变化分解和逐条复查，按当前工作台及学年解析范围。缺考、缺科不转零。</p><p>旧历史记录可能只有月份日期；无法证明时点时只提供当前问题学生的历史走势。</p></div></details>
+      <details className="rounded-lg border border-slate-100 px-3 py-2"><summary className="cursor-pointer text-xs text-slate-400">计算说明</summary><div className="mt-2 space-y-1 text-xs leading-5 text-slate-500"><p>关注回看：{data?.calc_version ?? '—'} · 结果：{outcome?.calc_version ?? '—'} · 规则 {outcome?.rules_version_detail?.facts ?? data?.rules_version_detail?.facts ?? '—'}</p><p>按当前工作台和学年范围统计，学生符合任一筛选条件即纳入，缺考、缺科不按 0 分计。</p><p>早期历史记录若只有月份日期，暂不支持还原当时名单，仅展示当前问题学生的历史走势。</p></div></details>
     </CardContent>
   </Card>
 }

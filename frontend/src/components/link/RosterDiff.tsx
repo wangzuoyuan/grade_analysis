@@ -102,10 +102,10 @@ export function RosterDiffView({ diff }: RosterDiffProps) {
       <div className="grid gap-3 md:grid-cols-3">
         <DiffColumn
           icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-          title="两边都有（已确认配对）"
+          title="两边都有（已确认关联）"
           tone="success"
           students={both}
-          emptyText="暂无已确认配对"
+          emptyText="暂无已关联学生"
         />
         <DiffColumn
           icon={<School className="h-3.5 w-3.5" />}
@@ -129,7 +129,7 @@ export function RosterDiffView({ diff }: RosterDiffProps) {
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <p>
-            暂无已确认配对。同名同号学生<b>不会自动配对</b>，需逐人确认后才会计入两边都有；
+            暂无已关联学生。同名或同学号学生<b>不会自动关联</b>，需逐人确认后才会计入两边都有；
             两侧独有的学生暂不共享数据。
           </p>
         </div>

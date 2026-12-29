@@ -39,7 +39,7 @@ test('关注回看：名次/百分位单位正确，缺值保留破折号', () =
 test('关注回看：连接可编辑学生档案，不会直链不存在的画像父路径', () => {
   assert.equal(exported.profileHref(2), '/homeroom/profile?person_id=2')
   assert.match(read('../src/components/students/HomeroomProfileView.tsx'), /person_id/)
-  assert.match(results, /查看证据／建立跟进/)
+  assert.match(results, /查看详情／建立跟进/)
   assert.match(reviews, /查看／记录观察/)
 })
 
@@ -50,7 +50,7 @@ test('关注回看：按后端时点选人，问题专用指标保留历史类�
   assert.match(view, /当时的问题学生/)
   assert.match(view, /现在的问题学生/)
   // A5 / #7：成员按历史类型兼容口径选人（任一命中即纳入），不再依赖唯一主类型
-  assert.match(view, /任一历史类型命中即纳入/)
+  assert.match(view, /学生符合任一筛选条件即纳入/)
   assert.match(view, /historical_available/)
   assert.match(view, /problem:imbalance/)
   assert.match(view, /problem:homework/)
@@ -59,7 +59,7 @@ test('关注回看：按后端时点选人，问题专用指标保留历史类�
   // 展示名优先后端 cohorts 的 type_label（事实口径名称）；规则版本随口径面板输出
   assert.match(api, /type_label\?: string/)
   assert.match(api, /rules_version_detail\?: \{features\?: string; facts\?: string/)
-  assert.match(view, /规则版本 \{outcome\?\.rules_version_detail\?\.facts \?\? data\?\.rules_version_detail\?\.facts \?\? '—'\}/)
+  assert.match(view, /规则 \{outcome\?\.rules_version_detail\?\.facts \?\? data\?\.rules_version_detail\?\.facts \?\? '—'\}/)
 })
 
 test('关注回看：缺考与不可比名单可查，不把差距缩小一律当改善', () => {
@@ -69,7 +69,7 @@ test('关注回看：缺考与不可比名单可查，不把差距缩小一律�
   assert.match(results, /student.missing_reason/)
   assert.match(results, /connectNulls=\{false\}/)
   assert.match(results, /此阈值暂定/)
-  assert.match(view, /缺考、缺科不转零/)
+  assert.match(view, /缺考、缺科不按 0 分计/)
   assert.match(view, /不能证明某项措施有效或无效/)
 })
 
@@ -92,7 +92,7 @@ test('跟进复查：每条自己的基线、目标、实际变化与教师状�
   assert.match(reviews, /no_baseline/)
   assert.match(reviews, /教师已关闭/)
   assert.match(reviews, /到期.*有可比结果.*可能重叠/)
-  assert.match(view, /<summary[^>]+>口径与版本<\/summary>/)
+  assert.match(view, /<summary[^>]+>计算说明<\/summary>/)
 })
 
 test('跟进入口：可选纪要留空按问题摘要提交，不能锁死创建按钮', () => {

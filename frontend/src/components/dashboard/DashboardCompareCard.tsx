@@ -125,7 +125,7 @@ export function DashboardCompareCard({
           <CardTitle className="flex flex-wrap items-center gap-2">
             <span>{mode === 'homeroom' ? '最近一次学科表现' : '教学班对比'}</span>
             <Badge variant="outline" className="text-[10px]">
-              {mode === 'homeroom' ? '本班明细自算' : '仅任教班样本 · 非全级'}
+              {mode === 'homeroom' ? '本班明细自算' : '仅本人任教班 · 非全级'}
             </Badge>
             {hasSmallSample ? (
               <Badge variant="warning" className="text-[10px]">
@@ -158,7 +158,7 @@ export function DashboardCompareCard({
                     {formatScore(sampleSummary.value)}
                   </span>
                   <span>
-                    分母：实考 {String(sampleSummary.denominator ?? '—')} 人
+                    实考 {String(sampleSummary.denominator ?? '—')} 人
                     {sampleSummary.total_expected_count != null
                       ? ` / 应考 ${String(sampleSummary.total_expected_count)} 人`
                       : ''}
@@ -268,16 +268,16 @@ export function DashboardCompareCard({
                     >
                       <span className="font-medium text-slate-700">{row.label}</span>
                       <span className="text-slate-500">
-                        最高 {formatScore(row.max)} · 最低 {formatScore(row.min)} · σ{' '}
+                        最高 {formatScore(row.max)} · 最低 {formatScore(row.min)} · 标准差{' '}
                         {formatScore(row.stddev)} · 缺考 {String(row.missingCount)} 人
                       </span>
                     </div>
                   ))}
                   <p className="pt-1 text-[10px] leading-relaxed text-slate-400">
-                    分位数算法：{QUANTILE_METHOD_LABEL}；标准差为总体标准差（σ）。
+                    标准差按全体实考学生计算；{QUANTILE_METHOD_LABEL}。
                     {mode === 'homeroom'
                       ? '各科满分与难度不同，仅并列查数，不作跨学科强弱推断。'
-                      : '仅反映本人任教班样本，不代表全年级官方分布。'}
+                      : '仅反映本人任教班情况，不代表全年级官方分布。'}
                   </p>
                 </div>
               </details>

@@ -72,14 +72,14 @@ OBSERVATION_CATEGORIES = ("谈话", "观察")
 OBSERVATION_LIMIT = 10  # 摘录条数上限（超出 truncated=true，total 仍如实）
 
 LAYER_LEGEND: Dict[str, str] = {
-    "fact": "事实：来自可读事实的直接数据（各科百分位、作业窗口计数、档案摘录）；缺考/缺失如实标注，不转 0",
-    "rule_judgment": "规则判断：由共享口径与阈值规则（app/analysis/definitions + diagnosis 阈值）生成，非直接事实",
-    "suggestion": "建议：由证据生成的值得关注事项（generated=true），仅供参考；不构成因果结论或提分保证",
+    "fact": "事实：来自考试成绩、作业记录与教师档案的直接数据；缺考或缺失会如实标注，不会当作 0 分",
+    "rule_judgment": "规则判断：按系统设定的分段和变化阈值自动标注，供进一步核对",
+    "suggestion": "建议：根据以上记录整理的值得关注事项，仅供参考，不构成因果结论或提分保证",
 }
 
 SUGGESTION_DISCLAIMER = (
-    "以下建议由数据与规则自动生成（generated=true），仅供参考，"
-    "不构成因果结论或提分保证；教师编辑仅保存在前端本地，不入库。"
+    "以下建议由系统根据数据自动整理，仅供参考，"
+    "不构成因果结论或提分保证；教师修改仅保存在当前浏览器，不会改动原始档案。"
 )
 
 SUGGESTION_EDIT_SCOPE = "frontend_local_only"
@@ -167,7 +167,7 @@ def _report_evidence(scope, exams, ordered, anchor) -> dict:
         "check_questions": [
             ("所选考次的原始分、等级分和缺考登记是否与原表一致？"
              if anchor else "当前范围内是否已有成绩，所选学年、学期和班级是否正确？"),
-            "核对参照群体与分母，再解释变化。有没有缺失或口径不同的场次？",
+            "先核对排名范围和参与人数，再看成绩变化。有没有缺考或指标不同的场次？",
             "下次复查要用哪次考试、作业收交或课堂记录核对措施？",
         ],
     }
@@ -613,7 +613,7 @@ def _generate_suggestions(features: dict, types: dict) -> List[dict]:
         band_label = positions[0]["label"]
         candidates.append(
             (
-                f"值得关注：最近一场处于{band_label}（学校段位口径）；建议保持关注",
+                f"值得关注：最近一场处于{band_label}；建议保持关注",
                 ["学段位置（临界/薄弱）"],
             )
         )

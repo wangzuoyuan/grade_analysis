@@ -70,7 +70,7 @@ COMPARISON_DIFFERENT_REQ = "different_requirement"
 COMPARISON_INSUFFICIENT_SCORE = "insufficient_score_evidence"
 
 COMPARISON_LABELS = {
-    COMPARISON_SINGLE: "仅一次考查，展示当次证据",
+    COMPARISON_SINGLE: "仅一次考查，展示当次题目与得分",
     COMPARISON_COMPARABLE: "要求可比，已对照上次实际考查",
     COMPARISON_DIFFERENT_REQ: "考查要求不同，仅并排对照",
     COMPARISON_INSUFFICIENT_SCORE: "缺少可比得分率，仅并排对照",
@@ -91,7 +91,7 @@ SUBJECT_CODE_PREFIX = {
 }
 
 DISCLAIMER_KP_TRACKING = (
-    "仅基于经人工确认的标准主考点与核实计分事实回看历次考查证据；"
+    "仅基于经人工确认的标准主考点与核实计分记录回看历次考查情况；"
     "辅助标签仅用于检索不计入汇总，未考查与缺口不记零分、不自动生成待办或待复测任务。"
 )
 
@@ -1994,7 +1994,7 @@ def _compute_cell(
             elif len(active_pending_set) > 0 or pending_item_count > 0:
                 base["status"] = STATUS_UNRECORDED
                 base["status_label"] = CELL_STATUS_LABELS[STATUS_UNRECORDED]
-                base["status_detail"] = "存在超满分或待核分记录，已排除出得分率与分母"
+                base["status_detail"] = "存在超满分或待核分记录，已排除出得分率统计"
             else:
                 base["status"] = STATUS_UNRECORDED
                 base["status_label"] = CELL_STATUS_LABELS[STATUS_UNRECORDED]
@@ -2008,7 +2008,7 @@ def _compute_cell(
         if bonus_only:
             base["status"] = STATUS_UNKNOWN_MAX
             base["status_label"] = CELL_STATUS_LABELS[STATUS_UNKNOWN_MAX]
-            base["status_detail"] = "仅含加分题（不计入常规满分分母）"
+            base["status_detail"] = "仅含加分题（不计入常规总分统计）"
             return base
         if not effective_max_complete:
             base["status"] = STATUS_UNKNOWN_MAX

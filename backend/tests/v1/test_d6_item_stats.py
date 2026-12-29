@@ -750,7 +750,7 @@ def test_same_paper_comparison_export_alignment_cache_refresh_and_auth(client):
     assert exp_l.status_code == 200
     lrows = _parse_csv_rows(exp_l.text)
     assert "总实得=9" in lrows[1]
-    assert "总满分分母=12" in lrows[1]
+    assert "应得总分=12" in lrows[1]
     assert "加权得分率=75%" in lrows[1]
 
     exp_m = client.get(
@@ -759,7 +759,7 @@ def test_same_paper_comparison_export_alignment_cache_refresh_and_auth(client):
     assert exp_m.status_code == 200
     mrows = _parse_csv_rows(exp_m.text)
     assert "总实得=9" in mrows[1]
-    assert "总满分分母=12" in mrows[1]
+    assert "应得总分=12" in mrows[1]
     assert "加权得分率=75%" in mrows[1]
 
     # 真实零分导出为 '0'，待核分导出明确中文标签

@@ -260,7 +260,7 @@ function BandBars({
         ...bars,
         {
           key: '__total__',
-          label: '本组切线合计',
+          label: '本组合计',
           avg: reference?.value ?? null,
           actualCount: reference?.denominatorType === 'examinees' ? reference.denominator : null,
           counts: totals,
@@ -275,9 +275,9 @@ function BandBars({
   return (
     <div className="space-y-2 rounded-lg border border-slate-100 p-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <p className="text-xs font-medium text-slate-700">学校切线分布（{cutlineSource}）</p>
+        <p className="text-xs font-medium text-slate-700">学校原表分段人数（{cutlineSource}）</p>
         <p className="text-[11px] text-slate-400">
-          各班人数可追溯至原表对应班行{showTotal ? '；合计行仅统计本班类无重叠班级' : '；未证实互斥时不合并合计'}
+          各班人数对应原表{showTotal ? '；合计行仅统计无重复学生的班级' : '；各班可能有重复学生，暂不合并合计'}
         </p>
       </div>
       <TooltipProvider delayDuration={150}>
@@ -286,7 +286,7 @@ function BandBars({
             <div key={b.key} className="flex items-center gap-3">
               <span
                 className="w-36 shrink-0 truncate text-xs text-slate-500"
-                title={`${b.label}（切线人数 ${String(b.total)} 人）`}
+                title={`${b.label}（共 ${String(b.total)} 人）`}
               >
                 {b.label} <span className="text-slate-400">{String(b.total)} 人</span>
               </span>
@@ -694,7 +694,7 @@ function CompareSectionCard({
   )
   const cutlineSource =
     data.metadata.cutline_source ??
-    (rawOnly ? '学校质量分析表分数段切线（原表）' : '学校质量分析表 11 档等级切线（A+ 至 E，原表）')
+    (rawOnly ? '按学校质量分析表分数段（原表）' : '按学校质量分析表 11 档等级（A+ 至 E，原表）')
 
   const hasSmallSample = computedRows.some((r) => r.smallSample) || Boolean(reference?.smallSample)
   const totalActual = computedRows.every((r) => r.actualCount != null)
@@ -732,7 +732,7 @@ function CompareSectionCard({
             <CardTitle className="flex flex-wrap items-center gap-2">
               <span>{sectionTitle}</span>
               <Badge variant={isEstimated ? 'outline' : 'secondary'}>
-                {isEstimated ? '样本自算 · 非全级' : '官方质量表'}
+                {isEstimated ? '任教班自算 · 非全级' : '官方质量表'}
               </Badge>
               {hasSmallSample ? <Badge variant="warning">样本不足</Badge> : null}
             </CardTitle>
@@ -841,7 +841,7 @@ function CompareSectionCard({
                   {reference.label}：{reference.value.toFixed(2)}
                 </Badge>
                 <span className="text-slate-500">
-                  分母：
+                  统计人数：
                   {reference.denominatorType === 'examinees'
                     ? `实考 ${String(reference.denominator ?? '—')} 人`
                     : reference.denominatorType === 'classes'
@@ -856,7 +856,7 @@ function CompareSectionCard({
               </>
             ) : (
               <span className="text-amber-700">
-                总体基准暂不可合并：{referenceEval.blockedReason ?? '缺少同范围官方汇总或互斥证据'}
+                暂不合并计算总体均分：{referenceEval.blockedReason ?? '缺少同范围官方汇总，或各班可能存在重复学生'}
               </span>
             )}
           </div>
@@ -914,12 +914,12 @@ function CompareSectionCard({
                 {isEstimated ? (
                   <>
                     <TableHead className="text-right">中位数</TableHead>
-                    <TableHead className="text-right">中间 50%（P25–P75）</TableHead>
+                    <TableHead className="text-right">中间一半分数段</TableHead>
                   </>
                 ) : null}
                 <TableHead className="text-right">{diffHead}</TableHead>
                 <TableHead className="text-right">
-                  {isEstimated ? '任教班样本排名' : '组内排名（系统计算）'}
+                  {isEstimated ? '任教班内排名' : '组内排名（系统计算）'}
                 </TableHead>
               </TableRow>
             </TableHeader>
@@ -1019,7 +1019,7 @@ function CompareSectionCard({
                     <TableHead className="text-right">缺考</TableHead>
                     <TableHead className="text-right">最高分</TableHead>
                     <TableHead className="text-right">最低分</TableHead>
-                    <TableHead className="text-right">总体标准差 σ</TableHead>
+                    <TableHead className="text-right">标准差</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1052,7 +1052,7 @@ function CompareSectionCard({
                       ))}
                     {bands.length > 0 && (
                       <TableHead colSpan={bands.length * 2} className="text-center">
-                        {rawOnly ? '分数段人数及比率（原表切线）' : '等级人数及比率（原表切线）'}
+                        {rawOnly ? '分数段人数及比率（按学校原表）' : '等级人数及比率（按学校原表）'}
                       </TableHead>
                     )}
                   </TableRow>
@@ -1132,7 +1132,7 @@ function CompareSectionCard({
           </div>
           {!isEstimated && filteredRows.some((c) => c.metrics.stddev_basis === 'unspecified') ? (
             <p className="mt-2 text-[11px] text-slate-500">
-              注：官方标准差未注明原始分/等级分口径，按原表值展示；比率分母以学校原表为准。
+              注：官方标准差未注明原始分还是等级分，按原表值展示；比率沿用学校原表数值。
             </p>
           ) : null}
         </details>
@@ -1244,8 +1244,8 @@ export function TeachingQualityTables({ data, grade }: { data: PlatformCompare; 
         <CompareSectionCard
           data={data}
           grade={grade}
-          sectionTitle="任教班样本自算对比（非全级）"
-          sourceLabel="本域任教班学生明细自算（仅所教班样本，非官方全级）"
+          sectionTitle="任教班自算对比（非全级）"
+          sourceLabel="仅根据本人任教班成绩计算（不含年级其他班）"
           classKind="teaching"
           allKindRows={teachingEstimated}
           sectionRows={teachingEstimated}

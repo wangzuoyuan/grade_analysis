@@ -746,7 +746,7 @@ def homeroom_class_averages(
                 "official_total_ranks": "学校原表校名次（原表提供时单独列示）",
                 "subject_ranks": "系统按同班型单科均分降序计算（同分同名次）",
             },
-            "cutline_source": "原表总分及格率/高分率/低分率按学校导入切线定义",
+            "cutline_source": "原表总分及格率、高分率、低分率沿用学校原表标准",
         },
         current_class_num=admin_class.class_num,
         rows=rows_out,
@@ -1894,7 +1894,7 @@ def homeroom_bands(
         )
     if metric != "total":
         raise BandsNotComputable(
-            "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
+            "段位按年级名次划分，当前范围暂无名次数据，无法计算"
         )
 
     avail = val.evaluate_exam_availability(
@@ -1912,7 +1912,7 @@ def homeroom_bands(
     ]
     if not ranked:
         raise BandsNotComputable(
-            "段位阈值口径为年级名次，当前范围无名次数据，不可计算"
+            "段位按年级名次划分，当前范围暂无名次数据，无法计算"
         )
 
     config = get_band_config(db)

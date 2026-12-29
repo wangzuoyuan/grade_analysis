@@ -14,8 +14,8 @@ import {FOLLOW_UPS_ENDPOINT, TEACHING_FOLLOW_UPS_ENDPOINT, researchGet, formatVa
 const pendingLabels: Record<string, string> = {
   no_target_metric: '未设定复查目标，请在学生档案中补充。',
   reminder_only: '普通提醒（未绑定成绩指标），请按跟进事项核对处理。',
-  no_baseline: '没有可用基线，请在学生档案中核对或补充。',
-  baseline_incomparable: '基线数值或单位与目标不一致，请核对后再复查。',
+  no_baseline: '缺少起始成绩，请在学生档案中核对或补填。',
+  baseline_incomparable: '起始成绩与目标指标类型不一致，请核对后再复查。',
   no_comparable_exam: '开始跟进之后尚无可比考试，或相关学科缺考／缺指标。',
   not_due_yet: '尚未到复查日，也没有新的可比考试。',
   transferred_out: '已离班，保留跟进记录供查阅。',
@@ -37,18 +37,18 @@ function ReviewValues({record}: {record: FollowUpRecord}) {
       {result.metric?.replace('subject_grade:', '').replace('subject:', '').replace('total:', '')} · {result.target_status === 'open' ? '进行中' : result.target_status === 'done' ? '已关闭' : '不再跟进'}
       {result.outcome_status ? ` · ${outcomeStatusLabel(result.outcome_status)}` : ''}
     </p>
-    {result.classroom_evidence ? <p className="mb-1 text-xs text-emerald-700">课堂证据：{result.classroom_evidence}</p> : null}
+    {result.classroom_evidence ? <p className="mb-1 text-xs text-emerald-700">课堂表现：{result.classroom_evidence}</p> : null}
     {result.result_note ? <p className="mb-1 text-xs text-slate-600">复查记录：{result.result_note}</p> : null}
     <ReviewValues record={{...record, contrast: {...result, results: undefined, note: result.note ?? ''}}}/>
   </div>)}</div>
   if (c.status !== 'ready') return <div>
     <span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">暂不可评价</span>
-    <p className="mt-2 max-w-sm text-xs leading-5 text-slate-500">{pendingLabels[c.reason ?? ''] ?? '证据不足，请查看学生档案中的复查详情。'}</p>
+    <p className="mt-2 max-w-sm text-xs leading-5 text-slate-500">{pendingLabels[c.reason ?? ''] ?? '暂无足够对比数据，请查看学生档案中的复查详情。'}</p>
   </div>
   const factor = c.unit === 'percentile' ? 100 : 1
   return <div className="space-y-2">
     <p className="font-medium">{formatValue(c.baseline!.value * factor, c.unit!)} → {formatValue(c.latest!.value * factor, c.unit!)}</p>
-    <p className="text-xs text-slate-500">基线：{c.baseline!.exam_name ?? '教师手填'} · {c.baseline!.exam_date ?? '未填写日期'}</p>
+    <p className="text-xs text-slate-500">起始：{c.baseline!.exam_name ?? '教师手填'} · {c.baseline!.exam_date ?? '未填写日期'}</p>
     <p className="text-xs text-slate-500">新结果：{c.latest!.exam_name} · {c.latest!.exam_date}</p>
     <p className="text-xs font-medium text-brand-700">{formatChange(c.change!.value * factor, c.unit!)}</p>
   </div>
@@ -144,7 +144,7 @@ export function FollowUpReview({
   ]
 
   return <div className="space-y-4" data-testid="follow-up-review">
-    <p className="text-sm leading-6 text-slate-500">每条跟进共用开始日期，各目标指标分别按自己的基线复查；普通提醒与结构化干预统一按记录 ID 去重，记录已关闭与成绩是否变化分别展示。</p>
+    <p className="text-sm leading-6 text-slate-500">每条跟进共用开始日期，各跟踪目标分别与各自的起始成绩对比；普通提醒与跟进记录不重复计数，是否已关闭和成绩是否变化分开显示。</p>
     {actionError ? <div role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{actionError}</div> : null}
     {error ? <div role="alert" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-800">{error}<button onClick={() => setReload(r => r + 1)} className="ml-3 underline">重试</button></div> : !data ? <p role="status" className="py-6 text-sm text-slate-500">正在读取跟进记录…</p> : <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -169,7 +169,7 @@ export function FollowUpReview({
       </div>
       {data.units ? (
         <div data-testid="review-units-bar" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
-          <span>计数单位（按记录 ID 去重）：普通提醒 {data.units.reminders.open_n}/{data.units.reminders.total_n} 条</span>
+          <span>统计明细（不重复计数）：普通提醒 {data.units.reminders.open_n}/{data.units.reminders.total_n} 条</span>
           <span>· 干预记录 {data.units.interventions.open_n}/{data.units.interventions.total_n} 条</span>
           <span>· 子目标 {data.units.targets.open_n}/{data.units.targets.total_n} 项</span>
           <span>· 涉及 {data.units.persons.open_n} 人</span>
@@ -203,7 +203,7 @@ export function FollowUpReview({
         <button type="button" onClick={() => setReload(r => r + 1)} className="ml-auto text-xs text-brand-700 hover:underline">刷新复查结果</button>
       </div>
       {records.length === 0 ? <div className="rounded-lg border border-dashed border-sky-200 bg-sky-50/50 p-6 text-sm text-slate-500">{(counts?.total_n ?? data.summary.total_n) === 0 ? '暂无已建档的跟进。可以在学生档案中记录问题、措施和复查目标。' : '当前筛选下暂无记录，可查看全部未关闭或全部记录。'}<Link href={scopeQ.academic_year_id || scopeQ.class_id ? `/homeroom/profile?${new URLSearchParams({...(scopeQ.academic_year_id ? {academic_year_id: String(scopeQ.academic_year_id)} : {}), ...(scopeQ.class_id ? {class_id: String(scopeQ.class_id)} : {})}).toString()}` : '/homeroom/profile'} className="mt-3 block text-brand-700 hover:underline">前往学生档案</Link></div> : <Table>
-        <TableHeader><TableRow><TableHead>学生与关注问题</TableHead><TableHead>措施与时间</TableHead><TableHead>目标与事实对照</TableHead><TableHead>记录状态</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
+        <TableHeader><TableRow><TableHead>学生与关注问题</TableHead><TableHead>措施与时间</TableHead><TableHead>目标与最新变化</TableHead><TableHead>记录状态</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
         <TableBody>{records.map(record => {
           const scheduleMeta = scheduleBadgeMeta[record.schedule_bucket ?? (record.due ? 'overdue' : 'undated')]
           return <TableRow key={record.id} data-testid="review-record-row" data-record-id={record.id}>
@@ -226,7 +226,7 @@ export function FollowUpReview({
             </p>
           </TableCell>
           <TableCell className="min-w-[190px] align-top"><p className="mb-2 text-xs text-slate-500">{record.targets?.length ? `${record.targets.filter(t => t.status !== 'open').length}/${record.targets.length} 项已结束` : record.metric_label}</p><ReviewValues record={record}/></TableCell>
-          <TableCell className="min-w-[110px] align-top"><span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">{record.record_status === 'open' ? '跟进中' : record.record_status === 'done' ? '教师已关闭' : '教师已取消'}</span>{record.record_status === 'open' && record.due && <p className="mt-2 text-xs font-medium text-amber-700">{record.due_today ? '今天到期复查' : '已到计划复查日'}</p>}<p className="mt-2 text-xs text-slate-500">{record.contrast.status === 'ready' ? '已有可比结果' : '待补充可比证据'}</p></TableCell>
+          <TableCell className="min-w-[110px] align-top"><span className="rounded bg-slate-100 px-2 py-1 text-xs text-slate-600">{record.record_status === 'open' ? '跟进中' : record.record_status === 'done' ? '教师已关闭' : '教师已取消'}</span>{record.record_status === 'open' && record.due && <p className="mt-2 text-xs font-medium text-amber-700">{record.due_today ? '今天到期复查' : '已到计划复查日'}</p>}<p className="mt-2 text-xs text-slate-500">{record.contrast.status === 'ready' ? '已有最新对比' : '等待新考试或课堂表现'}</p></TableCell>
           <TableCell className="min-w-[100px] align-top space-y-2">
             {record.in_current_roster ? (
               <button

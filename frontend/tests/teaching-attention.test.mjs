@@ -27,7 +27,7 @@ test('teaching dashboard uses scoped actionable card in both exam and empty stat
   assert.match(dashboard,/TeachingAttention/)
   assert.doesNotMatch(dashboard,/a\.score - b\.score/)
   assert.match(card,/cancelled = true/)
-  assert.match(card,/查看基线与当前情况/)
+  assert.match(card,/查看起始成绩与当前情况/)
   assert.match(card,/evidence_key:action.student.evidence_key/)
   assert.match(card,/\/student\/\$\{student.person_id\}/)
 })
