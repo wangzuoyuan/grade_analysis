@@ -1,5 +1,5 @@
 import type { GoalMetric } from './api-v1'
-import { isBaseSubject } from './comparable-series'
+import { isElectiveSubject } from './comparable-series'
 
 type GoalFields = {
   metric: GoalMetric
@@ -10,7 +10,7 @@ type GoalFields = {
 }
 
 export function allowsGradeScore(form: GoalFields, teachingSubject?: string | null) {
-  return form.grade !== '1' && !isBaseSubject(teachingSubject?.trim() || form.subject.trim())
+  return form.grade !== '1' && isElectiveSubject(teachingSubject?.trim() || form.subject.trim())
 }
 
 // 线值与临界带都带单位，切换指标时不能沿用旧数值。

@@ -493,9 +493,31 @@ def test_goal_list_and_history_management(client, goal_seed):
     assert target["history"][0]["line_value"] == 61
 
 
+@pytest.mark.parametrize("scope", [
+    {}, {"subject": None}, {"subject": ""}, {"subject": "物理", "grade": 1},
+    {"subject": "语文", "grade": 2}, {"subject": "数学", "grade": 3}, {"subject": "英语"},
+])
+def test_homeroom_grade_score_requires_elective(client, goal_seed, scope):
+    url = f"{API}/homeroom/diagnosis/goals"
+    params = {"academic_year_id": goal_seed.ay_id}
+    payload = {"metric": "grade_score", "line_value": 61, "source": "teacher"}
+    invalid = {**payload, **scope}
+    resp = client.post(url, params=params, json=invalid)
+    assert resp.status_code == 422, resp.text
+
+    valid = client.post(url, params=params, json={**payload, "subject": "物理", "grade": 2})
+    assert valid.status_code == 200, valid.text
+    resp = client.put(f"{url}/{valid.json()['id']}", params=params, json=invalid)
+    assert resp.status_code == 422, resp.text
+
+
 def test_payload_validation_guards(client, goal_seed):
     """参数护栏：越界线值、跨科目、越权班级、日期倒置、旧版本更新。"""
     base = {"academic_year_id": goal_seed.ay_id, "subject": SUBJECT}
+    # 教学域即使任教物理，高一也不允许等级分。
+    resp = client.post(f"{API}/teaching/diagnosis/goals", params=base, json={
+        "metric": "grade_score", "grade": 1, "line_value": 61, "source": "teacher"})
+    assert resp.status_code == 422, resp.text
     # percent_rank 线值越界
     resp = client.post(f"{API}/teaching/diagnosis/goals", params=base, json={
         "metric": "percent_rank", "line_value": 120, "source": "teacher"})

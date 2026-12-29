@@ -169,8 +169,8 @@ def _validate_payload(ctx: WorkspaceContext, req: GoalLinePayload) -> None:
     if req.metric == "percent_rank" and not (0 <= req.line_value <= 100):
         raise InvalidScopeParam("前百分比目标线取值须在 0–100 之间", details={"param": "line_value"})
     subject = ctx.subject if ctx.data_domain == "teaching" else req.subject
-    if req.metric == "grade_score" and (subject in cmp.BASE_SUBJECTS or req.grade == 1):
-        raise InvalidScopeParam("高一及语数英不支持等级分目标线", details={"param": "metric"})
+    if req.metric == "grade_score" and (subject not in cmp.ELECTIVE_SUBJECTS or req.grade == 1):
+        raise InvalidScopeParam("等级分目标线仅适用于选考科目，高一不支持等级分", details={"param": "metric"})
     if req.metric == "grade_score" and not (0 <= req.line_value <= 100):
         raise InvalidScopeParam("等级分目标线取值须在 0–100 之间", details={"param": "line_value"})
     if req.valid_from is not None and req.valid_to is not None and req.valid_from > req.valid_to:
